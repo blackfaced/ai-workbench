@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import unittest
@@ -86,6 +87,28 @@ else:
         env = dict(self.env, CODEX_SOURCE_TREE_PATH=str(self.repo), CODEX_WORKTREE_PATH=str(self.wt))
         return subprocess.run([sys.executable, str(TOOLS / 'native_worktree.py'), '--desktop',
                                '--registry', str(self.registry)], cwd=self.wt, env=env, text=True, capture_output=True)
+
+    def test_native_entries_run_without_botmux_adapter(self):
+        tools = self.root / 'native-tools'
+        tools.mkdir()
+        for path in TOOLS.glob('*.py'):
+            if path.name != 'botmux_context.py':
+                shutil.copy2(path, tools / path.name)
+        env = dict(self.env, CODEX_SOURCE_TREE_PATH=str(self.repo), CODEX_WORKTREE_PATH=str(self.wt))
+        env.pop('PYTHONPATH', None)
+        entries = [
+            ('native_worktree.py', ['--desktop'], 'native-worktree-startup.json'),
+            ('cli_context.py', ['--client', 'codex', '--', 'fixture prompt'], 'cli-startup.json'),
+        ]
+        for entry, args, receipt in entries:
+            with self.subTest(entry=entry):
+                result = subprocess.run(
+                    [sys.executable, tools / entry, '--registry', self.registry, *args],
+                    cwd=self.wt, env=env, text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                evidence = json.loads((self.wt / '.ai-workbench/project-context' / receipt).read_text())
+                self.assertEqual(evidence['status'], 'PASS')
 
     def test_desktop_requires_team_guidance_in_user_input(self):
         desktop = self.root / 'desktop-client'

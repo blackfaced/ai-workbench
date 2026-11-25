@@ -9,9 +9,9 @@ from pathlib import Path
 import subprocess
 import sys
 import uuid
-import botmux_context as context
 from context_evidence import match_prompt_input
 import context_io
+import context_startup as context
 
 
 def failure(registry, cwd, exc):

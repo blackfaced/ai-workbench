@@ -11,7 +11,12 @@ import sys
 import tempfile
 import context_io
 
-FILES=('project_context.py','env.py','context_io.py','context_declaration.py','context_restore.py','botmux_context.py','cli_context.py','native_worktree.py','install_project_context.py','skills_discovery.py','context_evidence.py')
+FILES = (
+    'project_context.py', 'env.py', 'context_io.py', 'context_declaration.py',
+    'context_restore.py', 'botmux_context.py', 'cli_context.py', 'native_worktree.py',
+    'install_project_context.py', 'skills_discovery.py', 'context_evidence.py',
+    'context_startup.py',
+)
 HERE=Path(__file__).resolve().parent
 
 
@@ -24,9 +29,10 @@ def verify(root):
     m=json.loads((root/'release.json').read_text())
     # Accept the exact payload shapes of retained releases for check and rollback.
     current = set(FILES)
-    with_skills = current - {'context_evidence.py'}
+    with_evidence = current - {'context_startup.py'}
+    with_skills = with_evidence - {'context_evidence.py'}
     previous = with_skills - {'skills_discovery.py'}
-    if set(m['files']) not in (current, with_skills, previous, previous-{'native_worktree.py'},
+    if set(m['files']) not in (current, with_evidence, with_skills, previous, previous-{'native_worktree.py'},
                                previous-{'cli_context.py','native_worktree.py'},
                                previous-{'botmux_context.py','cli_context.py','native_worktree.py'}):
         raise RuntimeError('release file set mismatch')
