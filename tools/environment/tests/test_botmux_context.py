@@ -176,9 +176,14 @@ class Startup(unittest.TestCase):
         legacy=self.root/'legacy-release';legacy.mkdir()
         names={'project_context.py','env.py','context_io.py','context_declaration.py',
                'context_restore.py','install_project_context.py'}
-        for name in names:shutil.copy2(TOOLS/name,legacy/name)
-        (legacy/'release.json').write_text(json.dumps({'files':{name:hashlib.sha256((legacy/name).read_bytes()).hexdigest() for name in names}}))
-        self.assertEqual(set(module.verify(legacy)['files']),names)
+        pre_extraction = names | {'botmux_context.py', 'cli_context.py', 'native_worktree.py', 'skills_discovery.py'}
+        for files in (names, pre_extraction):
+            with self.subTest(files=sorted(files)):
+                for name in files:
+                    shutil.copy2(TOOLS / name, legacy / name)
+                hashes = {name: hashlib.sha256((legacy / name).read_bytes()).hexdigest() for name in files}
+                (legacy / 'release.json').write_text(json.dumps({'files': hashes}))
+                self.assertEqual(module.verify(legacy)['files'], hashes)
     def test_unknown_launch_contract_degrades_and_starts_shell(self):
         # A launch shape this tool has not caught up with must not black out the
         # pane: record the degradation, warn, then hand the same argv to the shell.

@@ -251,8 +251,10 @@ class Boundaries(unittest.TestCase):
         p=subprocess.run([str(entry),'--help'],env=self.env,capture_output=True)
         self.assertNotEqual(p.returncode,0)
         manifest.write_bytes(original)
-        (base/'test-v1/env.py').write_text('tampered')
-        self.assertNotEqual(run('check','test-v1').returncode,0)
+        (base/'test-v1/context_evidence.py').write_text('tampered')
+        p=run('check','test-v1')
+        self.assertNotEqual(p.returncode,0)
+        self.assertIn('installed payload drift: context_evidence.py',p.stderr)
         entry.write_text(entry.read_text()+'# user edit\n');self.assertNotEqual(run('rollback','test-v2').returncode,0)
     def test_upgrade_different_payload_and_deleted_source(self):
         import install_project_context as installer

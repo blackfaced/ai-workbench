@@ -24,6 +24,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from context_evidence import match_prompt_input
 import context_io
 
 
@@ -340,16 +341,10 @@ def prepare(registry_path, cwd, *, receipt_name="botmux-startup.json", native_cw
         for client, executable in registry['clients'].items():
             raw = run([executable, *(client_options or {}).get(client, []), 'debug', 'prompt-input',
                        'Read-only startup context verification.'], native_cwd or target)
-            messages = json.loads(raw)
-            developer = json.dumps([x for x in messages if x.get('role') == 'developer'], ensure_ascii=False)
-            user = json.dumps([x for x in messages if x.get('role') == 'user'], ensure_ascii=False)
-            # JSON encoding changes whitespace and quoting; compare encoded
-            # instruction strings rather than a marker supplied by the probe.
-            checks[client] = {
-                'project_instructions': json.dumps(decl['instructions'], ensure_ascii=False)[1:-1] in developer,
-                'rule_pin': entry['pin'] in developer,
-                'team_guidance': json.dumps(team, ensure_ascii=False)[1:-1] in user,
-            }
+            checks[client] = match_prompt_input(
+                json.loads(raw), project_instructions=decl['instructions'],
+                rule_pin=entry['pin'], team_guidance=team,
+            )
             # Project instructions and rule pin are core context: their
             # absence blocks startup. Team guidance (AGENTS.md) is best-effort:
             # clients may truncate oversized AGENTS.md during prompt assembly,

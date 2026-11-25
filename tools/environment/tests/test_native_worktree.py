@@ -87,6 +87,26 @@ else:
         return subprocess.run([sys.executable, str(TOOLS / 'native_worktree.py'), '--desktop',
                                '--registry', str(self.registry)], cwd=self.wt, env=env, text=True, capture_output=True)
 
+    def test_desktop_requires_team_guidance_in_user_input(self):
+        desktop = self.root / 'desktop-client'
+        desktop.write_text('#!' + sys.executable + '\n' + '''
+import json, tomllib
+from pathlib import Path
+project = tomllib.loads(Path('.codex/config.toml').read_text())['developer_instructions']
+team = Path('AGENTS.md').read_text()
+print(json.dumps([{'role': 'developer', 'content': project + '\\n' + team},
+                  {'role': 'user', 'content': team.splitlines()[0]}]))
+''')
+        desktop.chmod(0o755)
+        registry = json.loads(self.registry.read_text())
+        registry['desktop_client'] = str(desktop)
+        self.registry.write_text(json.dumps(registry))
+
+        result = self.run_desktop()
+        self.assertEqual(result.returncode, 78, result.stderr)
+        self.assertIn('Desktop native context loading failed: team_guidance', result.stderr)
+        self.assertFalse((self.wt / '.ai-workbench/project-context/native-worktree-startup.json').exists())
+
     def test_desktop_private_skill_repeated_setup_and_package_drift(self):
         package = self.register_private_skill()
         for _ in range(2):

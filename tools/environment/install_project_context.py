@@ -11,7 +11,7 @@ import sys
 import tempfile
 import context_io
 
-FILES=('project_context.py','env.py','context_io.py','context_declaration.py','context_restore.py','botmux_context.py','cli_context.py','native_worktree.py','install_project_context.py','skills_discovery.py')
+FILES=('project_context.py','env.py','context_io.py','context_declaration.py','context_restore.py','botmux_context.py','cli_context.py','native_worktree.py','install_project_context.py','skills_discovery.py','context_evidence.py')
 HERE=Path(__file__).resolve().parent
 
 
@@ -22,10 +22,13 @@ def verify(root):
     context_io.guard(root)
     context_io.guard(root/'release.json')
     m=json.loads((root/'release.json').read_text())
-    # Retained pre-startup-gate releases have the original six-file payload.
-    # Their registered manifest and every payload hash still remain mandatory.
-    previous = set(FILES) - {'skills_discovery.py'}
-    if set(m['files']) not in (set(FILES), previous, previous-{'native_worktree.py'}, previous-{'cli_context.py','native_worktree.py'}, previous-{'botmux_context.py','cli_context.py','native_worktree.py'}):
+    # Accept the exact payload shapes of retained releases for check and rollback.
+    current = set(FILES)
+    with_skills = current - {'context_evidence.py'}
+    previous = with_skills - {'skills_discovery.py'}
+    if set(m['files']) not in (current, with_skills, previous, previous-{'native_worktree.py'},
+                               previous-{'cli_context.py','native_worktree.py'},
+                               previous-{'botmux_context.py','cli_context.py','native_worktree.py'}):
         raise RuntimeError('release file set mismatch')
     for name,sha in m['files'].items():
         context_io.guard(root/name)

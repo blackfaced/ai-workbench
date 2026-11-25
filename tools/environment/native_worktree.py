@@ -10,6 +10,7 @@ import subprocess
 import sys
 import uuid
 import botmux_context as context
+from context_evidence import match_prompt_input
 import context_io
 
 
@@ -47,10 +48,11 @@ def prepare(registry_path, target, options=None, desktop=False):
         binary=registry.get('desktop_client')
         if not binary or not Path(binary).is_absolute():raise RuntimeError('Desktop native client is not registered')
         messages=json.loads(context.run([binary,'debug','prompt-input','Read-only Desktop startup context verification.'],target))
-        developer=json.dumps([m for m in messages if m.get('role')=='developer'],ensure_ascii=False)
-        user=json.dumps([m for m in messages if m.get('role')=='user'],ensure_ascii=False)
         decl=context.read_json(entry['declaration']);team=(target/'AGENTS.md').read_text().strip()
-        checks={'project_instructions':json.dumps(decl['instructions'],ensure_ascii=False)[1:-1] in developer,'rule_pin':entry['pin'] in developer,'team_guidance':json.dumps(team,ensure_ascii=False)[1:-1] in user}
+        checks = match_prompt_input(
+            messages, project_instructions=decl['instructions'],
+            rule_pin=entry['pin'], team_guidance=team,
+        )
         if not all(checks.values()):raise RuntimeError('Desktop native context loading failed: '+', '.join(k for k,v in checks.items() if not v))
         if entry.get('private_skills'):
             checks['private_skills'] = context.verify_private_skills(entry, target, binary)
