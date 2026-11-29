@@ -12,18 +12,23 @@ project Skills from fixed source revisions using the [installation policy](../..
 preserving complete metadata and referenced resources. Global discovery does not
 prove a project-local package or its dependencies are available.
 
-Kimi Code 0.41.0 was verified with a project package in `.agents/skills`. MiniMax
-Code 3.1.6 was verified with the same entry prepared **before the first session
-in a new workspace**. Earlier MiniMax trials that created Skill roots after opening
-the workspace did not expose the package, even in another session. Preparing the
-package first is the verified procedure; the cause and hot-loading recovery of
-those earlier failures remain unverified. Do not restart a client's active sessions
-as a diagnostic shortcut.
+Keep team rules under their existing owner. The installed `setup-aiwb-context`
+renderer supports Codex and Trae. Kimi and MiniMax can consume root `AGENTS.md`
+and project Skills through their own workspace loaders.
 
-Both versions loaded the selected workspace's root `AGENTS.md`. Keep team rules
-under their existing owner. The installed `setup-aiwb-context` renderer currently
-supports Codex and Trae; this observation does not add Kimi or MiniMax private
-configuration adapters to it.
+## Observed on the home Mac, 2026-11-29
+
+| Client and condition | Native evidence |
+| --- | --- |
+| Kimi Code 2.5.2, fresh task | The session's `agents/main/wire.jsonl` contained the root rule marker and project Skill name in `profile.bind.systemPrompt`. A real Git worktree received its own marker. The no-tool replies reproduced the expected markers and Skill names. The unrelated checkout's bound prompt contained neither fixture value. |
+| MiniMax Code 3.1.19, package prepared before opening | The session's `llm-call.json` contained the rule marker and Skill in `systemPrompt`. An independently opened Git worktree received its own rule marker and its checked-out Skill. |
+| MiniMax, package added after the first turn | The first turn's system prompt omitted the Skill. On the next turn of the same conversation, the runtime appended a `skill-availability-update` outside the user's typed text. A fresh conversation at the same path included the Skill in its initial system prompt. |
+| MiniMax, package removed | After removing only the fixture and clicking **刷新** in **插件・技能**, a fresh conversation kept the workspace rule and omitted the Skill. This sequence leaves open whether refresh was necessary. An unrelated workspace received neither fixture. |
+
+The earlier Kimi 0.41.0 and MiniMax 3.1.6 checks covered preinstalled packages.
+Late-added roots were missing in earlier MiniMax trials. The 3.1.19 result applies
+to the local GUI and the tested directory layout. Use a fresh task or inspect the
+next turn's native update before restarting any client.
 
 ## Verify presence and absence
 
