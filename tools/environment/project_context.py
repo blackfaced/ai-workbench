@@ -491,19 +491,33 @@ def _project_table_header(abs_path):
     return '[projects.%s]' % json.dumps(abs_path, ensure_ascii=False)
 
 
+def global_trust_path(client):
+    return os.path.join(os.path.realpath(os.path.expanduser("~")), GLOBAL_TRUST_CONFIG[client][2:])
+
+
 def trust_status(text, abs_path):
     """Classify the current config for this project:
     'trusted' (idempotent, no change) | 'add' (no table / no trust_level key) |
     'blocked:<value>' (explicit untrusted / non-standard value -> refuse)."""
+    return trust_statuses(text, (abs_path,))[abs_path]
+
+
+def trust_statuses(text, abs_paths):
+    """Read trust for the requested checkout keys from one config snapshot."""
     parser = load_toml_parser()
     if parser is None:
         raise RuntimeError("TOML parser required")
     validate_toml(text, "global trust config")
-    table = parser.loads(text).get("projects", {}).get(abs_path)
-    if table is None or "trust_level" not in table:
-        return "add"
-    val = table["trust_level"]
-    return "trusted" if val == "trusted" else "blocked:%s" % val
+    projects = parser.loads(text).get("projects", {})
+    result = {}
+    for abs_path in abs_paths:
+        table = projects.get(abs_path)
+        if table is None or "trust_level" not in table:
+            result[abs_path] = "add"
+        else:
+            val = table["trust_level"]
+            result[abs_path] = "trusted" if val == "trusted" else "blocked:%s" % val
+    return result
 
 
 def ensure_trust(text, nl, abs_path):
@@ -548,7 +562,7 @@ def build_trust_plan(repo, clients, worktrees, manage_trust):
         blocked.append(("trust::repo", "cannot resolve realpath: %s" % exc))
         return changes, blocked, cleanups
     for client in clients:
-        glob = os.path.join(os.path.realpath(os.path.expanduser("~")), GLOBAL_TRUST_CONFIG[client][2:])
+        glob = global_trust_path(client)
         for ck in checkouts:
             cid = "trust::%s::%s" % (client, ck)
             if os.path.islink(glob):
@@ -908,7 +922,7 @@ def main(argv):
     for ck in [args.repo] + args.worktree:
         resources.extend(os.path.join(os.path.realpath(ck), rel) for rel in CLIENTS.values())
     # Every invocation reads trust, even when no trust mutation is authorized.
-    resources.extend(os.path.join(os.path.realpath(os.path.expanduser("~")), p[2:]) for p in GLOBAL_TRUST_CONFIG.values())
+    resources.extend(global_trust_path(client) for client in GLOBAL_TRUST_CONFIG)
     # Locks do not configure trust or native context. Keep through replanning
     # and state flush so different repos sharing a trust file cannot lose data.
     with context_io.locks(resources):
