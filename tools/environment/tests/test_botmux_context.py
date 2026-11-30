@@ -39,16 +39,16 @@ class Startup(unittest.TestCase):
         result=json.loads(r.stdout);self.assertEqual(result['status'],'PASS');self.assertEqual(result['analysis']['status'],'CURRENT');self.assertTrue(all(all(x.values()) for x in result['checks'].values()))
         paths=[self.wt/'.codex/config.toml',self.wt/'.trae/traecli.toml',self.home/'.codex/config.toml',self.home/'.trae/traecli.toml'];before=[p.read_bytes() for p in paths]
         self.assertIn(str(self.wt),paths[2].read_text());r=self.run_gate('--check-cwd',str(self.wt));self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(before,[p.read_bytes() for p in paths])
-    def cli_prepare_module(self):
+    def startup_module(self):
         import importlib.util
         sys.path.insert(0,str(TOOLS))
-        spec=importlib.util.spec_from_file_location('botmux_context_cli_reuse',TOOLS/'botmux_context.py')
+        spec=importlib.util.spec_from_file_location('context_startup_cli_reuse',TOOLS/'context_startup.py')
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
         return module
     def test_cli_launch_reuses_unchanged_checkout(self):
         # A direct CLI launch repeats this preflight on every start; an unchanged
         # checkout must be handed its prior receipt instead of re-verifying.
-        module=self.cli_prepare_module();receipt=self.wt/'.ai-workbench/project-context/cli-startup.json'
+        module=self.startup_module();receipt=self.wt/'.ai-workbench/project-context/cli-startup.json'
         first=module.prepare(str(self.registry),str(self.wt),receipt_name='cli-startup.json',native_cwd=str(self.wt),reuse=True)
         self.assertEqual(first['status'],'PASS');stamp=receipt.stat().st_mtime_ns
         second=module.prepare(str(self.registry),str(self.wt),receipt_name='cli-startup.json',native_cwd=str(self.wt),reuse=True)
@@ -57,7 +57,7 @@ class Startup(unittest.TestCase):
     def test_cli_launch_reverifies_after_client_update(self):
         # A client update can change what the client actually loads, so the
         # reuse must be dropped rather than trusting the stale receipt.
-        module=self.cli_prepare_module();receipt=self.wt/'.ai-workbench/project-context/cli-startup.json'
+        module=self.startup_module();receipt=self.wt/'.ai-workbench/project-context/cli-startup.json'
         module.prepare(str(self.registry),str(self.wt),receipt_name='cli-startup.json',native_cwd=str(self.wt),reuse=True)
         stamp=receipt.stat().st_mtime_ns
         client=Path(self.native).resolve();os.utime(client,(client.stat().st_atime,client.stat().st_mtime+2))
@@ -176,9 +176,15 @@ class Startup(unittest.TestCase):
         legacy=self.root/'legacy-release';legacy.mkdir()
         names={'project_context.py','env.py','context_io.py','context_declaration.py',
                'context_restore.py','install_project_context.py'}
-        for name in names:shutil.copy2(TOOLS/name,legacy/name)
-        (legacy/'release.json').write_text(json.dumps({'files':{name:hashlib.sha256((legacy/name).read_bytes()).hexdigest() for name in names}}))
-        self.assertEqual(set(module.verify(legacy)['files']),names)
+        pre_extraction = names | {'botmux_context.py', 'cli_context.py', 'native_worktree.py', 'skills_discovery.py'}
+        with_evidence = pre_extraction | {'context_evidence.py'}
+        for files in (names, pre_extraction, with_evidence):
+            with self.subTest(files=sorted(files)):
+                for name in files:
+                    shutil.copy2(TOOLS / name, legacy / name)
+                hashes = {name: hashlib.sha256((legacy / name).read_bytes()).hexdigest() for name in files}
+                (legacy / 'release.json').write_text(json.dumps({'files': hashes}))
+                self.assertEqual(module.verify(legacy)['files'], hashes)
     def test_unknown_launch_contract_degrades_and_starts_shell(self):
         # A launch shape this tool has not caught up with must not black out the
         # pane: record the degradation, warn, then hand the same argv to the shell.

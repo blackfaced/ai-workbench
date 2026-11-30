@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import unittest
@@ -86,6 +87,48 @@ else:
         env = dict(self.env, CODEX_SOURCE_TREE_PATH=str(self.repo), CODEX_WORKTREE_PATH=str(self.wt))
         return subprocess.run([sys.executable, str(TOOLS / 'native_worktree.py'), '--desktop',
                                '--registry', str(self.registry)], cwd=self.wt, env=env, text=True, capture_output=True)
+
+    def test_native_entries_run_without_botmux_adapter(self):
+        tools = self.root / 'native-tools'
+        tools.mkdir()
+        for path in TOOLS.glob('*.py'):
+            if path.name != 'botmux_context.py':
+                shutil.copy2(path, tools / path.name)
+        env = dict(self.env, CODEX_SOURCE_TREE_PATH=str(self.repo), CODEX_WORKTREE_PATH=str(self.wt))
+        env.pop('PYTHONPATH', None)
+        entries = [
+            ('native_worktree.py', ['--desktop'], 'native-worktree-startup.json'),
+            ('cli_context.py', ['--client', 'codex', '--', 'fixture prompt'], 'cli-startup.json'),
+        ]
+        for entry, args, receipt in entries:
+            with self.subTest(entry=entry):
+                result = subprocess.run(
+                    [sys.executable, tools / entry, '--registry', self.registry, *args],
+                    cwd=self.wt, env=env, text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                evidence = json.loads((self.wt / '.ai-workbench/project-context' / receipt).read_text())
+                self.assertEqual(evidence['status'], 'PASS')
+
+    def test_desktop_requires_team_guidance_in_user_input(self):
+        desktop = self.root / 'desktop-client'
+        desktop.write_text('#!' + sys.executable + '\n' + '''
+import json, tomllib
+from pathlib import Path
+project = tomllib.loads(Path('.codex/config.toml').read_text())['developer_instructions']
+team = Path('AGENTS.md').read_text()
+print(json.dumps([{'role': 'developer', 'content': project + '\\n' + team},
+                  {'role': 'user', 'content': team.splitlines()[0]}]))
+''')
+        desktop.chmod(0o755)
+        registry = json.loads(self.registry.read_text())
+        registry['desktop_client'] = str(desktop)
+        self.registry.write_text(json.dumps(registry))
+
+        result = self.run_desktop()
+        self.assertEqual(result.returncode, 78, result.stderr)
+        self.assertIn('Desktop native context loading failed: team_guidance', result.stderr)
+        self.assertFalse((self.wt / '.ai-workbench/project-context/native-worktree-startup.json').exists())
 
     def test_desktop_private_skill_repeated_setup_and_package_drift(self):
         package = self.register_private_skill()

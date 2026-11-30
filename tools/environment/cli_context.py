@@ -9,8 +9,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-import botmux_context as context
 import context_io
+import context_startup as context
 
 # Explicit installed-CLI argument contracts. Options following a prompt or --
 # are prompt data. Never persist argv or evaluate shell text.
