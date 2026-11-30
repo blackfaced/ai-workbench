@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 import context_io
+from context_release import ENTRY_ENV
 import context_startup as context
 
 # Explicit installed-CLI argument contracts. Options following a prompt or --
@@ -151,6 +152,7 @@ def main(argv=None):
         context_io.atomic_write(Path(a.registry).parent/'failures'/(key+'.json'), json.dumps(record,indent=2)+'\n')
         raise
     native_mode = ['--worktree-mode','git'] if registration is not None and native_requests and a.client == 'trae' else []
+    os.environ.pop(ENTRY_ENV, None)
     os.execv(native, [native, *defaults.get(a.client, []), *native_mode, *args])
 
 

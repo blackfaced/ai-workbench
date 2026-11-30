@@ -11,7 +11,7 @@ python3.11 tools/environment/install_project_context.py install --version <immut
 python3.11 tools/environment/install_project_context.py check --version <immutable-version>
 ```
 
-Default stable entry: `~/.local/bin/setup-aiwb-context`. Releases and the installation ledger live in `~/.local/share/setup-aiwb-tools/releases/`. The entry pins a release manifest, renderer, companion `env.py`, support modules and installer; it does not import a moving checkout. The source commit, dirty flag and payload hashes distinguish a local candidate from a committed release. Installation checks a real TOML parser and entry execution before success. No automatic Python package installation or client update.
+The fixed entry is `~/.local/bin/setup-aiwb-context`. Releases and the installation ledger live in `~/.local/share/setup-aiwb-tools/releases/`. The entry resolves the ledger's active release and verifies its manifest and payload. The installer checks the proposed release before activating it. After migration to the fixed entry, ordinary upgrades and rollbacks update the ledger without rewriting the entry. The source commit, dirty flag and payload hashes identify each release.
 
 For an upgrade use a new immutable version. To select a retained version:
 
@@ -34,7 +34,13 @@ Private native configuration is not Git-tracked. Keep a project-owned declaratio
 }
 ```
 
-Alternatively `rulesSource` supplies a local path and exact SHA-256. Relative paths stay within the project; an explicit absolute source is pinned and inspected, never executed. `profiles` maps selected legacy profile names to project-owned strings. `tracker.kind`, `tracker.idPattern`, `knowledgeSources`, `lazyPolicy` and `pack` are validated project input. Unknown fields, invalid values, missing pins and unsupported native paths fail rather than being ignored. Runtime checks are implemented by the bounded `context_declaration.py` validator; the schema documents the same input contract, not a general JSON-Schema execution engine.
+Use `rulesSource` with a local `path` and its exact `sha256`, or opt in to a fixed directory with `"rulesSource": {"directory": ".aiwb/rules"}`. Relative paths stay within the project. An explicit activation publishes a verified snapshot and selects it. To roll back the rules, activate a previously reviewed file with the same command.
+
+```sh
+setup-aiwb-context --repo <project> --declaration <project-declaration> --activate-rules <reviewed-rules-file>
+```
+
+`profiles` maps selected legacy profile names to project-owned strings. The `context_declaration.py` validator checks tracker, knowledge-source, lazy-policy and pack inputs. It refuses unknown fields, invalid values, incomplete sources and unsupported native paths.
 
 ```sh
 setup-aiwb-context --repo <project> --declaration <project-declaration>             # plan

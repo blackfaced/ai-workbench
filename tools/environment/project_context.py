@@ -100,12 +100,16 @@ def render_body(profile, pin, workenv, rules=None, settings=None):
         raise RuntimeError("project rules required: pass --declaration; existing owned blocks can be checked without one")
     # JSON basic string is also valid TOML; literal multiline keeps old shapes
     # when safe and basic-string fallback handles embedded literal delimiters.
-    text = "\n" + "\n".join(_provenance_lines(pin, workenv)) + "\n\n" + rules + "\n"
+    text = instruction_text(pin, workenv, rules)
     if "'''" not in text:
         lines = ["%s = '''" % FIELD] + text.split("\n")[:-1] + ["'''"]
     else:
         lines = [FIELD + " = " + json.dumps(text, ensure_ascii=False)]
     return lines + [key+" = "+str(value) for key,value in sorted((settings or {}).items())]
+
+
+def instruction_text(pin, workenv, rules):
+    return "\n" + "\n".join(_provenance_lines(pin, workenv)) + "\n\n" + rules + "\n"
 
 
 # --------------------------------------------------------------------------
@@ -773,6 +777,9 @@ def parse_args(argv):
     p.add_argument("--no-manage-trust", dest="manage_trust", action="store_false",
                    help="disable trust management")
     p.add_argument("--pin", default=DEFAULT_PIN, help="AIWB source pin recorded in block")
+    p.add_argument("--activate-rules", metavar="FILE", help="activate a rule snapshot in the declared rules directory")
+    p.add_argument("--managed-rules-revision", metavar="SHA256",
+                   help="use a previously resolved managed rule snapshot for this invocation")
     p.add_argument("--workenv", default=None, help="workenv reference recorded in block")
     p.add_argument("--apply", action="store_true", help="actually write (default = plan only)")
     p.add_argument("--check", action="store_true", help="assert no drift; rc!=1 on drift")
@@ -782,7 +789,11 @@ def parse_args(argv):
                         "are always refused)")
     p.add_argument("--restore", metavar="BACKUP", help="restore a snapshot by ts")
     p.add_argument("--dry-run", action="store_true")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.activate_rules and (args.apply or args.check or args.restore or args.worktree or args.dry_run
+                                or args.managed_rules_revision or args.manage_trust):
+        p.error("--activate-rules only updates the project rule source")
+    return args
 
 
 def _main(argv):
@@ -815,8 +826,21 @@ def _main(argv):
     workenv = args.workenv or profile
 
     import context_declaration
-    rules = context_declaration.rule_text(decl, profile, repo) if profile != "none" else None
-    plan = build_plan(repo, profile, args.pin, workenv, clients, args.worktree, rules, decl.get("clientSettings", {}))
+    directory = context_declaration.managed_rule_directory(decl, repo)
+    if args.activate_rules:
+        if directory is None:
+            raise RuntimeError('--activate-rules requires rulesSource.directory')
+        revision = context_declaration.activate_rules(directory, args.activate_rules)
+        print('Activated project rule revision ' + revision)
+        return 0
+    if args.managed_rules_revision and (directory is None or profile == "none"):
+        raise RuntimeError('--managed-rules-revision requires an active managed rules profile')
+    pin, managed_text = args.pin, None
+    if directory is not None and profile != "none":
+        pin, managed_text = context_declaration.managed_rule_snapshot(directory, args.managed_rules_revision)
+    rules = (context_declaration.rule_text(decl, profile, repo, managed_text=managed_text)
+             if profile != "none" else None)
+    plan = build_plan(repo, profile, pin, workenv, clients, args.worktree, rules, decl.get("clientSettings", {}))
 
     # Only an explicit runtime flag authorizes mutation of global trust. A
     # project declaration may request trust but cannot grant its own permission.

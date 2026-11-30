@@ -45,6 +45,52 @@ if '--worktree' in sys.argv:
         self.assertEqual(r.returncode,0,r.stderr);receipt=json.loads((self.wt/'.ai-workbench/project-context/native-worktree-startup.json').read_text());self.assertTrue(all(receipt['checks']['desktop'].values()))
         env['CODEX_SOURCE_TREE_PATH']=str(self.root);r=subprocess.run([sys.executable,str(TOOLS/'native_worktree.py'),'--registry',str(self.registry),'--desktop'],cwd=self.wt,env=env,capture_output=True,text=True);self.assertEqual(r.returncode,78)
 
+    def test_fixed_entry_startup_after_upgrade_and_rollback(self):
+        first = self.managed_installer_upgrade()
+        entry = self.installer.read_bytes()
+        env = dict(self.env, CODEX_SOURCE_TREE_PATH=str(self.repo), CODEX_WORKTREE_PATH=str(self.wt))
+        cases = (
+            ('botmux', ['--check-cwd', str(self.wt)], 'botmux-startup.json'),
+            ('cli', ['--client', 'codex', '--', 'fixture'], 'cli-startup.json'),
+            ('native-worktree', ['--desktop'], 'native-worktree-startup.json'),
+        )
+        for action, version in ((None, first.name), ('install', 'second'), ('rollback', first.name)):
+            with self.subTest(version=version, action=action):
+                if action is not None:
+                    result = subprocess.run(
+                        [sys.executable, TOOLS / 'install_project_context.py', action,
+                         '--root', first.parent, '--entry', self.installer, '--version', version],
+                        env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.installer.read_bytes(), entry)
+                for mode, args, receipt in cases:
+                    result = subprocess.run(
+                        [self.installer, '--startup', mode, '--registry', self.registry, *args],
+                        cwd=self.wt, env=env, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    evidence = json.loads((self.wt / '.ai-workbench/project-context' / receipt).read_text())
+                    self.assertEqual(evidence['installer']['version'], version)
+        registry = json.loads(self.registry.read_text())
+        shim = Path(registry['native_worktree']['shim'])
+        shim.write_text(
+            '#!' + sys.executable + '\nimport os, sys\n'
+            + 'entry = ' + repr(str(self.installer)) + '\n'
+            + 'registry = ' + repr(str(self.registry)) + '\n'
+            + 'os.execv(entry, [entry, "--startup", "git", "--registry", registry, "--", *sys.argv[1:]])\n'
+        )
+        registry['native_worktree']['shim_sha256'] = hashlib.sha256(shim.read_bytes()).hexdigest()
+        self.registry.write_text(json.dumps(registry))
+        result = subprocess.run(
+            [self.installer, '--startup', 'cli', '--registry', self.registry,
+             '--client', 'codex', '--', '--worktree', 'exec', 'fixture'],
+            cwd=self.repo, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = self.target / '.ai-workbench/project-context/native-worktree-startup.json'
+        self.assertEqual(json.loads(receipt.read_text())['installer']['version'], first.name)
+
     def register_private_skill(self):
         name = 'example-check'
         package = self.root / 'packages' / name

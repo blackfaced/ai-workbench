@@ -10,12 +10,13 @@ import subprocess
 import sys
 import tempfile
 import context_io
+from context_release import LAUNCHER_FORMAT, STARTUP_MODES, release_command, verify_payload
 
 FILES = (
     'project_context.py', 'env.py', 'context_io.py', 'context_declaration.py',
     'context_restore.py', 'botmux_context.py', 'cli_context.py', 'native_worktree.py',
     'install_project_context.py', 'skills_discovery.py', 'context_evidence.py',
-    'context_startup.py',
+    'context_startup.py', 'context_release.py',
 )
 HERE=Path(__file__).resolve().parent
 
@@ -29,10 +30,11 @@ def verify(root):
     m=json.loads((root/'release.json').read_text())
     # Accept the exact payload shapes of retained releases for check and rollback.
     current = set(FILES)
-    with_evidence = current - {'context_startup.py'}
+    previous_startup = current - {'context_release.py'}
+    with_evidence = previous_startup - {'context_startup.py'}
     with_skills = with_evidence - {'context_evidence.py'}
     previous = with_skills - {'skills_discovery.py'}
-    if set(m['files']) not in (current, with_evidence, with_skills, previous, previous-{'native_worktree.py'},
+    if set(m['files']) not in (current, previous_startup, with_evidence, with_skills, previous, previous-{'native_worktree.py'},
                                previous-{'cli_context.py','native_worktree.py'},
                                previous-{'botmux_context.py','cli_context.py','native_worktree.py'}):
         raise RuntimeError('release file set mismatch')
@@ -43,7 +45,7 @@ def verify(root):
 
 
 def launch_text(root, python, release_digest):
-    # Stable launcher owns no movable source path; pin all payload hashes.
+    # Recognize the version-pinned entry used before the active launcher.
     return ('#!'+python+'\n'+
         'import hashlib,json,os,runpy,sys\nfrom pathlib import Path\n'+
         'root=Path('+repr(str(root))+')\n'+
@@ -57,6 +59,11 @@ def launch_text(root, python, release_digest):
         ' sys.argv[0]=str(root/"project_context.py")\n'+
         ' runpy.run_path(sys.argv[0],run_name="__main__")\n'+
         'except (OSError,ValueError,RuntimeError) as e:\n sys.stderr.write(str(e)+"\\n");sys.exit(1)\n')
+
+
+def active_launch_text(base, python):
+    dispatcher = (HERE / 'context_release.py').read_text()
+    return '#!' + python + '\n' + dispatcher + '\nlaunch(Path(' + repr(str(base)) + '))\n'
 
 
 def main(argv=None):
@@ -106,9 +113,9 @@ def main(argv=None):
                     if stage.exists(): shutil.rmtree(stage)
             ledger['versions'][a.version]=m
         else:
-            m=verify(root)
             if a.version not in ledger['versions']: raise RuntimeError('release not registered in installation ledger')
-            if m != ledger['versions'][a.version]: raise RuntimeError('release manifest differs from registered identity')
+            m=ledger['versions'][a.version]
+            verify_payload(root, m)
         if a.action=='check':
             if ledger['active']!=a.version: raise RuntimeError('version installed but not active')
             if not entry.is_file(): raise RuntimeError('stable entry is missing')
@@ -117,17 +124,25 @@ def main(argv=None):
             print(json.dumps({'version':a.version,'root':str(root),'entry':str(entry),'verified':True}));return 0
         before_entry=entry.read_bytes() if entry.exists() else None
         before_state=state.read_bytes() if state.exists() else None
+        stable = ledger.get('launcher') == LAUNCHER_FORMAT and before_entry is not None
+        launcher = before_entry if stable else active_launch_text(base, os.path.abspath(a.python)).encode()
+        # Check the proposed release before changing the active pointer.
+        verify_payload(root, m)
+        for name in sorted({'project_context.py', *STARTUP_MODES.values()} & set(m['files'])):
+            subprocess.run([*release_command(root, m, name), '--help'], stdout=subprocess.DEVNULL, check=True)
         ledger['previous']=ledger['active'];ledger['active']=a.version
-        launcher=launch_text(root,m['python'],digest(root/'release.json'))
-        ledger['entry_sha256']=hashlib.sha256(launcher.encode()).hexdigest()
+        ledger['launcher']=LAUNCHER_FORMAT
+        ledger['entry_sha256']=hashlib.sha256(launcher).hexdigest()
         try:
-            context_io.atomic_write(entry,launcher)
-            entry.chmod(0o755)
+            if not stable:
+                context_io.atomic_write(entry,launcher)
+                entry.chmod(0o755)
             context_io.atomic_write(state,json.dumps(ledger,indent=2)+'\n')
             subprocess.run([str(entry),'--help'],stdout=subprocess.DEVNULL,check=True)
         except Exception:
-            if before_entry is not None: context_io.atomic_write(entry,before_entry)
-            elif entry.exists(): entry.unlink()
+            if not stable:
+                if before_entry is not None: context_io.atomic_write(entry,before_entry)
+                elif entry.exists(): entry.unlink()
             if before_state is not None: context_io.atomic_write(state,before_state)
             elif state.exists(): state.unlink()
             raise

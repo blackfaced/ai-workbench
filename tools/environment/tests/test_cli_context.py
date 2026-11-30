@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Direct launches reuse real renderer; isolated HOME and recording native CLI."""
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -104,6 +105,43 @@ class Direct(Startup):
         self.assertEqual(receipt.stat().st_mtime_ns, stamp)
         native = json.loads((self.root / 'native-record.json').read_text())
         self.assertEqual(native['args'], [*options, 'another prompt'])
+
+    def test_rule_directory_activation_refreshes_startup_without_registry_pin(self):
+        self.decl.write_text(json.dumps({
+            'rulesSource': {'directory': 'owned-rules'},
+            'additiveEntry': {'clients': ['codex', 'trae']},
+        }))
+        registry = json.loads(self.registry.read_text())
+        project = next(iter(registry['projects'].values()))
+        project.pop('pin')
+        project['declaration_sha256'] = hashlib.sha256(self.decl.read_bytes()).hexdigest()
+        registry_text = json.dumps(registry)
+        self.registry.write_text(registry_text)
+        source = self.root / 'rules.md'
+        receipt_path = self.wt / '.ai-workbench/project-context/cli-startup.json'
+        project_config = self.wt / '.codex/config.toml'
+        for raw in (b'First activated rule.', b'Second activated rule.\r\nKeep this line.', b'First activated rule.'):
+            source.write_bytes(raw)
+            result = subprocess.run(
+                [self.installer, '--repo', self.repo, '--declaration', self.decl, '--activate-rules', source],
+                env=self.env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = self.direct('exec', 'fixture')
+            self.assertEqual(result.returncode, 23, result.stderr)
+            revision = hashlib.sha256(raw).hexdigest()
+            receipt = json.loads(receipt_path.read_text())
+            self.assertEqual(receipt['pin'], revision)
+            self.assertIn(revision, project_config.read_text())
+            self.assertIn(raw.decode().replace('\r\n', '\n'), project_config.read_text())
+            self.assertEqual(self.registry.read_text(), registry_text)
+        snapshot = self.repo / 'owned-rules' / 'releases' / (revision + '.md')
+        snapshot.write_text('unapproved edit')
+        previous = project_config.read_bytes()
+        result = self.direct('exec', 'fixture')
+        self.assertEqual(result.returncode, 78, result.stderr)
+        self.assertIn('managed rule source digest mismatch', result.stderr)
+        self.assertEqual(project_config.read_bytes(), previous)
 
     def test_interactive_and_piped_stdin_survive_preflight(self):
         for args in [[],['exec','-']]:

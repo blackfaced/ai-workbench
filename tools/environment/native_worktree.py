@@ -11,6 +11,7 @@ import sys
 import uuid
 from context_evidence import match_prompt_input
 import context_io
+from context_release import ENTRY_ENV, GIT_RELEASE_ENV
 import context_startup as context
 
 
@@ -36,6 +37,8 @@ def arm(registry_path, target, entry, options, client):
     # Scoped to this native process tree. No global Git hook/PATH replacement.
     os.environ['AIWB_NATIVE_WORKTREE_TOKEN']=str(path)
     os.environ['AIWB_NATIVE_WORKTREE_OPTIONS']=json.dumps(options)
+    if os.environ.get(ENTRY_ENV):
+        os.environ[GIT_RELEASE_ENV] = Path(__file__).resolve().parent.name
     os.environ['PATH']=str(shim.parent)+os.pathsep+os.environ['PATH']
 
 
@@ -49,9 +52,12 @@ def prepare(registry_path, target, options=None, desktop=False):
         if not binary or not Path(binary).is_absolute():raise RuntimeError('Desktop native client is not registered')
         messages=json.loads(context.run([binary,'debug','prompt-input','Read-only Desktop startup context verification.'],target))
         decl=context.read_json(entry['declaration']);team=(target/'AGENTS.md').read_text().strip()
+        instructions = context.expected_project_instructions(
+            decl, Path(receipt['source']), receipt['pin'], entry['workenv'],
+        )
         checks = match_prompt_input(
-            messages, project_instructions=decl['instructions'],
-            rule_pin=entry['pin'], team_guidance=team,
+            messages, project_instructions=instructions,
+            rule_pin=receipt['pin'], team_guidance=team,
         )
         if not all(checks.values()):raise RuntimeError('Desktop native context loading failed: '+', '.join(k for k,v in checks.items() if not v))
         if entry.get('private_skills'):
