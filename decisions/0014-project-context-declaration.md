@@ -27,9 +27,11 @@ Restore validates component identity, target/checkout relation or ledger provena
 
 ## Stable installation
 
-`install_project_context.py` copies the renderer, companion `env.py`, its support modules and installer into an immutable named release, records every payload digest and source identity, and writes an ownership-guarded stable launcher. The launcher pins the release manifest and verifies payload hashes before dispatch. No launcher imports a moving worktree or main path.
+`install_project_context.py` copies the renderer, companion `env.py`, support modules and installer into an immutable named release. The fixed launcher reads the active release from the owner-managed ledger and verifies its registered manifest and payload. Each startup uses its selected release for the renderer and native worktree preparation.
 
 Install/check/rollback are explicit. Upgrade selects a new version; old releases remain. Installation does not apply context or trust to business repositories. Runtime installation and source merge/publication are different operations. Candidate content must retain its dirty/source status honestly until committed.
+
+A project may declare a fixed `rulesSource.directory`. An explicit activation writes an immutable rule snapshot named by its content SHA-256 and updates the directory's active record. Startup resolves that record once and verifies the selected snapshot in the rendered native context. The registry continues to approve the declaration that owns the directory. Legacy file-and-digest declarations retain their behavior.
 
 ## Verification gates
 

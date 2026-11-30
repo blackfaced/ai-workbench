@@ -245,7 +245,8 @@ class Boundaries(unittest.TestCase):
             return subprocess.run([sys.executable,str(installer),action,'--root',str(base),'--entry',str(entry),'--version',version],env=self.env,capture_output=True,text=True)
         for a,v in [('install','test-v1'),('check','test-v1'),('install','test-v2'),('check','test-v2'),('rollback','test-v1'),('check','test-v1')]:
             p=run(a,v);self.assertEqual(p.returncode,0,p.stdout+p.stderr)
-        self.assertIn('test-v1',entry.read_text());self.assertNotIn(str(TOOLS),entry.read_text())
+        self.assertEqual(json.loads((base/'installation.json').read_text())['active'], 'test-v1')
+        self.assertNotIn(str(TOOLS),entry.read_text())
         manifest=base/'test-v1/release.json'
         original=manifest.read_bytes();manifest.write_text('{}')
         p=subprocess.run([str(entry),'--help'],env=self.env,capture_output=True)
@@ -261,6 +262,29 @@ class Boundaries(unittest.TestCase):
                 self.assertIn(f'installed payload drift: {name}', p.stderr)
                 payload.write_bytes(original)
         entry.write_text(entry.read_text()+'# user edit\n');self.assertNotEqual(run('rollback','test-v2').returncode,0)
+
+    def test_startup_entry_follows_activation_without_rewriting_launcher(self):
+        root = self.root / 'releases'
+        entry = self.root / 'bin' / 'setup-aiwb-context'
+        def activate(action, version):
+            result = subprocess.run(
+                [sys.executable, TOOLS / 'install_project_context.py', action,
+                 '--root', root, '--entry', entry, '--version', version],
+                env=self.env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        activate('install', 'first')
+        launcher = entry.read_bytes(), entry.stat().st_ino
+        for action, version in (('install', 'second'), ('rollback', 'first')):
+            activate(action, version)
+            self.assertEqual((entry.read_bytes(), entry.stat().st_ino), launcher)
+            self.assertEqual(json.loads((root / 'installation.json').read_text())['active'], version)
+            for mode in ('botmux', 'cli', 'native-worktree'):
+                result = subprocess.run([entry, '--startup', mode, '--help'], env=self.env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('--registry', result.stdout)
     def test_upgrade_different_payload_and_deleted_source(self):
         import install_project_context as installer
         source=self.root/'source';source.mkdir()
@@ -269,19 +293,29 @@ class Boundaries(unittest.TestCase):
         def install(v):
             return subprocess.run([sys.executable,str(source/'install_project_context.py'),'install','--root',str(base),'--entry',str(entry),'--version',v],env=self.env,capture_output=True,text=True)
         self.assertEqual(install('v1').returncode,0)
+        launcher = entry.read_bytes()
         with (source/'project_context.py').open('a') as h:h.write('\n# changed candidate payload\n')
+        added = 'fixture_payload.py'
+        (source / added).write_text('FIXTURE = True\n')
+        installer_source = source / 'install_project_context.py'
+        code = installer_source.read_text()
+        anchor = "'context_startup.py', 'context_release.py',"
+        self.assertEqual(code.count(anchor), 1)
+        installer_source.write_text(code.replace(anchor, anchor + repr(added) + ','))
         self.assertNotEqual(install('v1').returncode,0)
         self.assertEqual(install('v2').returncode,0)
         one=json.loads((base/'v1/release.json').read_text());two=json.loads((base/'v2/release.json').read_text())
         self.assertNotEqual(one['files']['project_context.py'],two['files']['project_context.py'])
+        self.assertIn(added, two['files'])
+        self.assertEqual(entry.read_bytes(), launcher)
         shutil.rmtree(source)
         self.assertEqual(subprocess.run([str(entry),'--help'],env=self.env,capture_output=True).returncode,0)
         p=subprocess.run([sys.executable,str(base/'v2/install_project_context.py'),'rollback','--root',str(base),'--entry',str(entry),'--version','v1'],env=self.env,capture_output=True)
         self.assertEqual(p.returncode,0,p.stderr)
-        self.assertIn('/v1',entry.read_text())
+        self.assertEqual(json.loads((base/'installation.json').read_text())['active'], 'v1')
+        self.assertEqual(entry.read_bytes(), launcher)
         self.assertEqual(subprocess.run([str(entry),'--help'],env=self.env,capture_output=True).returncode,0)
     def test_install_check_requires_present_executable_working_entry(self):
-        import install_project_context as installer_module
         base=self.root/'releases';entry=self.root/'bin/context';installer=TOOLS/'install_project_context.py'
         def run(action):
             return subprocess.run([sys.executable,str(installer),action,'--root',str(base),'--entry',str(entry),
@@ -303,9 +337,7 @@ class Boundaries(unittest.TestCase):
         python=self.root/'retired-python';shutil.copyfile(shutil.which('false'),python);python.chmod(0o755)
         manifest=base/'v1/release.json';release=json.loads(manifest.read_text());release['python']=str(python)
         manifest.write_text(json.dumps(release,indent=2)+'\n')
-        entry.write_text(installer_module.launch_text(base/'v1',str(python),hashlib.sha256(manifest.read_bytes()).hexdigest()))
-        entry.chmod(0o755)
-        state=json.loads(ledger);state['versions']['v1']=release;state['entry_sha256']=hashlib.sha256(entry.read_bytes()).hexdigest()
+        state=json.loads(ledger);state['versions']['v1']=release
         (base/'installation.json').write_text(json.dumps(state));ledger=(base/'installation.json').read_bytes()
         for broken in ['failed-launch','missing-python']:
             with self.subTest(broken=broken):

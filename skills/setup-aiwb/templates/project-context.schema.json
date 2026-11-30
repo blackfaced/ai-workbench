@@ -10,8 +10,16 @@
     "instructions": {"type": "string", "minLength": 1},
     "profiles": {"type": "object", "additionalProperties": {"type": "string", "minLength": 1}},
     "rulesSource": {
-      "type": "object", "additionalProperties": false, "required": ["path", "sha256"],
-      "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "directory": {"type": "string", "minLength": 1}
+      },
+      "oneOf": [
+        {"required": ["path", "sha256"], "maxProperties": 2},
+        {"required": ["directory"], "maxProperties": 1}
+      ]
     },
     "tracker": {
       "type": "object", "additionalProperties": false,

@@ -2,13 +2,16 @@
 import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 from context_evidence import match_prompt_input
+import context_declaration
 import context_io
-from project_context import global_trust_path, trust_statuses
+from context_release import ENTRY_ENV, LAUNCHER_FORMAT, read_release, release_command
+from project_context import CLIENTS, global_trust_path, instruction_text, trust_statuses
 
 
 def digest(path):
@@ -88,11 +91,27 @@ def verify_private_skills(entry, target, binary):
     return {name: True for name in packages}
 
 
+def active_installer(base, path, expected, actual, version=None):
+    root, manifest, manifest_sha = read_release(base, path, version)
+    status = 'UPGRADED' if expected and actual != expected else 'CURRENT'
+    evidence = {'status': status, 'version': root.name, 'expected': expected,
+                'actual': actual, 'release_sha256': manifest_sha}
+    return evidence, release_command(root, manifest, 'project_context.py')
+
+
 def installer_status(path, expected):
     """A verified owner-managed upgrade is advisory, not source corruption."""
     actual = digest(path)
+    stable_entry = os.environ.get(ENTRY_ENV)
+    if stable_entry:
+        if str(path) != stable_entry:
+            raise RuntimeError('startup entry differs from registered installer')
+        # The entry already selected this module's release. Resolve the same
+        # retained version even if another process has changed active.
+        root = Path(__file__).resolve().parent
+        return active_installer(root.parent, path, expected, actual, root.name)
     if actual == expected and expected:
-        return {'status': 'CURRENT', 'expected': expected, 'actual': actual}
+        return {'status': 'CURRENT', 'expected': expected, 'actual': actual}, [str(path)]
     if not actual:
         raise RuntimeError('registered installer missing: ' + str(path))
     # The stable entry changes on install/rollback. Authenticate it against
@@ -101,6 +120,8 @@ def installer_status(path, expected):
     import install_project_context as install
     base = Path.home() / '.local/share/setup-aiwb-tools/releases'
     ledger = read_json(base / 'installation.json')
+    if ledger.get('launcher') == LAUNCHER_FORMAT:
+        return active_installer(base, path, expected, actual)
     version = ledger.get('active')
     if (ledger.get('entry') != str(path) or actual != ledger.get('entry_sha256')
             or not isinstance(version, str) or not version
@@ -113,7 +134,7 @@ def installer_status(path, expected):
     launcher = install.launch_text(root, manifest['python'], digest(root / 'release.json'))
     if hashlib.sha256(launcher.encode()).hexdigest() != actual:
         raise RuntimeError('registered installer launcher differs from managed release')
-    return {'status': 'UPGRADED', 'version': version, 'expected': expected, 'actual': actual}
+    return {'status': 'UPGRADED', 'version': version, 'expected': expected, 'actual': actual}, [str(path)]
 
 
 def run(command, cwd):
@@ -186,12 +207,13 @@ def project_trust_digest(source, target, clients):
 
 def verified_fingerprint(registry_path, declaration, target, head, team_hash, clients,
                          companions, installer_sha, *, client_options_sha256,
-                         project_trust_sha256):
+                         project_trust_sha256, rule_pin):
     """Record the inputs to compare on a later startup."""
     return {
         'registry_sha256': digest(registry_path),
         'declaration_sha256': digest(declaration),
         'installer_sha256': installer_sha,
+        'rule_pin': rule_pin,
         'target_head': head,
         'team_sha256': team_hash,
         'native_configs': {rel: digest(target / rel) for rel in ['.codex/config.toml', '.trae/traecli.toml']},
@@ -217,8 +239,18 @@ def reusable_receipt(path, fingerprint, native_cwd):
     return prior
 
 
+def expected_project_instructions(decl, source, rule_pin, workenv, managed_text=None):
+    directory = context_declaration.managed_rule_directory(decl, source)
+    if directory is None:
+        return decl['instructions']
+    if managed_text is None:
+        _, managed_text = context_declaration.managed_rule_snapshot(directory, rule_pin)
+    rules = context_declaration.rule_text(decl, 'project', source, managed_text=managed_text)
+    return instruction_text(rule_pin, workenv, rules).strip('\n')
+
+
 def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options=None,
-            reuse=False, persist_receipt=True):
+            reuse=False, persist_receipt=True, rules_revision=None):
     """Prepare a registered checkout and return its native startup receipt."""
     registry_hash = digest(registry_path)
     registry = read_json(registry_path)
@@ -250,10 +282,18 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
     warnings = []
     with context_io.locks([str(source / '.ai-workbench/botmux-startup')]):
         pinned(registry_path, registry_hash)
-        installed = installer_status(installer, registry['installer']['sha256'])
+        installed, renderer = installer_status(installer, registry['installer'].get('sha256'))
+        installer_identity = installed.get('release_sha256', installed['actual'])
         if installed['status'] == 'UPGRADED':
             warnings.append('verified installer version differs from startup registration: ' + installed['version'])
         pinned(declaration, entry['declaration_sha256'])
+        decl = read_json(declaration)
+        context_declaration.validate(decl, CLIENTS)
+        rules_directory = context_declaration.managed_rule_directory(decl, source)
+        if rules_directory is None:
+            rule_pin, managed_text = entry['pin'], None
+        else:
+            rule_pin, managed_text = context_declaration.managed_rule_snapshot(rules_directory, rules_revision)
         for path, sha in entry['companions'].items():
             pinned(Path(path), sha)
         analysis = analysis_status(entry, target)
@@ -307,9 +347,11 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
             if current is not None and current != artifact['sha256'] and artifact.get('seed_only') is not True:
                 raise RuntimeError('native companion conflict; preserve existing file: ' + rel)
             copies.append((src, dest, current))
-        command = [str(installer), '--repo', str(source), '--declaration',
-                   str(declaration), '--profile', 'project', '--pin', entry['pin'],
+        command = [*renderer, '--repo', str(source), '--declaration',
+                   str(declaration), '--profile', 'project', '--pin', rule_pin,
                    '--workenv', entry['workenv']]
+        if rules_directory is not None:
+            command += ['--managed-rules-revision', rule_pin]
         if target != source:
             command += ['--worktree', str(target)]
         # Registry installation is explicit owner authorization for the exact
@@ -329,9 +371,9 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
             # it verified has actually changed.
             prior_fingerprint = verified_fingerprint(registry_path, declaration, target,
                                                      analysis['target_revision'], team_hash,
-                                                     registry['clients'], copies, installed['actual'],
+                                                     registry['clients'], copies, installer_identity,
                                                      client_options_sha256=options_sha,
-                                                     project_trust_sha256=trust_sha)
+                                                     project_trust_sha256=trust_sha, rule_pin=rule_pin)
             prior = reusable_receipt(target / '.ai-workbench/project-context' / receipt_name,
                                      prior_fingerprint, native_cwd or target)
             if (prior is not None and not skill_links and
@@ -355,14 +397,14 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
             context_io.guard(dest.parent)
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.symlink_to(package, target_is_directory=True)
-        decl = read_json(declaration)
+        instructions = expected_project_instructions(decl, source, rule_pin, entry['workenv'], managed_text)
         checks = {}
         for client, executable in registry['clients'].items():
             raw = run([executable, *probe_options[client], 'debug', 'prompt-input',
                        'Read-only startup context verification.'], native_cwd or target)
             checks[client] = match_prompt_input(
-                json.loads(raw), project_instructions=decl['instructions'],
-                rule_pin=entry['pin'], team_guidance=team,
+                json.loads(raw), project_instructions=instructions,
+                rule_pin=rule_pin, team_guidance=team,
             )
             # Project instructions and rule pin are core context: their
             # absence blocks startup. Team guidance (AGENTS.md) is best-effort:
@@ -379,7 +421,7 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
             raise RuntimeError('project trust changed during startup verification')
         receipt = {'status':'PASS', 'verified_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),
                    'cwd':str(target), 'source':str(source), 'common_dir':common,
-                   'target_head':analysis['target_revision'], 'pin':entry['pin'],
+                   'target_head':analysis['target_revision'], 'pin':rule_pin,
                    'analysis':analysis, 'team_guidance':{'sha256':team_hash, 'differs_from_registration':team_hash != entry['team_sha256']},
                    'registry_sha256':digest(registry_path), 'declaration_sha256':digest(declaration),
                    'installer':installed, 'checks':checks, 'warnings':warnings, 'native_companions': {str(dest.relative_to(target)): {'sha256':digest(dest), 'source':str(src), 'created':current is None} for src,dest,current in copies}}
@@ -391,9 +433,9 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
         # this pass actually left on disk, not what it was about to write.
         receipt['launch_fingerprint'] = verified_fingerprint(registry_path, declaration, target,
                                                              analysis['target_revision'], team_hash,
-                                                             registry['clients'], copies, installed['actual'],
+                                                             registry['clients'], copies, installer_identity,
                                                              client_options_sha256=options_sha,
-                                                             project_trust_sha256=trust_sha)
+                                                             project_trust_sha256=trust_sha, rule_pin=rule_pin)
         output = target / '.ai-workbench/project-context' / receipt_name
         if persist_receipt:
             context_io.atomic_write(output, json.dumps(receipt, indent=2)+'\n')

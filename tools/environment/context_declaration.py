@@ -4,6 +4,7 @@ import json
 import os
 import re
 from pathlib import Path
+import context_io
 
 
 ROOT_FIELDS = {'version','tracker','commitConvention','knowledgeSources','lazyPolicy',
@@ -83,27 +84,82 @@ def validate(decl, clients):
     for name,body in profiles.items(): string(name,'profile'); string(body,'profile instructions')
     if 'instructions' in decl: string(decl['instructions'],'instructions')
     if 'rulesSource' in decl:
-        fields(decl['rulesSource'], {'path','sha256'}, 'rulesSource')
-        string(decl['rulesSource'].get('path'), 'rulesSource.path')
-        if not re.fullmatch('[0-9a-f]{64}', str(decl['rulesSource'].get('sha256',''))):
-            raise RuntimeError('rulesSource requires sha256 pin')
+        source = decl['rulesSource']
+        fields(source, {'path', 'sha256', 'directory'}, 'rulesSource')
+        if 'directory' in source:
+            fields(source, {'directory'}, 'managed rulesSource')
+            string(source['directory'], 'rulesSource.directory')
+        else:
+            string(source.get('path'), 'rulesSource.path')
+            if not re.fullmatch('[0-9a-f]{64}', str(source.get('sha256', ''))):
+                raise RuntimeError('rulesSource requires sha256 pin')
     return chosen
 
 
-def rule_text(decl, profile, repo):
+def project_source_path(repo, value):
+    path = Path(value)
+    if not path.is_absolute():
+        root = Path(repo).resolve()
+        path = root / path
+        if os.path.commonpath([str(root), str(path.resolve())]) != str(root):
+            raise RuntimeError('relative rule source escapes project')
+    return Path(context_io.guard(path))
+
+
+def managed_rule_directory(decl, repo):
+    value = decl.get('rulesSource', {}).get('directory')
+    return project_source_path(repo, value) if value is not None else None
+
+
+def managed_rule_snapshot(directory, revision=None):
+    if revision is None:
+        marker = Path(context_io.guard(directory / 'active.json'))
+        state = json.loads(marker.read_bytes())
+        if (not isinstance(state, dict) or set(state) != {'version', 'sha256'}
+                or type(state['version']) is not int or state['version'] != 1):
+            raise RuntimeError('invalid managed rules activation')
+        revision = state['sha256']
+    if not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{64}', revision):
+        raise RuntimeError('invalid managed rules revision')
+    path = Path(context_io.guard(directory / 'releases' / (revision + '.md')))
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != revision:
+        raise RuntimeError('managed rule source digest mismatch')
+    text = raw.decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
+    return revision, string(text, 'rules')
+
+
+def activate_rules(directory, source):
+    raw = Path(context_io.guard(source)).read_bytes()
+    string(raw.decode('utf-8'), 'rules')
+    revision = hashlib.sha256(raw).hexdigest()
+    marker = directory / 'active.json'
+    with context_io.locks([str(marker)]):
+        before = context_io.fingerprint(marker)
+        if before is not None and managed_rule_snapshot(directory)[0] == revision:
+            return revision
+        snapshot = directory / 'releases' / (revision + '.md')
+        existing = context_io.fingerprint(snapshot)
+        if existing is None:
+            context_io.atomic_write(snapshot, raw, expected=None)
+        elif existing != revision:
+            raise RuntimeError('managed rule source digest mismatch')
+        context_io.atomic_write(marker, json.dumps({'version': 1, 'sha256': revision}) + '\n',
+                                expected=before)
+    return revision
+
+
+def rule_text(decl, profile, repo, *, managed_text=None):
     parts = []
     direct = decl.get('profiles', {}).get(profile, decl.get('instructions'))
     if direct: parts.append(direct)
     source = decl.get('rulesSource')
-    if source:
-        path = Path(source['path'])
-        if not path.is_absolute():
-            root = Path(repo).resolve()
-            path = root / path
-            if os.path.commonpath([str(root),str(path.resolve())]) != str(root):
-                raise RuntimeError('relative rule source escapes project')
-        from context_io import guard
-        guard(path)
+    if source and 'directory' in source:
+        if managed_text is None:
+            _, managed_text = managed_rule_snapshot(managed_rule_directory(decl, repo))
+        parts.append(managed_text)
+    elif source:
+        path = project_source_path(repo, source['path'])
         raw = path.read_bytes()
         if hashlib.sha256(raw).hexdigest() != source['sha256']:
             raise RuntimeError('project rule source digest mismatch')

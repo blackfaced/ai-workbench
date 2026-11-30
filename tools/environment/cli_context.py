@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 import context_io
+from context_release import ENTRY_ENV
 import context_startup as context
 
 # Explicit installed-CLI argument contracts. Options following a prompt or --
@@ -138,12 +139,16 @@ def main(argv=None):
             # from reentering these wrappers. Native retains original argv/cwd.
             # A direct CLI launch repeats this preflight on every start, so reuse
             # a still-accurate receipt instead of re-running apply/check/loading.
-            context.prepare(a.registry, target, receipt_name='cli-startup.json',
-                            native_cwd=selected, reuse=True,
-                            client_options={client: defaults.get(client, []) + (diagnostic if client == a.client else []) for client in registry['clients']})
+            options = {
+                client: defaults.get(client, []) + (diagnostic if client == a.client else [])
+                for client in registry['clients']
+            }
+            receipt = context.prepare(a.registry, target, receipt_name='cli-startup.json',
+                                      native_cwd=selected, reuse=True, client_options=options)
             if native_requests:
                 import native_worktree
-                native_worktree.arm(a.registry,target,entry,{client:defaults.get(client,[])+(diagnostic if client==a.client else []) for client in registry['clients']},a.client)
+                native_worktree.arm(a.registry, target, entry, options, a.client,
+                                    rules_revision=receipt['pin'])
     except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         record = {'status':'BLOCKED', 'error_code':'AIWB_CONTEXT_STARTUP_BLOCKED',
                   'cwd':str(selected), 'verified_at':datetime.datetime.now(datetime.timezone.utc).isoformat(), 'reason':str(exc)}
@@ -151,6 +156,7 @@ def main(argv=None):
         context_io.atomic_write(Path(a.registry).parent/'failures'/(key+'.json'), json.dumps(record,indent=2)+'\n')
         raise
     native_mode = ['--worktree-mode','git'] if registration is not None and native_requests and a.client == 'trae' else []
+    os.environ.pop(ENTRY_ENV, None)
     os.execv(native, [native, *defaults.get(a.client, []), *native_mode, *args])
 
 

@@ -11,6 +11,7 @@ import sys
 import uuid
 from context_evidence import match_prompt_input
 import context_io
+from context_release import ENTRY_ENV, GIT_RELEASE_ENV
 import context_startup as context
 
 
@@ -19,7 +20,7 @@ def failure(registry, cwd, exc):
     context_io.atomic_write(Path(registry).parent/'failures'/(key+'.json'),json.dumps({'status':'BLOCKED','error_code':'AIWB_CONTEXT_STARTUP_BLOCKED','cwd':str(Path(cwd).resolve()),'verified_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'reason':str(exc)},indent=2)+'\n')
 
 
-def arm(registry_path, target, entry, options, client):
+def arm(registry_path, target, entry, options, client, *, rules_revision=None):
     registry=context.read_json(registry_path)
     integration=registry.get('native_worktree')
     if not isinstance(integration,dict):raise RuntimeError('native worktree integration is not installed')
@@ -32,16 +33,22 @@ def arm(registry_path, target, entry, options, client):
         raise RuntimeError('native worktree client version requires revalidation: '+client)
     root=Path(registry_path).parent/'pending';root.mkdir(exist_ok=True,mode=0o700)
     path=root/(uuid.uuid4().hex+'.json')
-    context_io.atomic_write(path,json.dumps({'status':'ARMED','source':str(target),'common_dir':context.git(target,'rev-parse','--path-format=absolute','--git-common-dir'),'client':client,'target':None,'pid':os.getpid()},indent=2)+'\n')
+    state = {'status': 'ARMED', 'source': str(target),
+             'common_dir': context.git(target, 'rev-parse', '--path-format=absolute', '--git-common-dir'),
+             'client': client, 'target': None, 'pid': os.getpid(), 'rules_revision': rules_revision}
+    context_io.atomic_write(path, json.dumps(state, indent=2) + '\n')
     # Scoped to this native process tree. No global Git hook/PATH replacement.
     os.environ['AIWB_NATIVE_WORKTREE_TOKEN']=str(path)
     os.environ['AIWB_NATIVE_WORKTREE_OPTIONS']=json.dumps(options)
+    if os.environ.get(ENTRY_ENV):
+        os.environ[GIT_RELEASE_ENV] = Path(__file__).resolve().parent.name
     os.environ['PATH']=str(shim.parent)+os.pathsep+os.environ['PATH']
 
 
-def prepare(registry_path, target, options=None, desktop=False):
+def prepare(registry_path, target, options=None, desktop=False, *, rules_revision=None):
     target=Path(target).resolve(strict=True)
-    receipt=context.prepare(registry_path,target,receipt_name='native-worktree-startup.json',native_cwd=target,client_options=options,persist_receipt=False)
+    receipt=context.prepare(registry_path,target,receipt_name='native-worktree-startup.json',native_cwd=target,
+                            client_options=options,persist_receipt=False,rules_revision=rules_revision)
     if receipt['status']!='PASS':raise RuntimeError('native worktree repository is not registered')
     if desktop:
         registry=context.read_json(registry_path);entry=registry['projects'][receipt['common_dir']]
@@ -49,9 +56,12 @@ def prepare(registry_path, target, options=None, desktop=False):
         if not binary or not Path(binary).is_absolute():raise RuntimeError('Desktop native client is not registered')
         messages=json.loads(context.run([binary,'debug','prompt-input','Read-only Desktop startup context verification.'],target))
         decl=context.read_json(entry['declaration']);team=(target/'AGENTS.md').read_text().strip()
+        instructions = context.expected_project_instructions(
+            decl, Path(receipt['source']), receipt['pin'], entry['workenv'],
+        )
         checks = match_prompt_input(
-            messages, project_instructions=decl['instructions'],
-            rule_pin=entry['pin'], team_guidance=team,
+            messages, project_instructions=instructions,
+            rule_pin=receipt['pin'], team_guidance=team,
         )
         if not all(checks.values()):raise RuntimeError('Desktop native context loading failed: '+', '.join(k for k,v in checks.items() if not v))
         if entry.get('private_skills'):
@@ -97,7 +107,7 @@ def git_proxy(registry_path,args):
             if context.git(target,'rev-parse','--path-format=absolute','--git-common-dir')!=state['common_dir']:raise RuntimeError('native checkout identity drift')
             os.environ['AIWB_NATIVE_WORKTREE_PREPARING']='1'
             options=json.loads(os.environ.get('AIWB_NATIVE_WORKTREE_OPTIONS','{}'))
-            receipt=prepare(registry_path,target,options)
+            receipt=prepare(registry_path, target, options, rules_revision=state.get('rules_revision'))
             state.update(status='PASS',verified_at=receipt['verified_at'])
             context_io.atomic_write(path,json.dumps(state,indent=2)+'\n')
         except (RuntimeError,OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:

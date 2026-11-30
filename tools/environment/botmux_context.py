@@ -24,6 +24,7 @@ from pathlib import Path
 import subprocess
 import sys
 import context_io
+from context_release import ENTRY_ENV
 import context_startup
 
 
@@ -103,6 +104,7 @@ def main(argv=None):
         reason = 'unsupported Botmux bash launch arguments'
         remember_degraded(a.registry, reason)
         sys.stderr.write('AIWB_CONTEXT_LAUNCH_DEGRADED: '+reason+'; starting the shell without preflight\n')
+        os.environ.pop(ENTRY_ENV, None)
         os.execv(a.shell or '/bin/bash', [a.shell or '/bin/bash'] + args)
     try:
         context_startup.prepare(a.registry, cwd, receipt_name="botmux-startup.json")
@@ -117,6 +119,7 @@ def main(argv=None):
         except (RuntimeError, OSError):
             pass
         raise
+    os.environ.pop(ENTRY_ENV, None)
     os.execv(a.shell, [a.shell] + args)
 
 
