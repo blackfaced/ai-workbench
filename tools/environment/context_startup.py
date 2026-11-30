@@ -250,7 +250,7 @@ def expected_project_instructions(decl, source, rule_pin, workenv, managed_text=
 
 
 def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options=None,
-            reuse=False, persist_receipt=True):
+            reuse=False, persist_receipt=True, rules_revision=None):
     """Prepare a registered checkout and return its native startup receipt."""
     registry_hash = digest(registry_path)
     registry = read_json(registry_path)
@@ -293,7 +293,7 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
         if rules_directory is None:
             rule_pin, managed_text = entry['pin'], None
         else:
-            rule_pin, managed_text = context_declaration.managed_rule_snapshot(rules_directory)
+            rule_pin, managed_text = context_declaration.managed_rule_snapshot(rules_directory, rules_revision)
         for path, sha in entry['companions'].items():
             pinned(Path(path), sha)
         analysis = analysis_status(entry, target)

@@ -81,7 +81,31 @@ if '--worktree' in sys.argv:
             + 'os.execv(entry, [entry, "--startup", "git", "--registry", registry, "--", *sys.argv[1:]])\n'
         )
         registry['native_worktree']['shim_sha256'] = hashlib.sha256(shim.read_bytes()).hexdigest()
+        declaration = json.loads(self.decl.read_text())
+        declaration['rulesSource'] = {'directory': 'rules'}
+        self.decl.write_text(json.dumps(declaration))
+        project = next(iter(registry['projects'].values()))
+        project.pop('pin')
+        project['declaration_sha256'] = hashlib.sha256(self.decl.read_bytes()).hexdigest()
         self.registry.write_text(json.dumps(registry))
+
+        first_rule = self.root / 'first.md'
+        first_rule.write_text('First active rule.')
+        second_rule = self.root / 'second.md'
+        second_rule.write_text('Second active rule.')
+        activate_rules = [self.installer, '--repo', self.repo, '--declaration', self.decl, '--activate-rules']
+        result = subprocess.run([*activate_rules, first_rule], cwd=self.repo, env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        # Cross both activation boundaries after CLI preflight and before the
+        # native process starts worktree materialization.
+        activate_release = [sys.executable, TOOLS / 'install_project_context.py', 'rollback',
+                            '--root', first.parent, '--entry', self.installer, '--version', 'second']
+        branch = "if '--worktree' in sys.argv:\n"
+        insert = ''.join(f' subprocess.run({[str(arg) for arg in argv]!r}, check=True, stdout=subprocess.DEVNULL)\n'
+                         for argv in (activate_release, [*activate_rules, second_rule]))
+        self.native.write_text(self.native.read_text().replace(branch, branch + insert, 1))
         result = subprocess.run(
             [self.installer, '--startup', 'cli', '--registry', self.registry,
              '--client', 'codex', '--', '--worktree', 'exec', 'fixture'],
@@ -89,7 +113,17 @@ if '--worktree' in sys.argv:
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         receipt = self.target / '.ai-workbench/project-context/native-worktree-startup.json'
-        self.assertEqual(json.loads(receipt.read_text())['installer']['version'], first.name)
+        in_flight = json.loads(receipt.read_text())
+        self.assertEqual(in_flight['installer']['version'], first.name)
+        self.assertEqual(in_flight['pin'], hashlib.sha256(first_rule.read_bytes()).hexdigest())
+        next_start = subprocess.run(
+            [self.installer, '--startup', 'botmux', '--registry', self.registry, '--check-cwd', self.target],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(next_start.returncode, 0, next_start.stderr)
+        evidence = json.loads(next_start.stdout)
+        self.assertEqual(evidence['installer']['version'], 'second')
+        self.assertEqual(evidence['pin'], hashlib.sha256(second_rule.read_bytes()).hexdigest())
 
     def register_private_skill(self):
         name = 'example-check'
