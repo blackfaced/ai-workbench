@@ -41,6 +41,70 @@ class Direct(Startup):
         r=self.direct(*args);self.assertEqual(r.returncode,23,r.stderr)
         self.assertEqual(json.loads((self.root/'native-record.json').read_text()),{'args':args,'cwd':str(self.wt),'stdin':''})
         self.assertEqual(json.loads((self.wt/'.ai-workbench/project-context/cli-startup.json').read_text())['status'],'PASS')
+
+    def test_changed_diagnostic_options_recheck_before_native_exec(self):
+        hidden_context = 'fixture-without-project-context'
+        body = self.native.read_text()
+        self.native.write_text(body.replace(
+            'print(json.dumps(',
+            f'if {hidden_context!r} in sys.argv: d = "fixture context absent"\nprint(json.dumps(',
+        ))
+        initial = self.direct('--profile', 'fixture-with-context', 'exec', 'prompt')
+        self.assertEqual(initial.returncode, 23, initial.stderr)
+        receipt = self.wt / '.ai-workbench/project-context/cli-startup.json'
+        self.assertNotIn('fixture-with-context', receipt.read_text())
+        native_record = self.root / 'native-record.json'
+        native_record.unlink()
+
+        result = self.direct('--profile', hidden_context, 'exec', 'prompt')
+
+        self.assertEqual(result.returncode, 78, result.stderr)
+        self.assertIn('native context loading failed: codex', result.stderr)
+        self.assertFalse(native_record.exists())
+
+    def test_changed_project_trust_rechecks_before_native_exec(self):
+        start = self.direct('exec', 'prompt')
+        self.assertEqual(start.returncode, 23, start.stderr)
+        native_record = self.root / 'native-record.json'
+        native_record.unlink()
+        for config, checkout in (('.codex/config.toml', self.wt), ('.trae/traecli.toml', self.repo)):
+            with self.subTest(config=config, checkout=checkout.name):
+                path = self.home / config
+                original = path.read_text()
+                table = f'[projects.{json.dumps(str(checkout))}]\n'
+                trusted = table + 'trust_level = "trusted"'
+                self.assertIn(trusted, original)
+                edited = original.replace(trusted, table + 'trust_level = "untrusted"')
+                path.write_text(edited)
+                try:
+                    result = self.direct('exec', 'prompt')
+                    self.assertEqual(result.returncode, 78, result.stderr)
+                    self.assertIn('preflight command failed: setup apply', result.stderr)
+                    self.assertFalse(native_record.exists())
+                    self.assertEqual(path.read_text(), edited)
+                finally:
+                    path.write_text(original)
+
+    def test_same_startup_inputs_reuse_receipt(self):
+        options = ('--profile', 'fixture-with-context', 'exec')
+        start = self.direct(*options, 'first prompt')
+        self.assertEqual(start.returncode, 23, start.stderr)
+        receipt = self.wt / '.ai-workbench/project-context/cli-startup.json'
+        original = receipt.read_bytes()
+        self.assertEqual(json.loads(original)['status'], 'PASS')
+        stamp = receipt.stat().st_mtime_ns
+        config = self.home / '.codex/config.toml'
+        with config.open('a') as stream:
+            stream.write(f'\n[projects.{json.dumps(str(self.root / "unrelated"))}]\ntrust_level = "untrusted"\n')
+
+        result = self.direct(*options, 'another prompt')
+
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertEqual(receipt.read_bytes(), original)
+        self.assertEqual(receipt.stat().st_mtime_ns, stamp)
+        native = json.loads((self.root / 'native-record.json').read_text())
+        self.assertEqual(native['args'], [*options, 'another prompt'])
+
     def test_interactive_and_piped_stdin_survive_preflight(self):
         for args in [[],['exec','-']]:
             r=self.direct(*args,input='private piped prompt with $ and `\n')

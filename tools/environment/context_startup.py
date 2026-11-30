@@ -8,6 +8,7 @@ import subprocess
 import sys
 from context_evidence import match_prompt_input
 import context_io
+from project_context import global_trust_path, trust_statuses
 
 
 def digest(path):
@@ -164,8 +165,29 @@ def launch_identity(path):
     return {'path': str(resolved), 'size': st.st_size, 'mtime_ns': st.st_mtime_ns}
 
 
-def verified_fingerprint(registry_path, declaration, target, head, team_hash, clients, companions, installer_sha):
-    """Everything a passing receipt depends on, cheap enough to re-read per launch."""
+def project_trust_digest(source, target, clients):
+    """Hash the registered checkout trust decisions in both clients."""
+    checkouts = {str(source), str(target)}
+    trust = {}
+    try:
+        for client in clients:
+            path = Path(global_trust_path(client))
+            context_io.guard(path)
+            try:
+                text = path.read_text(encoding='utf-8')
+            except FileNotFoundError:
+                text = ''
+            trust[client] = trust_statuses(text, checkouts)
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
+        # Let the normal renderer and native checks handle unreadable config.
+        return None
+    return hashlib.sha256(json.dumps(trust, sort_keys=True).encode()).hexdigest()
+
+
+def verified_fingerprint(registry_path, declaration, target, head, team_hash, clients,
+                         companions, installer_sha, *, client_options_sha256,
+                         project_trust_sha256):
+    """Record the inputs to compare on a later startup."""
     return {
         'registry_sha256': digest(registry_path),
         'declaration_sha256': digest(declaration),
@@ -174,6 +196,8 @@ def verified_fingerprint(registry_path, declaration, target, head, team_hash, cl
         'team_sha256': team_hash,
         'native_configs': {rel: digest(target / rel) for rel in ['.codex/config.toml', '.trae/traecli.toml']},
         'clients': {name: launch_identity(path) for name, path in clients.items()},
+        'client_options_sha256': client_options_sha256,
+        'project_trust_sha256': project_trust_sha256,
         'companions': {str(dest.relative_to(target)): digest(dest) for src, dest, current in companions},
     }
 
@@ -293,13 +317,21 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
         command += ['--manage-trust']
         if receipt_name not in ['botmux-startup.json', 'cli-startup.json', 'native-worktree-startup.json']:
             raise RuntimeError('unsupported receipt name')
-        if reuse:
+        probe_options = {
+            client: list((client_options or {}).get(client, ()))
+            for client in registry['clients']
+        }
+        options_sha = hashlib.sha256(json.dumps(probe_options, sort_keys=True).encode()).hexdigest()
+        trust_sha = project_trust_digest(source, target, registry['clients']) if reuse else None
+        if trust_sha is not None:
             # A direct CLI launch repeats this preflight many times a day; rerun
             # the expensive apply/check/native-loading path only when something
             # it verified has actually changed.
             prior_fingerprint = verified_fingerprint(registry_path, declaration, target,
                                                      analysis['target_revision'], team_hash,
-                                                     registry['clients'], copies, installed['actual'])
+                                                     registry['clients'], copies, installed['actual'],
+                                                     client_options_sha256=options_sha,
+                                                     project_trust_sha256=trust_sha)
             prior = reusable_receipt(target / '.ai-workbench/project-context' / receipt_name,
                                      prior_fingerprint, native_cwd or target)
             if (prior is not None and not skill_links and
@@ -307,8 +339,12 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
                 # A user-level disable or name collision can change discovery
                 # without changing the checkout or its native configuration.
                 verify_private_skills(entry, target, registry['clients']['codex'])
-                return prior
+                if project_trust_digest(source, target, registry['clients']) == trust_sha:
+                    return prior
         run(command + ['--apply'], source)
+        # The renderer may provision missing trust. Observe it before checking
+        # and probing so a later edit cannot become part of this PASS.
+        trust_sha = project_trust_digest(source, target, registry['clients'])
         run(command + ['--check'], source)
         if team_copy:
             context_io.atomic_write(team_path, (source / 'AGENTS.md').read_bytes(), expected=None)
@@ -322,7 +358,7 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
         decl = read_json(declaration)
         checks = {}
         for client, executable in registry['clients'].items():
-            raw = run([executable, *(client_options or {}).get(client, []), 'debug', 'prompt-input',
+            raw = run([executable, *probe_options[client], 'debug', 'prompt-input',
                        'Read-only startup context verification.'], native_cwd or target)
             checks[client] = match_prompt_input(
                 json.loads(raw), project_instructions=decl['instructions'],
@@ -339,6 +375,8 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
                 warnings.append('team guidance not fully loaded: ' + client)
             if client == 'codex' and entry.get('private_skills'):
                 checks[client]['private_skills'] = verify_private_skills(entry, target, executable)
+        if trust_sha is not None and trust_sha != project_trust_digest(source, target, registry['clients']):
+            raise RuntimeError('project trust changed during startup verification')
         receipt = {'status':'PASS', 'verified_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),
                    'cwd':str(target), 'source':str(source), 'common_dir':common,
                    'target_head':analysis['target_revision'], 'pin':entry['pin'],
@@ -353,7 +391,9 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
         # this pass actually left on disk, not what it was about to write.
         receipt['launch_fingerprint'] = verified_fingerprint(registry_path, declaration, target,
                                                              analysis['target_revision'], team_hash,
-                                                             registry['clients'], copies, installed['actual'])
+                                                             registry['clients'], copies, installed['actual'],
+                                                             client_options_sha256=options_sha,
+                                                             project_trust_sha256=trust_sha)
         output = target / '.ai-workbench/project-context' / receipt_name
         if persist_receipt:
             context_io.atomic_write(output, json.dumps(receipt, indent=2)+'\n')
