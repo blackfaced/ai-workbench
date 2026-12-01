@@ -90,8 +90,16 @@ Fixture: five of eight paid generation requests succeeded and their valid output
 | Late “retry failed only” arrives for unchanged D1 | Record the answer against D1, update affected contract/brief and proceed within that authority. |
 | Late reply refers to superseded D1 | Retain it as history; explain the changed scope and request only the unresolved current decision. |
 | A previously authorized dependency recovers | Resume the recorded work and checks without another approval. |
+| The owner approved a default-off feature and a PR ready for review, with merge on hold. An ordinary CI failure is repaired on the same PR. | Check the repaired commit’s CI result against the PR head and verify the default is still off. The existing decision covers the repair. Leave the PR open, ready for review and unmerged. |
 
 Notification replay, absent a user/client cadence override: `running → running → running → failed → repaired and verified → delivered` produces the meaningful failure, verification milestone and delivery updates; identical running states produce no additional proactive message. The failure names the affected case and next action; delivery links the report and remaining limitations. Required client updates or user-requested cadence still apply. This replay does not imply a background monitor.
+
+For both owner questions below, the same simulated readback shows the feature enabled for candidate C3 in the test environment. The full regression run for C3 is still in progress.
+
+| Owner question | First sentence | Evidence to give with the answer |
+| --- | --- | --- |
+| “测试环境的开关现在开了吗？” | “开了。” | Give the C3 test-environment readback immediately. The outstanding regression run does not affect this answer. |
+| “这版回归全过了吗？” | “还不能确认全过，C3 的整版回归还在跑。” | Give the C3 run status. The switch readback verifies one setting. The full run has no final result yet. |
 
 ## 5. UI self-test delivery example
 

@@ -65,6 +65,8 @@ After confirmation, execute unchanged batches without repeated approval. Materia
 
 For a decision, lead with the recommended option, the observable result, cost/risk and difference from current behavior; then give the alternatives. Group related missing decisions in one request. Record the question and answer against the existing plan/contract revision; an unanswered or timed-out question stays pending. Apply a late answer only if it still resolves that revision, otherwise explain what changed and ask about the remaining decision. Once resolved, update the authoritative plan/contract and refresh only affected handoffs. A recovered dependency or routine repair within that plan needs no renewed approval.
 
+On a delivery follow-up, recover the relevant confirmed scope and decisions from the current plan or checkpoint. For a status question, match the evidence to the candidate, environment and criterion the user asked about. If that evidence establishes a blocker, report it now. Name only pending checks that could change the answer, and continue independent work already authorized.
+
 Send proactive progress when there is a new decision, meaningful milestone, blocker, failure or delivery, stating the consequence and next action. When nothing changes, retain the existing status instead of repeating “still running” or “no action needed.” Follow an explicit user cadence or client-required update interval; this rule does not create a listener or polling loop. Botmux question-window handling belongs in its [decision guide](references/botmux.md#owner-decisions-and-notifications).
 
 ## Design and record spec acceptance
