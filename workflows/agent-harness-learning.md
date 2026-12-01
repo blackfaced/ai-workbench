@@ -2,7 +2,7 @@
 
 - Domain: coding, learning
 - 用途：理解课程方法与 AIWB 现有实践的关系，为后续采纳提供判断依据。
-- 来源：徐昊[《Agent 驾驭工程之美》](https://time.geekbang.org/column/intro/101181701?tab=catalog)。2026-11-07 已补完第 30 讲、结束语与结课测试说明；官网已完结，34/34 篇页面文字均已读过（33 篇正文及文字整理，另 1 篇测试说明）。逐篇来源和自测边界见[课程采纳方案](agent-harness-adoption.md)。
+- 来源：徐昊[《Agent 驾驭工程之美》](https://time.geekbang.org/column/intro/101181701?tab=catalog)。2026-11-07 已补完第 30 讲、结束语与结课测试说明；官网已完结，34/34 篇页面文字均已读过（33 篇正文及文字整理，另 1 篇测试说明）。逐篇来源与建议的采纳依据见[课程采纳方案](agent-harness-adoption.md)。
 - 评估边界：以下是阅读与仓库核对后的判断，尚不构成课程建议的运行效果证明。初评本地基线为 `e5e0c6e2a674e0f1bcdd9b5ef434d12d54f178b8`，当时另核对已合入的 [PR #156](https://github.com/blackfaced/ai-workbench/pull/156) 及其有限范围的接班证据；当时 checkout 尚未包含该合入。2026-11-07 仅补读并核对现有测试设计和项目上下文约定，未重新验收这些历史成果。任务状态以所属 Issue 为准。
 
 ## 双层循环：把整体完成与局部做对接起来
@@ -30,7 +30,7 @@ deliver-spec 的 [Development feedback loops](../skills/deliver-spec/SKILL.md#de
 
 环境与状态给我的启发最大。依赖漂移、上下文未加载、过期证据、临时结论污染长期知识，都不能靠把提示词写得更细解决。尤其“记住了”只代表保留了信息；可信状态还需要来源、适用范围、更新与替代关系。
 
-已有项目还可按需选择 [MemoryNexus 任务入口](https://github.com/blackfaced/ai-workbench/blob/53e1fcc6fdc11aba3b61d033e638187c12c5fffb/skills/memorynexus.md)：它复用上游固定包和已有任务绑定，AIWB 只维护接入约定。对应验证覆盖所选隔离合成项目的 Codex/Traex 显式调用与订正读回，不能外推成所有项目自动接班或协调成本已经下降。后续恢复方案应先复用这一已发布能力；普通项目仍可使用自身既有记录。
+选择了 [MemoryNexus 任务入口](../skills/memorynexus-task-entry/SKILL.md) 的项目可以按任务名接班。一次真实的只读接班中，原聊天、新客户端和返回的原聊天读到了同一任务、版本和来源。订正后的版本读回也在隔离任务中得到验证。读回解决了“拿到哪一份记录”的问题；判断目标是否达成，仍需按该项目的验收条件检查交付物。其他项目可以沿用自身已有的任务记录。[自然任务接班](https://github.com/blackfaced/ai-workbench/issues/182#issuecomment-7268252332) · [隔离订正验证](https://github.com/blackfaced/ai-workbench/issues/155#issuecomment-6494896141)
 
 ## 值得保留的工程判断
 
@@ -51,16 +51,16 @@ deliver-spec 的 [Development feedback loops](../skills/deliver-spec/SKILL.md#de
 
 我的处理方式是把三种东西分开：**已确认合同、当前观测、待验证假设**。预期应能回到需求、权威消费方或已核验的独立样本；选择会暴露目标错误的反例和必要的真实入口验证。未知行为可以先用探针观察，但记录现状不等于接受现状。失败时保留原预期、输入和结果，判断是理解错误、实现缺陷还是环境差异，再订正相应来源。[test-design](../skills/test-design/SKILL.md) 已包含这些独立判据与未决边界要求，应复用并检查实际效果。
 
-结束语强调设计与诊断过程，以及人的判断职责。我认同目标、标准和重要取舍需要有人负责；现成模板不能替我们判断当前问题出在哪。但其对现成 Skills 和自动化的否定不宜照搬。可复用工具仍然有价值，关键是保留适用条件和反馈，让它们减少机械劳动。已有授权范围内的查证、执行和修复可以自主推进；真正需要 owner 判断的是目标冲突、业务含义与接受何种结果。[结束语](https://time.geekbang.org/column/article/1030948)
+结束语承认 Skill 和模板可以承载循环的结构，强调设计者要理解它解决什么问题，以及失效后如何诊断。第 30 讲给了一个具体例子：把工作步骤拆成 Skills，让执行者从项目入口发现它们。我的采纳判断是把重复取证、运行检查和有界返修交给客户端；由负责人决定目标冲突时怎样取舍、什么结果可以接受。[结束语](https://time.geekbang.org/column/article/1030948) · [第 30 讲](https://time.geekbang.org/column/article/1029982)
 
 因此，“减少人工协调”与“保留人的判断”相容：接班时自动取得当前依据，反馈时区分事实与假设，只有需要取舍的未决项才交给负责人。入口按需讲清任务怎样进入、产出什么、在哪里核验；无需把课程整体封装成新的必经流程。
 
 ## 对 AIWB 的采纳方向
 
-本轮讨论已确定：先改善现有交付流程，优先任务启动与跨会话接班，以减少 owner 的重复解释、上下文搬运和催问为主要收益，同时保持质量要求；新工程默认准备项目基线，具体交付流程按任务选择。
+我们选择先在现有交付中验证任务启动与跨会话接班，观察能否减少重复解释、上下文搬运和催问，同时保持交付质量。若同一做法能在第二个项目完成真实任务，再考虑把它加入选定的新项目创建入口。
 
 因此，下一步应先对真实流程找最弱的连接。复用现有派单、恢复、验收与运行记录，只补缺少的接线或证据。一次成功可证明该样本上的行为，不能直接证明长期提效；长期比较继续沿既有验证入口积累。
 
 首批采纳采用已确认的验收力度：一个真实交付，加针对本次改动的失败或恢复验证。长期效果比较复用既有验证任务；没有可比基线时不宣称协调成本下降。
 
-已有相关任务包括[分层 PDCA 验证 #107](https://github.com/blackfaced/ai-workbench/issues/107)、[最小派单 #109](https://github.com/blackfaced/ai-workbench/issues/109)、[报告交付 #111](https://github.com/blackfaced/ai-workbench/issues/111)、[项目接入 #153](https://github.com/blackfaced/ai-workbench/issues/153)和[接班后续 #155](https://github.com/blackfaced/ai-workbench/issues/155)。后续 spec 应先核对这些任务的实现、后续评论与证据，复用已有范围，再定义独立增量。本文件保存学习判断，不维护第二份任务状态。
+各项建议已有的实现、试点证据、适用边界及所属任务集中在[课程采纳方案](agent-harness-adoption.md)。

@@ -1,23 +1,14 @@
 # Agent 驾驭工程课程采纳方案
 
 - Domain: coding, learning
-- 用途：把课程方法转成可验证的工程改进，并定义新项目的轻量默认配置。
-- 初次评估日期：2026-10-31；当时仓库基线：`e5e0c6e2a674e0f1bcdd9b5ef434d12d54f178b8`。2026-11-07 补完结课内容；本轮核对现有测试设计与项目上下文约定，没有重新验收此前列举的实现、PR 或试点。
-- 性质：研究与设计建议；没有激活新默认、修改其他工程或改变客户端权限。任务状态仍以 Issue 为准。
+- 用途：判断哪些课程建议已有工程依据，哪些还需要试点。[采纳决策表](#采纳决策表)记录理由和适用范围，[父规格 #161](https://github.com/blackfaced/ai-workbench/issues/161) 及子票记录执行进度。
+- 阅读与核对范围：初评基线为 `e5e0c6e`，当时另核对了按需接入任务记忆与证据来源的 [PR #156](https://github.com/blackfaced/ai-workbench/pull/156)。结课补读于 2026-11-07 完成。本文对照[文档入库时的主线 `512f022`](https://github.com/blackfaced/ai-workbench/commit/512f0222bbf3f191db942778dc9fca785742a2b7)核对已合入的能力，各次试点结论仅适用于记录中的候选和客户端。
 
-历史核对：2026-10-31 已读取本地基线之后合入的 [PR #156](https://github.com/blackfaced/ai-workbench/pull/156)，其中包含按需启用的 MemoryNexus 项目入口和执行时证据身份记录；后续拆分应包含这些既有能力。当时本地 checkout 尚未包含该合入，该轮未同步或改写其实现。
-
-建议复用 AIWB 现有的项目接入、工程原则、测试设计与经验维护，补强“指导如何被验证”和“Skill 相比原流程有没有净收益”。deliver-spec 与 implement 已体现双层循环的职责，不能把课程采纳解释成重新建设这一机制；对应关系与学习判断见[学习心得](agent-harness-learning.md)。新工程默认准备一个可导航、可运行检查、可恢复上下文的项目；复杂编排按需选择。
-
-2026-10-31 讨论确认先改善现有交付流程，优先任务启动与跨会话接班，以减少重复解释、上下文搬运和催问为主要收益，同时保持质量要求；新工程默认准备基线，具体流程按需选择。以下是候选方案，具体改动与验收边界仍需在讨论后收敛到所属 Issue。
-
-首批验收采用一个真实交付，加针对性失败或恢复验证；长期效果比较继续复用 #107，没有可比基线时保留收益未评估。
+优先改善现有项目的任务启动与跨会话接班。预期收益是减少重复解释、上下文搬运和催问，同时维持交付质量。deliver-spec 与 implement 已分别承担整体交付和局部返修，双层循环的对应关系见[学习心得](agent-harness-learning.md)。首个试点以一次真实交付和针对性失败恢复检验方法。可比较的同类任务积累到 [#107](https://github.com/blackfaced/ai-workbench/issues/107)，节省量目前未知。
 
 ## 课程阅读范围与可采纳机制
 
-来源为徐昊的[《Agent 驾驭工程之美》](https://time.geekbang.org/column/intro/101181701?tab=catalog)。2026-11-07 核对官网目录：**已完结，共 34 篇，34/34 篇页面文字已读完**。其中 33 篇为开篇词、直播文字整理、01—30 讲及结束语，另 1 篇为结课测试说明。此前记录覆盖 31 篇；本轮通过已登录的 Chrome 补读第 30 讲（含示例和思考题）、结束语及测试说明。此前“计划 35 讲、更新 31 讲”的目录快照由此替代。直播只读文字整理，未观看视频。
-
-测试说明提供 20 题自测入口（10 道单选、10 道多选）。本轮查看到账号已有成绩为 95 分、答对 19/20、用时 08:05；这是既有记录，未重做、未逐题复核，不能作为本轮学习效果或工程采纳效果的证明。
+课程来源为徐昊的[《Agent 驾驭工程之美》](https://time.geekbang.org/column/intro/101181701?tab=catalog)。2026-11-07 已读完 **34/34 篇页面文字**，包括开篇词、直播文字整理、01—30 讲、结束语和结课测试说明。最后补读了第 30 讲、结束语和测试说明。直播仅覆盖文字整理。工程效果另按项目试点核验。
 
 下表分别记录课程机制与 AIWB 适配判断；后者是结合仓库约束提出的建议。这里不保存课程全文、插图或示例代码，也不将课程中提到的产品功能、统计数值和行业预测当作独立核验过的事实。
 
@@ -55,12 +46,12 @@
 | [28 课程自身的 Harness](https://time.geekbang.org/column/article/1028270) | 分离资料、提纲与成稿；自动收集和交叉核对支持人的观点判断。 | 学习资料索引服务于工程决策；提案、接受结论与实施结果分开，避免草稿污染约定。 |
 | [29 遗留系统实践一](https://time.geekbang.org/column/article/1029430) | 从实际代码出发，以职责、接口、依赖、数据所有权组织知识，再补业务解释。 | 先用代码图定位边界，再核对源码与真实行为；不等待全量业务文档补齐才开始改进。 |
 | [30 遗留系统实践二](https://time.geekbang.org/column/article/1029982) | 由具体任务暴露知识缺口；从接口追到分支和副作用，设计回归案例，以运行结果订正行为记录。 | 复用 test-design 的合同、调用关系和独立判据；未知行为先观察并标明待裁决，不能由实现和派生流程图共同决定正确答案。 |
-| [结束语](https://time.geekbang.org/column/article/1030948) | 学会定位交互流程中失效的环节，按任务划分自动执行和人判断的职责。 | 复用现有 Skills，同时保留来源、诊断理由和适用边界；自动化常规执行与核验，价值取舍和验收标准仍由相应负责人决定。 |
-| [结课测试说明](https://time.geekbang.org/column/article/1030954) | 用选择题检查概念理解；页面链接至独立自测。 | 已读说明并查看既有成绩，未把账号历史成绩计为本轮自测；实际工程收益仍需真实任务验证。 |
+| [结束语](https://time.geekbang.org/column/article/1030948) | Skill 或模板可承载循环结构，设计者仍须理解各环节失效的原因。 | 复用已验证流程，在授权范围自动诊断和返修。目标冲突、验收标准和重要取舍由相应负责人决定。 |
+| [结课测试说明](https://time.geekbang.org/column/article/1030954) | 用选择题检查概念理解。 | 该页计入阅读范围，实际工程收益另由真实任务验证。 |
 
 ## 结课补读后的收敛（2026-11-07）
 
-补读后维持既有方向：优先启动与接班，复用现有交付流程。新增判断用于收紧证据和诊断，不另建课程专用 Skill 链。
+第 30 讲展示了将流程拆成 Skills 并从项目入口发现的做法。结束语保留了用 Skill 或模板固化结构的空间，强调维护者要能判断哪里失效、该改什么。AIWB 选择固化已验证的通用步骤，让项目绑定自己的输入和检查。
 
 | 补充判断 | 复用位置 | 验收时看什么 |
 | --- | --- | --- |
@@ -84,13 +75,13 @@
 | 模式基线（19、21） | 一个可运行范例、少量架构不变量检查和必要的存量违规基线；新项目从零违规开始。 | 新增旧模式能否被拦住？是否保留旧合同？是否避免以扩大基线掩盖新违规？ |
 | 有界执行与效果评估（20、23—26） | 在原生客户端能力内写清完成条件、无进展判据和实际可用的预算边界，沿用 Skill 对照验证。 | 能否报告尚未完成的部分并在边界处停止？新增 Skill 或多 Agent 是否有可观察收益？ |
 
-新项目默认准备来源导航、可运行检查和可靠范例；只有长任务、多会话或外部知识依赖出现时，才启用对应的状态和维护机制。已有工程先选一个失败机制验证，再逐步扩展。
+已有工程先选一个反复出错的任务，验证改进能否解决它。新项目的导航、检查和范例在第二项目验证支持推广后，纳入选定的创建入口。长任务、多会话或外部知识依赖出现时，再启用相应的记录和维护方式。
 
 ## 已有能力与增量方向
 
 | 需要解决的问题 | 现有入口或证据 | 建议的最小增量 |
 | --- | --- | --- |
-| 局部完成与整体交付脱节 | [deliver-spec 双层反馈](../skills/deliver-spec/SKILL.md#development-feedback-loops)、[上游 implement 来源](../skills/matt-pocock-skills.md#selected-source-handoff)、[分层 PDCA 验证 #107](https://github.com/blackfaced/ai-workbench/issues/107) | 先核实真实执行是否遵循现有计划、QA、返修和整体验收；已具备的循环职责无需重复建设。 |
+| 局部完成与整体交付脱节 | [deliver-spec 双层反馈](../skills/deliver-spec/SKILL.md#development-feedback-loops)、[上游 implement 来源](../skills/matt-pocock-skills.md#selected-source-handoff)、[规格交付触发 #167](https://github.com/blackfaced/ai-workbench/pull/167) | 两次 Claude Code 新会话在收到规格交付请求后自行加载 Skill，首次只读，计划获确认后实施。首个接班试点还需用普通请求核验轻量入口。[当次候选与观察](https://github.com/blackfaced/ai-workbench/issues/186#issuecomment-6856178056) |
 | 规则难找、上下文丢失 | [setup-aiwb](../skills/setup-aiwb/SKILL.md)、[项目上下文](../skills/setup-aiwb/references/project-context.md)、[ADR 0013](../decisions/0013-project-owned-agent-context.md) | 接入时核对任务目标、执行入口、当前状态来源与完成条件是否都能找到；只补缺项。 |
 | 做完但没有可靠验收 | [test-design](../skills/test-design/SKILL.md)、[self-test-report](../skills/self-test-report/SKILL.md)、[单 Issue 试用](single-issue-trial.md) | 将每个重要约束对应到现有测试或可观察证据；保留无法自动判定的人工标准。 |
 | 反复纠正同一错误 | [reflect-bug](../skills/reflect-bug/SKILL.md)、[review-lessons](../skills/review-lessons/SKILL.md) | 沿用经验验证、收敛与退役；课程观点先作为候选，不能直接标成项目已验证经验。 |
@@ -105,7 +96,7 @@
 
 1. **还原当前行为。** 固定当前候选和运行环境，查入口、调用方、测试及必要历史。代码图用于发现；未覆盖的动态调用和未知业务原因明确保留。代码说明当前行为，需求和合同决定哪些行为应该保留。
 2. **找最小缺口。** 判断是目标不明、来源冲突、环境不一致、反馈缺失，还是状态过期。每次先针对一个机制改进，便于判断效果。
-3. **补导航与范例。** 在已有 CONTEXT、ADR 或测试指南中链接真实入口和一个有效范例；保留决策理由、边界和来源版本。可从代码重新取得的细节不再手写一份。
+3. **补导航与范例。** 在项目已有的领域文档、ADR 或测试指南中链接真实入口和一个有效范例。保留决策理由、边界和来源版本。
 4. **补反馈。** 给该任务明确通过条件、失败时下一步及停止条件。能检测目标错误的检查应在改前失败、改后通过，并保留旧合同的回归覆盖；语义质量使用独立判据。
 5. **用结果决定保留。** 在相同任务边界比较返工、缺陷、人工纠正和执行成本。无明确收益就简化或撤回；有效经验进入项目原有记录，通用改进再反馈 AIWB。
 
@@ -113,43 +104,43 @@
 
 ## 新工程怎样默认使用
 
-“默认”的推荐作用域是**选定的新项目模板或创建入口**。从这个入口创建的项目自动携带最小基线；其他项目继续使用各自约定。这是项目级默认，符合[安装策略](../skills/README.md#installation-policy)。
+仅当第二项目的真实任务支持推广，才在 owner 选定的模板或创建入口准备下列基线。固定版本的必要 Skills 由项目激活，遵循[安装策略](../skills/README.md#installation-policy)。
 
 ### 最小基线
 
 | 项目工件 | 默认应具备的内容 | 验证方式 |
 | --- | --- | --- |
 | 简短 AGENTS 或该客户端的项目入口 | 项目用途、代码与文档地图、关键边界、检查入口链接 | 新会话实际加载；引用能解析；没有跨项目注入。 |
-| 项目 CONTEXT 或已有领域文档 | 核心名词、模块职责、所有权、尚未明确的问题 | 对照实际入口；未知原因不写成既定事实。 |
+| 项目 `GLOSSARY.md` 或已有领域文档 | 核心名词、模块职责、所有权、尚未明确的问题 | 对照实际入口，保留未知原因。 |
 | 本地与 CI 共用的检查入口 | 项目技术栈对应的构建、静态检查和必要行为测试 | 用一个小的真实功能跑通；未实现的占位命令不能报告通过。 |
 | 项目测试指南与可靠范例 | 启动方法、隔离目标、测试数据来源、预期结果、清理办法 | 在声明环境执行并核对结果；具体账户与部署信息留在项目。 |
 | 固定版本的必要 Skills | 完整元数据、资源、依赖、来源提交；按实际项目需要选用 | 原生发现、实际执行与任务验收分别验证。 |
 | 任务与知识记录入口 | 项目 tracker、决策位置、经验维护方式 | 新会话能够找到当前事实；历史证据与当前结论区分。 |
 
-目录沿用目标工程已有布局。新工程可以从 `AGENTS.md`、`CONTEXT.md`、`docs/testing/`、原生项目 Skills 目录及技术栈已有的 test/check 命令开始，不必预建空的 wiki、状态数据库和调度服务。
+目录沿用目标工程已有布局。新工程可以从 `AGENTS.md`、`GLOSSARY.md`、`docs/testing/`、原生项目 Skills 目录及技术栈已有的 test/check 命令开始。
 
 ### 复用现有接入路径
 
-1. 创建项目时运行 `setup-aiwb` 的既有接入流程，先检查固定版本 baseline 依赖，发现项目事实，再生成最小项目上下文与测试指南。下句是给客户端的任务说明，不是已存在的新 CLI：
+1. 选定创建入口后，复用 `setup-aiwb` 检查固定版本依赖，查找项目事实并绑定已有导航、检查与交付依据。下句可直接作为客户端的任务说明。
 
    > 在当前新工程使用 setup-aiwb 建立项目基线：先检查已有规则和固定版本依赖，复用 tracker 与领域文档，补齐代码导航、真实测试入口和完成条件。按本项目实际客户端激活必要 Skills，并分别验证新会话与新 worktree；保留来源版本与恢复记录。
 
 2. 通用规则继续来自 [engineering-principles](../skills/engineering-principles/README.md) 的同一固定提交，项目只维护自己的差异。`setup-aiwb` 是初始化或维护入口，不需要在每次普通编码任务前重新运行。
-3. 自动创建 worktree 的场景复用[现有启动集成](../skills/setup-aiwb/references/botmux-startup.md)，在客户端首次读取上下文之前准备配置。仅验证项目实际使用的入口，不能从一个客户端推断其他客户端都可用。
-4. 现有 [project-context renderer](../tools/environment/project-context-installation.md) 可作为候选配置工具；[ADR 0014](../decisions/0014-project-context-declaration.md) 仍标 Candidate，需核实发布与所需环境验收，再选择固定版本。无声明仍是 none，不是已经默认启用。
-5. 不使用未过滤的 `bootstrap.sh --apply` 做项目初始化：它当前仍按 Profile 安装用户全局 Skills。已有全局安装的迁移属于独立范围。
+3. 采用原生 worktree 启动的项目复用[现有启动集成](../skills/setup-aiwb/references/botmux-startup.md)。[#170](https://github.com/blackfaced/ai-workbench/pull/170) 支持特定版本的 pane 脚本启动方式。[#171](https://github.com/blackfaced/ai-workbench/pull/171) 让直接 CLI 启动在匹配条件下复用已验证结果。遇到不识别的启动方式时，客户端可带警告启动，项目上下文仍待验证。
+4. [项目上下文渲染与固定版本安装](https://github.com/blackfaced/ai-workbench/pull/135) 已合入。[ADR 0014](../decisions/0014-project-context-declaration.md) 的决策状态仍为 Candidate。按[安装说明](../tools/environment/project-context-installation.md)选定版本和项目声明，缺少声明时沿用 `none`。实际加载和行为以所用客户端的证据为准。
+5. [#169](https://github.com/blackfaced/ai-workbench/pull/169) 已从部分旧 Profile 移除重复安装项。新项目沿现有所有者的安装、更新与恢复路径激活。全量 `bootstrap.sh --apply` 仍可能安装所选 Profile 的用户级组件，项目初始化应使用项目入口。
 
 普通任务默认使用客户端原生流程和项目检查；复杂 spec、多 Agent 协作、独立工作区或特殊门禁按需引入。
 
-## 待收敛的三个增量方向
+## 采纳决策表
 
-下列是候选方向，不代表对应能力尚不存在，也不是新 Issue 的最终拆分。先核对已有[分层 PDCA 验证 #107](https://github.com/blackfaced/ai-workbench/issues/107)、[最小派单 #109](https://github.com/blackfaced/ai-workbench/issues/109)、[报告交付 #111](https://github.com/blackfaced/ai-workbench/issues/111)、[项目接入 #153](https://github.com/blackfaced/ai-workbench/issues/153)及[接班后续 #155](https://github.com/blackfaced/ai-workbench/issues/155)的当前实现与证据；继续已有范围或只为独立缺口立项。具体状态留在 tracker。
+同一建议随证据变化在原行更新理由。通用步骤由现有工作流或 Skill 维护。项目通过 `setup-aiwb` 绑定自身 tracker、任务入口、候选版本、检查命令和验收依据。脚本或 CI 执行确定性检查，客户端在已有授权内诊断和返修，目标或验收依据冲突时由负责人决定。
 
-| 增量 | 拟复用或修改的位置 | 可验收结果 |
-| --- | --- | --- |
-| 轻量 Harness 诊断 | `setup-aiwb/references/project-context.md` 和现有集成测试指南 | 对一个已接入工程只补真实缺口；再次运行无重复文件和规则；能从目标追到验证入口。 |
-| 可复用 Skill 效果评估 | 既有 `docs/testing/` 方法先例，通用方法放 `workflows/`，具体用例留 Skill 或所属项目 | 对一个高频 Skill 做下述小型对照，结论能区分加载、触发、行为和净收益。 |
-| 新项目最小基线 | 现有 `setup-aiwb` 和项目创建/启动入口 | 从空项目完成一个小功能；新会话及新 worktree 加载正确；无关项目不受影响；源版本可追溯且可恢复。 |
+| 建议 | 已有能力 | 试点证据 | 采纳结论及适用边界 | 所属 Issue 或 PR |
+| --- | --- | --- | --- | --- |
+| 从短意图和任务入口可信接班 | [按任务名读写 #166](https://github.com/blackfaced/ai-workbench/pull/166) 和[已有接班验收 #155](https://github.com/blackfaced/ai-workbench/issues/155)；项目可选用自己的任务来源。 | [自然任务 #182](https://github.com/blackfaced/ai-workbench/issues/182#issuecomment-7268252332) 中，新会话按名读回，原聊天复核了同一任务、版本和记录，零遗漏。该次只读。 | **直接复用入口，可信接班流程仍为候选。** 首个试点用固定候选从短意图执行一项有界任务，覆盖目标变化或进度停滞后的恢复。用同一候选确认普通请求仍走项目轻量入口。 | [最小派单 #109](https://github.com/blackfaced/ai-workbench/issues/109)、[首个试点 #163](https://github.com/blackfaced/ai-workbench/issues/163) |
+| 用独立依据判定交付结果 | [test-design](../skills/test-design/SKILL.md) 核对合同与判据，[self-test-report](../skills/self-test-report/SKILL.md) 记录候选与实际覆盖。 | [报告交付 #111](https://github.com/blackfaced/ai-workbench/issues/111) 已主动交付候选绑定报告并核对账户读取权限。读者能否从交付消息直接打开、是否再次索要均未知。[状态判断回放 #222](https://github.com/blackfaced/ai-workbench/pull/222) 保留了未完成的回归结果。 | **直接复用验证方法。** 来源可读、依据对当前目标有效、目标已达成分别判定。即使摘要无冲突，交付仍可能停滞。订正后从入口重读，用当前合同、真实调用方预期或独立行为重新核验。 | [首个试点 #163](https://github.com/blackfaced/ai-workbench/issues/163)、[同类任务效果比较 #107](https://github.com/blackfaced/ai-workbench/issues/107) |
+| 将验证有效的流程纳入选定的新项目入口 | [setup-aiwb](../skills/setup-aiwb/SKILL.md) 支持项目声明、固定版本与冲突保护，绑定方式见[复用现有接入路径](#复用现有接入路径)。 | [客户端验证 #153](https://github.com/blackfaced/ai-workbench/issues/153) 只覆盖所列客户端、版本和场景。第二项目能否用同一流程完成真实交付，以及新项目能否从创建入口完成一个小功能，均未验证。 | **候选，跨项目与默认基线未验证。** 第二项目先以同一固定版本验证正常接班及失败恢复。支持推广后才在选定创建入口验收小功能、重复准备、配置保护与恢复。证据反对时记录**不推广**及理由。 | [第二项目 #164](https://github.com/blackfaced/ai-workbench/issues/164)、[新项目基线 #165](https://github.com/blackfaced/ai-workbench/issues/165) |
 
 Skill 评估可以从一小组真实任务起步，覆盖正常触发、相邻负例、缺少前提、保留旧合同、发现失败后修正等不同机制。规模按风险扩展，不把课程建议的样本数当成每个项目的硬门槛。
 
@@ -168,5 +159,5 @@ Skill 评估可以从一小组真实任务起步，覆盖正常触发、相邻�
 - 第 10、12、17 讲部分措辞将脚本、反馈或双层循环的效果说得过于绝对。验证必须检查输入来源与判据覆盖，状态隔离必须落实到写入边界；结构化记录和独立会话均不是正确性的保证。
 - 第 18 讲的全局 Skill 禁用、第 19 讲的接触即清理、第 21 讲的全套失败处理，不能直接扩成跨项目要求；保留已有安装所有权、项目范围和对无关失败的证据报告。MCP 适配和依赖锁定也不能消除模型或外部服务的一切变化。
 - 第 30 讲的流程图是有损的派生视图，不能作为“几乎无损”或完整覆盖的保证。探针失败可能揭示理解错误、实现缺陷或环境问题，应保留假设与观测并分类诊断；不能一概说成不是 bug，也不能改断言来迁就当前输出。
-- 结束语强调人的判断价值，但不能据此否定可复用 Skills、自动诊断或已有执行授权。保留人的目标与价值裁决，同时让客户端完成获准范围内的取证、检查和修复；减少机械确认仍是采纳目标。
+- 自动诊断和有界返修按客户端的实际执行权限运行。涉及目标、合同或接受何种质量取舍的决策，保留负责人和判断依据。
 - 不复制课程正文或样例实现到可分发 Skills；只保留简短来源说明与独立设计的通用方法。
