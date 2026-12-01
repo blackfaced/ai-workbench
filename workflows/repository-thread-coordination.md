@@ -29,7 +29,7 @@ For project activation, put an opt-in pointer in the coordinator project's exist
 
 > When Codex Desktop cross-repository threads are selected, or when continuing a run that selected them, read `<installed-guide-path>` and `<workspace-matrix-path>`. Load the task checkpoint through `<existing-checkpoint-lookup>` before dispatch or resumed work.
 
-Use the [offline follow-up drill](repository-thread-coordination-example.md) to rehearse the entry and recovery paths. Live verification still uses the first-use procedure below.
+Use the [offline follow-up drill](repository-thread-coordination-example.md) to rehearse the entry and recovery paths. To verify a long-running coordinator, [exercise a repair after compaction](../skills/deliver-spec/references/codex-desktop-coordination.md#verify-a-repair-after-compaction) in the original chat. Record that result separately from startup and first-use delivery.
 
 ## Adoption
 
