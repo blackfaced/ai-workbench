@@ -4,6 +4,10 @@ Repeatable multi-step processes and domain workflows.
 
 ## Index
 
+- [Agent 驾驭工程学习心得](agent-harness-learning.md) — 全课程文字阅读完成；双层循环、四个子系统、任务驱动知识与独立验证，以及现有流程的采纳边界。
+
+- [Agent 驾驭工程课程采纳方案](agent-harness-adoption.md) — 对照现有能力，规划已有工程改进、Skill 效果评估与新项目最小基线。
+
 - [Diagram authoring](diagram-authoring.md) — choose a view, preserve editable sources, and verify document delivery.
 
 - [单 Issue 轻量试用](single-issue-trial.md) — setup 按需、项目流程实施、证据与 Issue 闭环。
