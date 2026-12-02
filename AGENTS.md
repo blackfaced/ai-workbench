@@ -53,6 +53,8 @@ This repository is personal and public-facing. Nothing produced here may disclos
 
 Issues live in GitHub repository `blackfaced/ai-workbench`; external pull requests are not a triage surface. See `docs/agents/issue-tracker.md`.
 
+When resuming an in-flight single issue or rechecking a revised target, start from the original issue and follow [the single-issue handoff](workflows/single-issue-trial.md#接手进行中的单票).
+
 ### Triage labels
 
 Use the five configured canonical triage labels. See `docs/agents/triage-labels.md`.
