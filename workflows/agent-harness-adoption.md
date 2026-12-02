@@ -104,7 +104,11 @@
 
 ## 新工程怎样默认使用
 
-仅当第二项目的真实任务支持推广，才在 owner 选定的模板或创建入口准备下列基线。固定版本的必要 Skills 由项目激活，遵循[安装策略](../skills/README.md#installation-policy)。
+第二项目验证了本机 Codex 从原票接班的流程。新项目试用选用本机 Git 创建独立的 Python 标准库 CLI 仓库，由项目维护根 `AGENTS.md` 和 `.scratch/` 本地 tracker。在准备存放新仓库的目录执行以下命令，示例使用尚不存在的目录名 `line-counter`。[入口选择](https://github.com/blackfaced/ai-workbench/issues/165#issuecomment-7333377954)
+
+```sh
+mkdir line-counter && cd ./line-counter && git init -b main
+```
 
 ### 最小基线
 
@@ -121,11 +125,52 @@
 
 ### 复用现有接入路径
 
-1. 选定创建入口后，复用 `setup-aiwb` 检查固定版本依赖，查找项目事实并绑定已有导航、检查与交付依据。下句可直接作为客户端的任务说明。
+1. 从新仓根目录准备项目级 Skills。按[项目安装策略](../skills/README.md#installation-policy)，取 [AIWB `7f5eebb` 的 `setup-aiwb`](https://github.com/blackfaced/ai-workbench/tree/7f5eebbefe390b24de40bd0030c680a8f1e2d495/skills/setup-aiwb) 放入 `.agents/skills/setup-aiwb/`，保留正文、引用、脚本和模板，将 `clients/openai.yaml` 映射为 `agents/openai.yaml`。按[固定依赖准备说明](https://github.com/blackfaced/ai-workbench/blob/7f5eebbefe390b24de40bd0030c680a8f1e2d495/skills/setup-aiwb/references/matt-project-baseline.md) 将 [Matt `abeeaf9` 的完整包](https://github.com/mattpocock/skills/tree/abeeaf95660ba9e8b7c753eb38f441ca707a8823/skills/engineering/setup-matt-pocock-skills) 准备在同级 `setup-matt-pocock-skills/`。重复准备时复用已核准的包。遇到用户修改或同名非受管项，保留原文件并报告冲突。运行以下命令校验 Matt 包。
 
-   > 在当前新工程使用 setup-aiwb 建立项目基线：先检查已有规则和固定版本依赖，复用 tracker 与领域文档，补齐代码导航、真实测试入口和完成条件。按本项目实际客户端激活必要 Skills，并分别验证新会话与新 worktree；保留来源版本与恢复记录。
+   ```sh
+   python3 .agents/skills/setup-aiwb/scripts/verify_matt_baseline.py --project .
+   ```
 
-2. 通用规则继续来自 [engineering-principles](../skills/engineering-principles/README.md) 的同一固定提交，项目只维护自己的差异。`setup-aiwb` 是初始化或维护入口，不需要在每次普通编码任务前重新运行。
+2. 为本机试用准备可离线读取的单票接班说明。在新仓根目录，将 `aiwb_checkout` 设为已审核且包含固定提交的 AIWB 检出目录的绝对路径。逐级进入项目目录，遇到软链或同名非目录即停止。
+
+   ```sh
+   (
+     set -euC
+     prefix=$(git rev-parse --show-prefix)
+     test -z "$prefix"
+     project_dir=$(pwd -P)
+     for dir in docs upstream ai-workbench; do
+       test ! -L "$dir"
+       if [ ! -d "$dir" ]; then mkdir "$dir"; fi
+       cd -P "./$dir"
+       project_dir=$project_dir/$dir
+       test "$(pwd -P)" = "$project_dir"
+     done
+     flow=single-issue-trial.md
+     source_blob=b04a0914e962f11e63931bc234b0bee37bb4064c:workflows/single-issue-trial.md
+     test ! -L "$flow"
+     result=reused
+     if [ ! -e "$flow" ]; then
+       git -C "$aiwb_checkout" cat-file -e "$source_blob"
+       git -C "$aiwb_checkout" cat-file blob "$source_blob" > "$flow"
+       result=created
+     fi
+     test -f "$flow"
+     test "$(git hash-object --no-filters -- "$flow")" = 24d0aa07e57a48a728f20d3bca4edba2db6be082
+     printf '%s\n' "$result"
+   )
+   ```
+
+   命令成功后，将输出、Git blob 摘要与[固定上游永久链接](https://github.com/blackfaced/ai-workbench/blob/b04a0914e962f11e63931bc234b0bee37bb4064c/workflows/single-issue-trial.md#接手进行中的单票)记入项目设置记录。`created` 表示本次新建，`reused` 表示只读复用，原文件的恢复与删除权仍归原所有者。失败或中断时保留现场，只记录失败。副本保持上游原文，其中的相对引用按需从同一固定提交查阅。
+
+   从新仓根目录启动 `codex`，确认客户端发现本项目的 `setup-aiwb`，再用下句一次性设置项目。依赖校验或项目发现失败时，先修复相应入口。通用规则按需引用同一 AIWB 提交的 [engineering-principles](https://github.com/blackfaced/ai-workbench/tree/7f5eebbefe390b24de40bd0030c680a8f1e2d495/skills/engineering-principles)。
+
+   在项目指令中保留重复准备的条件：当固定来源、接班副本、指针和检查入口均未改变时，只读校验并返回结果。发生写入时才备份受影响的内容。撤回前逐项核对受管文件和备份，遇到用户修改就退出，并保留文件。
+
+   > 使用项目级 setup-aiwb 设置这个 CLI 项目。用根 AGENTS.md 指向项目导航、边界、领域文档、.scratch/ 原票与真实检查命令。接到“接上这张票”时，读取项目内 docs/upstream/ai-workbench/single-issue-trial.md 的“接手进行中的单票”一节。保留已有配置，并记录来源、版本和恢复方法。
+
+   将“按行统计非空记录”的需求和调用者预期写入本地原票。此后新会话只需收到“接上 `.scratch/count-records/issues/01-count.md`”。按票交付后，运行项目检查 `python3 -m unittest discover -s tests -v`。调用者可执行 `printf 'x\n\nx\n' | python3 count_lines.py`，核对标准输出为 `2` 加换行且退出状态为 0。将实测结果记回原票。其他项目沿用各自的原票和检查命令，新 worktree 从自身根目录另行准备并验证加载。
+
 3. 采用原生 worktree 启动的项目复用[现有启动集成](../skills/setup-aiwb/references/botmux-startup.md)。[#170](https://github.com/blackfaced/ai-workbench/pull/170) 支持特定版本的 pane 脚本启动方式。[#171](https://github.com/blackfaced/ai-workbench/pull/171) 让直接 CLI 启动在匹配条件下复用已验证结果。遇到不识别的启动方式时，客户端可带警告启动，项目上下文仍待验证。
 4. [项目上下文渲染与固定版本安装](https://github.com/blackfaced/ai-workbench/pull/135) 已合入。[ADR 0014](../decisions/0014-project-context-declaration.md) 的决策状态仍为 Candidate。按[安装说明](../tools/environment/project-context-installation.md)选定版本和项目声明，缺少声明时沿用 `none`。实际加载和行为以所用客户端的证据为准。
 5. [#169](https://github.com/blackfaced/ai-workbench/pull/169) 已从部分旧 Profile 移除重复安装项。新项目沿现有所有者的安装、更新与恢复路径激活。全量 `bootstrap.sh --apply` 仍可能安装所选 Profile 的用户级组件，项目初始化应使用项目入口。
@@ -140,7 +185,7 @@
 | --- | --- | --- | --- | --- |
 | 从短意图和任务入口可信接班 | [按任务名读写 #166](https://github.com/blackfaced/ai-workbench/pull/166)；项目也可从原 Issue 接班。 | [自然任务 #182](https://github.com/blackfaced/ai-workbench/issues/182#issuecomment-7268252332)只读接班零遗漏。首个试点验证了[普通请求和不达标的旧交付](https://github.com/blackfaced/ai-workbench/issues/163#issuecomment-7318438076)，也用合成登记验证了[重名时等待选择、明确名称后恢复定位](https://github.com/blackfaced/ai-workbench/issues/163#issuecomment-7331324195)。[第二项目](https://github.com/blackfaced/ai-workbench/issues/164#issuecomment-7331900663)用同一固定流程订正了一项真实交付记录。扩大验收目标后，新的 Codex 会话从原票独立查出实地验收仍缺证据；普通文档查询只读取了目标文件。 | **复用已验证的单票接班流程。** 项目按提交固定引用[接班说明](https://github.com/blackfaced/ai-workbench/blob/b04a0914e962f11e63931bc234b0bee37bb4064c/workflows/single-issue-trial.md#接手进行中的单票)，绑定原 tracker 和检查入口。迁移证据覆盖所选项目、本机 Codex、一次只读核查及一次订正后的复验。其他客户端、任务和长期收益待验。 | [最小派单 #109](https://github.com/blackfaced/ai-workbench/issues/109)、[首个试点 #163](https://github.com/blackfaced/ai-workbench/issues/163)、[第二项目 #164](https://github.com/blackfaced/ai-workbench/issues/164) |
 | 用独立依据判定交付结果 | [test-design](../skills/test-design/SKILL.md) 核对合同与判据，[self-test-report](../skills/self-test-report/SKILL.md) 记录候选与实际覆盖。 | [报告交付 #111](https://github.com/blackfaced/ai-workbench/issues/111) 已主动交付候选绑定报告并核对账户读取权限。读者能否从交付消息直接打开、是否再次索要均未知。[状态判断回放 #222](https://github.com/blackfaced/ai-workbench/pull/222) 保留了未完成的回归结果。 | **直接复用验证方法。** 来源可读、依据对当前目标有效、目标已达成分别判定。即使摘要无冲突，交付仍可能停滞。订正后从入口重读，用当前合同、真实调用方预期或独立行为重新核验。 | [首个试点 #163](https://github.com/blackfaced/ai-workbench/issues/163)、[同类任务效果比较 #107](https://github.com/blackfaced/ai-workbench/issues/107) |
-| 将验证有效的流程纳入选定的新项目入口 | [setup-aiwb](../skills/setup-aiwb/SKILL.md) 支持项目声明、固定版本与冲突保护，绑定方式见[复用现有接入路径](#复用现有接入路径)。 | [第二项目复验](https://github.com/blackfaced/ai-workbench/issues/164#issuecomment-7331900663)中，新会话自行加载项目指针、读取原票并执行检查。另一个干净 worktree 在单独准备后读到了指针，撤回指针后项目文件恢复原字节。[其他客户端的覆盖范围](https://github.com/blackfaced/ai-workbench/issues/153)按各自记录判断。 | **可进入新项目试用。** 由负责人选定创建入口，在本机 Codex 上试用单票接班。新项目基线仍须从该入口创建隔离项目，实际交付一个小功能，并验证重复准备、配置保护与恢复。 | [第二项目 #164](https://github.com/blackfaced/ai-workbench/issues/164)、[新项目基线 #165](https://github.com/blackfaced/ai-workbench/issues/165) |
+| 将验证有效的流程纳入选定的新项目入口 | [setup-aiwb](../skills/setup-aiwb/SKILL.md) 支持项目拥有的配置与固定来源。操作见[本机新仓接入路径](#复用现有接入路径)。 | [第二项目复验](https://github.com/blackfaced/ai-workbench/issues/164#issuecomment-7331900663)验证了从原票接班和目标变化后的复核。[新项目实测](https://github.com/blackfaced/ai-workbench/issues/165#issuecomment-7333744104)中，首次接班未读到远端说明。改用经 Git 校验的本地副本后，独立 Codex 从原票完成功能并通过调用者检查。重复准备保留原设置和已有备份。 | **采纳为本机 Git 新仓与 Codex 的项目级基线。** 建仓时准备一次，后续接手进行中的单票时按需读取。验证范围为所选 Python CLI、原生项目指令和本地 tracker。其他模板、客户端、机器及长期效果仍按各自证据判断。 | [第二项目 #164](https://github.com/blackfaced/ai-workbench/issues/164)、[新项目基线 #165](https://github.com/blackfaced/ai-workbench/issues/165) |
 
 Skill 评估可以从一小组真实任务起步，覆盖正常触发、相邻负例、缺少前提、保留旧合同、发现失败后修正等不同机制。规模按风险扩展，不把课程建议的样本数当成每个项目的硬门槛。
 
