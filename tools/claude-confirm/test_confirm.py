@@ -295,9 +295,9 @@ FILTER = "import json,sys; d=json.load(sys.stdin); print('\\n'.join(x.get('name'
 
 FILTER_PIPELINE = QUERY + ' 2>&1 | python3 -c "' + FILTER + '"'
 
-def invoke(script, command, mode='acceptEdits', tool='Bash'):
+def invoke(script, command, mode='acceptEdits', tool='Bash', cwd='/tmp'):
     event = {'tool_name': tool, 'tool_input': {'command': command, 'timeout': 1000},
-             'permission_mode': mode, 'cwd': '/tmp', 'hook_event_name': 'PreToolUse'}
+             'permission_mode': mode, 'cwd': str(cwd), 'hook_event_name': 'PreToolUse'}
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / '.config/ai-workbench/claude-confirm.json'
         path.parent.mkdir(parents=True)
@@ -633,6 +633,16 @@ class QueryPermissionTests(unittest.TestCase):
             self.assertEqual(result.stdout, '')
 
 class GeneralInspectionTests(unittest.TestCase):
+    def test_ripgrep_config_is_left_to_claude(self):
+        with mock.patch.dict(os.environ, {'RIPGREP_CONFIG_PATH': '/tmp/rg.conf'}):
+            for command in ['rg -n alpha sample.txt', 'cat sample.txt | rg alpha',
+                            'for word in alpha beta; do rg "$word" sample.txt; done']:
+                with self.subTest(command=command):
+                    self.assertEqual(invoke(HOOK, command), {})
+            result = invoke(HOOK, 'rg --no-config alpha sample.txt')
+            self.assertEqual(result['permissionDecision'], 'allow')
+            self.assertNotIn('updatedInput', result)
+
     def test_literal_for_loop_checks_and_rewrites_each_iteration(self):
         commands = [
             'cd /tmp/example && for b in origin/v2 origin/v1; do echo "=== $b ==="; '
@@ -796,6 +806,35 @@ class GeneralInspectionTests(unittest.TestCase):
 
 
 class ReviewedScriptTests(unittest.TestCase):
+    def test_report_flow_keeps_each_explicit_python_and_producer_locale(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / 'planner.py'
+            script.write_text('import os, sys\nprint(os.environ["STAGE"], os.environ["LC_ALL"])\nsys.exit(7)\n')
+            for name, stage in [('python3.97', 'planner'), ('python3.98', 'summary')]:
+                interpreter = root / name
+                interpreter.write_text('#!/bin/sh\nSTAGE=' + stage + ' exec '
+                                       + shlex.quote(sys.executable) + ' "$@"\n')
+                interpreter.chmod(0o700)
+            rules = [{'path': str(script), 'sha256': hashlib.sha256(script.read_bytes()).hexdigest(),
+                      'actions': ['plan']}]
+            fd, filename = tempfile.mkstemp(suffix='.json')
+            os.close(fd)
+            report = Path(filename)
+            try:
+                body = ('import os\nprint(os.environ["STAGE"], os.environ["LC_ALL"], os.environ["RESULT"])\n'
+                        'print(open(' + repr(filename) + ').read().strip())')
+                command = ('LC_ALL=C python3.97 ' + shlex.quote(str(script)) + ' plan > '
+                           + shlex.quote(filename) + '; rc=$?; RESULT="$rc" python3.98 - <<\'REPORT\'\n'
+                           + body + '\nREPORT')
+                allowed, rewritten = policy.decide(command, [], rules)
+                self.assertEqual(allowed, 'allow')
+                env = dict(os.environ, PATH=directory + os.pathsep + os.environ['PATH'], LC_ALL='en_US.UTF-8')
+                result = subprocess.run(shlex.split(rewritten), env=env, capture_output=True, text=True, check=True)
+                self.assertEqual(result.stdout, 'summary en_US.UTF-8 7\nplanner C\n')
+            finally:
+                report.unlink(missing_ok=True)
+
     def test_report_flow_preserves_exit_status_without_shell_eval(self):
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory)/'planner.py'
@@ -895,6 +934,43 @@ class FindInspectionTests(unittest.TestCase):
 
 
 class GitInspectionTests(unittest.TestCase):
+    def test_linked_worktree_keeps_rev_parse_approval_and_defers_config_overrides(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / 'source'
+            repo.mkdir()
+            tree = root / 'linked'
+            env = dict(os.environ, HOME=directory, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+            def git(*args):
+                return subprocess.run(['git', *args], cwd=repo, env=env,
+                                      capture_output=True, text=True, check=True)
+            git('init', '-q')
+            git('config', 'user.name', 'Example User')
+            git('config', 'user.email', 'test@example.invalid')
+            git('config', 'core.hooksPath', os.devnull)
+            git('config', 'commit.gpgSign', 'false')
+            git('commit', '--allow-empty', '-qm', 'Example')
+            git('worktree', 'add', '--quiet', '--detach', str(tree))
+            subdir = tree / 'nested'
+            subdir.mkdir()
+
+            command = 'git rev-parse --show-toplevel | head -1'
+            result = invoke(HOOK, command, cwd=subdir)
+            self.assertEqual(result['permissionDecision'], 'allow')
+            rewritten = result['updatedInput']['command']
+            self.assertEqual(rewritten, 'git --no-pager --no-optional-locks rev-parse --show-toplevel | head -1')
+            executed = subprocess.run(['/bin/bash', '-c', rewritten], cwd=subdir, env=env,
+                                      capture_output=True, text=True, check=True)
+            self.assertEqual(executed.stdout.strip(), str(tree.resolve()))
+
+            for command in ('git status --short', 'git diff --check | head -1',
+                            'pwd && git log -1', 'for rev in HEAD; do git show "$rev"; done'):
+                with self.subTest(command=command):
+                    self.assertEqual(invoke(HOOK, command, cwd=subdir), {})
+                    result = invoke(HOOK, command, cwd=repo)
+                    self.assertEqual(result['permissionDecision'], 'allow')
+                    self.assertIn('-c core.fsmonitor=false', result['updatedInput']['command'])
+
     def test_shared_inspection_family_with_directories_and_pipelines(self):
         commands = [
             'status', 'status -sb -uall', 'status --porcelain=v1 --untracked-files=all',

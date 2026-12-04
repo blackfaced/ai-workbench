@@ -19,6 +19,7 @@ operations, unsupported syntax, invalid policy data and PowerShell, the hook
 returns no permission decision. Claude Code's own mode, permission rules and
 other hooks determine whether those calls are allowed, prompted or denied. This
 hook never returns `ask` or `deny`.
+Claude Code handles approval and command processing for the Monitor tool.
 
 `git fetch` supports repository selectors such as repeated `-C`, the exact
 `-c gc.auto=0` setting, remote names and refspecs, and common tag, depth, verbosity
@@ -44,7 +45,10 @@ Common read options for `ls`, `cat`, `grep`/`rg`, `head`/`tail`, `nl`, `cut`, `t
 `sort`, `uniq`, `wc`, stdout-only `printf`, and numeric
 `sed -n` line printing are supported.
 `cd`, `pwd`, `echo` and `true` can accompany these inspections.
-Approved `rg` invocations receive `--no-config`.
+The hook adds `--no-config` to approved `rg` invocations. When
+`RIPGREP_CONFIG_PATH` is set, commands that use the configuration go through
+Claude's permissions. Put `--no-config` immediately after `rg` to opt out for
+an individual command.
 
 `helm lint`, local `helm template`, `helm list`/`ls` and `helm status` are
 recognized with common options, including in chains with approved script calls
@@ -99,10 +103,13 @@ creation is supported separately as described above; other changes to these
 objects are left to Claude's permissions.
 It accepts repeated or attached `-C` options, common revision and path arguments,
 formatting, search and history limits, and the read-only pipelines and chains above.
-New repositories and worktrees need no additional declarations.
+New repositories need no additional declarations. In a linked Git worktree,
+the hook approves `git rev-parse` with the pager and optional locks disabled.
+Claude handles Git inspections that require the configuration overrides below.
 
-Approved invocations disable the pager, optional index writes, filesystem-monitor
-helpers, default signature verification and configured custom log formats.
+Approved invocations disable the pager and optional index writes. Git
+inspections other than `rev-parse` also disable filesystem-monitor helpers,
+default signature verification and configured custom log formats.
 `diff`, `log`, and `show` also receive `--no-ext-diff --no-textconv`.
 `diff-tree` receives the same flags; `grep` and `blame` receive `--no-textconv`.
 Ordinary formatting such as `--oneline`, `--stat`, `--name-only`, `--format='%h %s'`
@@ -206,8 +213,10 @@ digests and machine names belong only in local policy.
 
 The hook recognizes a report flow consisting of a registered action, a temporary
 JSON output, a captured exit status, and a quoted Python summary heredoc. It rewrites
-that flow to direct argv execution with isolated Python, preserving the status and
-locale. Output must be a direct child of the system/user temporary directory;
+that flow to direct argv execution with isolated Python. Each stage keeps its
+specified interpreter, the planner keeps its locale assignments, and the summary
+receives the planner's exit status. Output must be a direct child of the
+system/user temporary directory;
 existing symlinks, hard links and files owned by another user are refused. The
 summary must pass the same read-only Python checks. Other heredocs are left to
 Claude's permissions. Direct script-file invocations are approved separately and do not require a
