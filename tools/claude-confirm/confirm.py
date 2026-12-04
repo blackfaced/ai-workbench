@@ -239,7 +239,8 @@ def read_options(args, flags='', long_flags=(), values=None):
 GIT_INSPECTIONS = {'status', 'diff', 'log', 'show', 'ls-files', 'ls-tree',
                    'rev-parse', 'rev-list', 'show-ref', 'merge-base', 'describe', 'shortlog',
                    'grep', 'diff-tree', 'blame', 'cat-file', 'branch', 'tag', 'remote', 'worktree'}
-GIT_GUARDS = ['--no-pager', '--no-optional-locks', '-c', 'core.fsmonitor=false',
+GIT_READ_FLAGS = ['--no-pager', '--no-optional-locks']
+GIT_GUARDS = GIT_READ_FLAGS + ['-c', 'core.fsmonitor=false',
               '-c', 'log.showSignature=false', '-c', 'format.pretty=medium',
               '-c', 'diff.submodule=short', '-c', 'status.verbose=false',
               '-c', 'log.diffMerges=separate']
@@ -617,7 +618,21 @@ def locale_prefix(args):
     return offset
 
 
-def read_pipeline(command, rules, scripts=()):
+def linked_worktree(cwd):
+    if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+        return False
+    path = Path(cwd).resolve()
+    for ancestor in (path, *path.parents):
+        marker = ancestor / '.git'
+        if marker.is_file():
+            with marker.open(encoding='utf-8', errors='replace') as stream:
+                kind, _, target = stream.readline(4096).strip().partition(': ')
+            if kind == 'gitdir' and target and (ancestor / target / 'commondir').is_file():
+                return True
+    return False
+
+
+def read_pipeline(command, rules, scripts=(), *, in_worktree=False):
     stages = pipeline(command)
     first = stages[0][0][locale_prefix(stages[0][0]):]
     # A broad user-defined CLI rule must not accidentally approve a deployment.
@@ -640,22 +655,30 @@ def read_pipeline(command, rules, scripts=()):
         args = args[offset:]
         name = program_name(args[0])
         addition = ''
+        action_index = git_action(args) if name == 'git' else 0
+        action = args[action_index] if name == 'git' else ''
         if (re.fullmatch(r'python(?:3(?:\.\d+)?)?', name) and args[1:2] != ['-I']
                 and not test_invocation(args) and not routine_command(shlex.join(args))):
             addition = ' -I'
         elif name == 'rg' and args[1:2] != ['--no-config']:
+            if os.environ.get('RIPGREP_CONFIG_PATH'):
+                return False, None
             addition = ' --no-config'
-        elif name == 'git' and git_inspection(args) and args[1:1 + len(GIT_GUARDS)] != GIT_GUARDS:
-            addition = ' ' + ' '.join(GIT_GUARDS)
+        elif name == 'git' and git_inspection(args):
+            # Rev-parse needs no helper-related overrides. In a linked worktree
+            # leave other inspections to Claude when our guards use -c.
+            if in_worktree and action != 'rev-parse':
+                return False, None
+            guards = GIT_READ_FLAGS if action == 'rev-parse' else GIT_GUARDS
+            if args[1:1 + len(guards)] != guards:
+                addition = ' ' + ' '.join(guards)
         edits = []
         tokens = list(WORD.finditer(part))
         if addition:
             edits.append((tokens[offset].end(), addition))
-        if name == 'git':
-            action_index = git_action(args)
-            guards = ['--no-textconv'] if args[action_index] in {'grep', 'blame'} else ['--no-ext-diff', '--no-textconv']
-            if (args[action_index] in GIT_PATCH_COMMANDS
-                    and args[action_index + 1:action_index + 1 + len(guards)] != guards):
+        if action in GIT_PATCH_COMMANDS:
+            guards = ['--no-textconv'] if action in {'grep', 'blame'} else ['--no-ext-diff', '--no-textconv']
+            if args[action_index + 1:action_index + 1 + len(guards)] != guards:
                 edits.append((tokens[offset + action_index].end(), ' ' + ' '.join(guards)))
         for end, insertion in sorted(edits, reverse=True):
             part = part[:end] + insertion + part[end:]
@@ -834,6 +857,7 @@ def trusted_script(args, scripts):
         args = args[1:]
     if not args or not re.fullmatch(r'python(?:3(?:\.\d+)?)?', program_name(args[0])):
         return None
+    interpreter = args[0]
     args = args[1:]
     if args[:1] == ['-I']:
         args = args[1:]
@@ -851,7 +875,8 @@ def trusted_script(args, scripts):
             return None
         if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != rule['sha256']:
             return None
-        return {'argv': [str(path), *args[1:]], 'sha256': rule['sha256'], 'env': environment}
+        return {'python': interpreter, 'argv': [str(path), *args[1:]],
+                'sha256': rule['sha256'], 'env': environment}
     return None
 
 
@@ -887,21 +912,22 @@ def report_chain(command, scripts):
         info = target.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
             return None
-    spec = dict(approved, output=str(target), body=match['body'], rc_env=match['env'])
+    spec = dict(approved, output=str(target),
+                summary=[match['python'], '-I', '-c', match['body']], rc_env=match['env'])
     # Execute argv directly, bind the exit status, and create the report without
     # following symlinks or truncating an unowned/hard-linked file. No shell eval.
     driver = '''import hashlib,json,os,stat,subprocess,sys
 s=json.loads(SPEC)
 assert hashlib.sha256(open(s['argv'][0],'rb').read()).hexdigest()==s['sha256'], 'Reviewed script changed'
-env=dict(os.environ,**s['env'])
 fd=os.open(s['output'],os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
 info=os.fstat(fd)
 assert stat.S_ISREG(info.st_mode) and info.st_uid==os.getuid() and info.st_nlink==1, 'Unsafe report target'
 os.ftruncate(fd,0)
 with os.fdopen(fd,'w') as report:
- result=subprocess.run([sys.executable,'-I',*s['argv']],stdout=report,env=env)
+ result=subprocess.run([s['python'],'-I',*s['argv']],stdout=report,env=dict(os.environ,**s['env']))
+env=dict(os.environ)
 env[s['rc_env']]=str(result.returncode if result.returncode>=0 else 128-result.returncode)
-sys.exit(subprocess.run([sys.executable,'-I','-c',s['body']],stdin=subprocess.DEVNULL,env=env).returncode)
+sys.exit(subprocess.run(s['summary'],stdin=subprocess.DEVNULL,env=env).returncode)
 '''.replace('SPEC', repr(json.dumps(spec)))
     return shlex.join([sys.executable, '-I', '-c', driver])
 
@@ -1160,7 +1186,7 @@ def literal_loop_body(body, variable, value):
     return ''.join(out)
 
 
-def literal_for_loop(command, rules, scripts):
+def literal_for_loop(command, rules, scripts, *, in_worktree):
     """Rewrite bounded literal loops after checking every expanded iteration."""
     if not isinstance(command, str) or len(command) > 32000 or '\x00' in command:
         return None
@@ -1181,7 +1207,7 @@ def literal_for_loop(command, rules, scripts):
         return 'ask', None
     prefix = match.group('prefix')
     if prefix:
-        decision, updated = decide(prefix, rules, scripts, allow_loop=False)
+        decision, updated = decide(prefix, rules, scripts, allow_loop=False, in_worktree=in_worktree)
         if decision != 'allow':
             return 'ask', None
         prefix = (updated or prefix).strip() + ' && '
@@ -1191,7 +1217,7 @@ def literal_for_loop(command, rules, scripts):
     try:
         for value in values:
             body = literal_loop_body(match.group('body'), match.group('var'), value)
-            decision, updated = decide(body, rules, scripts, allow_loop=False)
+            decision, updated = decide(body, rules, scripts, allow_loop=False, in_worktree=in_worktree)
             if decision != 'allow':
                 return 'ask', None
             branches.append(shlex.quote(value) + ') ' + (updated or body).strip() + ' ;;')
@@ -1203,10 +1229,10 @@ def literal_for_loop(command, rules, scripts):
     return ('allow', rewritten) if len(rewritten) <= 32000 else ('ask', None)
 
 
-def decide(command, rules, scripts=(), allow_ssh=True, allow_loop=True):
+def decide(command, rules, scripts=(), allow_ssh=True, allow_loop=True, *, in_worktree=False):
     original = command
     if allow_loop:
-        loop = literal_for_loop(command, rules, scripts)
+        loop = literal_for_loop(command, rules, scripts, in_worktree=in_worktree)
         if loop is not None:
             return loop
     try:
@@ -1226,7 +1252,7 @@ def decide(command, rules, scripts=(), allow_ssh=True, allow_loop=True):
         return 'allow', command if command != original else None
     try:
         parts = shell_parts(command)
-        checked = [read_pipeline(part, rules, scripts) for part, _ in parts]
+        checked = [read_pipeline(part, rules, scripts, in_worktree=in_worktree) for part, _ in parts]
         if all(allowed for allowed, _ in checked):
             updated = ''.join((replacement if replacement is not None else part) + separator
                               for (part, separator), (_, replacement) in zip(parts, checked))
@@ -1326,7 +1352,10 @@ def main(timing=None):
         if tool not in {'Bash', 'PowerShell'}:
             return 0
         rules = query_policy()
-        decision, updated = decide(event.get('tool_input', {}).get('command'), rules, script_policy()) if tool == 'Bash' else (None, None)
+        if tool != 'Bash':
+            return 0
+        decision, updated = decide(event.get('tool_input', {}).get('command'), rules, script_policy(),
+                                   in_worktree=linked_worktree(event.get('cwd')))
     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         return 0
     # The hook only grants known approvals; Claude handles all other decisions.
