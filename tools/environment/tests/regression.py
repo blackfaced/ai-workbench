@@ -91,13 +91,18 @@ class Sandbox(object):
         write(os.path.join(self.env_dir, "profiles", "harness.json"),
               json.dumps(data, ensure_ascii=False, indent=2))
 
-    def run(self, *argv):
+    def run(self, *argv, env_extra=None):
         env = dict(os.environ)
         env["HOME"] = self.home
+        env["XDG_CONFIG_HOME"] = os.path.join(self.home, ".config")
+        env["XDG_DATA_HOME"] = os.path.join(self.home, ".local", "share")
+        env["XDG_STATE_HOME"] = os.path.join(self.home, ".local", "state")
         # macOS system Python may otherwise create stdlib bytecode in HOME,
         # which obscures whether the environment manager itself wrote anything.
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PATH"] = os.path.join(self.home, "bin") + os.pathsep + env["PATH"]
+        if env_extra:
+            env.update(env_extra)
         proc = subprocess.Popen(
             [sys.executable, os.path.join(self.env_dir, "env.py")] + list(argv),
             cwd=self.repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -587,8 +592,14 @@ def case_discovery_errors_and_timeout(root):
           proc.returncode == 4 and elapsed < 2.0)
 
     leftover = subprocess.run(["pgrep", "-f", os.path.join(root, "fake_server.py")],
-                              stdout=subprocess.PIPE)
-    check("子进程被收干净，没留下孤儿", leftover.stdout.strip() == b"")
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    clean = leftover.returncode == 1 and leftover.stdout.strip() == b""
+    check("子进程被收干净，没留下孤儿",
+          clean,
+          "" if clean else "rc=%d stderr=%s" % (
+              leftover.returncode,
+              leftover.stderr.decode("utf-8", "replace").strip(),
+          ))
 
 
 def case_profile_selection(root):
@@ -1362,6 +1373,12 @@ def main():
     write(os.path.join(root, "inline-skill-metadata.log"), inline.stdout)
     check("Skill 内联元数据、旧格式迁移、首装恢复与双头阻断", inline.returncode == 0,
           inline.stdout if inline.returncode else "")
+    symlink_boundaries = subprocess.run([sys.executable, os.path.join(HERE, "test_symlink_boundaries.py")],
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    write(os.path.join(root, "symlink-boundaries.log"), symlink_boundaries.stdout)
+    check("祖先目录符号链接边界：apply / --force / stale_copies / config_block / restore",
+          symlink_boundaries.returncode == 0,
+          symlink_boundaries.stdout if symlink_boundaries.returncode else "")
     confirm = subprocess.run([sys.executable, os.path.join(HERE, "test_claude_confirm.py")],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
     write(os.path.join(root, "claude-confirm-lifecycle.log"), confirm.stdout)

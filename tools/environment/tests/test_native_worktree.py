@@ -219,7 +219,7 @@ print(json.dumps([{'role': 'developer', 'content': project + '\\n' + team},
                 link = self.wt / client / 'skills' / package.name
                 self.assertTrue(link.is_symlink())
                 self.assertEqual((link / 'guide.md').resolve(), package / 'guide.md')
-        self.assertEqual(subprocess.check_output(['git', '-C', self.wt, 'status', '--porcelain']), b'')
+        self.assertEqual(subprocess.check_output(['git', '-C', self.wt, 'status', '--porcelain'], env=self.env), b'')
         (package / 'guide.md').write_text('Changed after registration')
         self.assertEqual(self.run_desktop().returncode, 78)
 

@@ -23,7 +23,16 @@ class Boundaries(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name).resolve();self.repo=self.root/'repo';self.repo.mkdir()
         self.home=self.root/'home';self.home.mkdir()
-        self.env=dict(os.environ,HOME=str(self.home),CODEX_HOME=str(self.home/'.codex'),PYTHONDONTWRITEBYTECODE='1')
+        self.env=dict(
+            os.environ,
+            HOME=str(self.home),
+            CODEX_HOME=str(self.home/'.codex'),
+            XDG_CONFIG_HOME=str(self.home/'.config'),
+            XDG_DATA_HOME=str(self.home/'.local/share'),
+            XDG_STATE_HOME=str(self.home/'.local/state'),
+            GIT_CONFIG_GLOBAL=str(self.home/'.gitconfig'),
+            PYTHONDONTWRITEBYTECODE='1',
+        )
         self.decl=self.repo/'context.json'
         self.decl.write_text(json.dumps({'instructions':'PROJECT_PRIVATE_TEST','additiveEntry':{'clients':['codex']}}))
     def run_pc(self,*extra,repo=None,decl=True):
@@ -346,17 +355,17 @@ class Boundaries(unittest.TestCase):
                 self.assertNotIn('"verified": true',p.stdout)
                 self.assertEqual((base/'installation.json').read_bytes(),ledger)
     def test_actual_tracked_config_refused(self):
-        subprocess.run(['git','init',str(self.repo)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True)
+        subprocess.run(['git','init',str(self.repo)],env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True)
         self.config().parent.mkdir();self.config().write_text('team=true\n')
-        subprocess.run(['git','-C',str(self.repo),'add','.codex/config.toml'],check=True)
+        subprocess.run(['git','-C',str(self.repo),'add','.codex/config.toml'],env=self.env,check=True)
         self.assertNotEqual(self.run_pc('--apply').returncode,0)
         self.assertEqual(self.config().read_text(),'team=true\n')
     def test_real_git_worktree(self):
-        subprocess.run(['git','init',str(self.repo)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True)
+        subprocess.run(['git','init',str(self.repo)],env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True)
         (self.repo/'AGENTS.md').write_text('TEAM_TEST_GUIDANCE')
-        subprocess.run(['git','-C',str(self.repo),'add','AGENTS.md'],check=True)
-        subprocess.run(['git','-C',str(self.repo),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','fixture'],stdout=subprocess.DEVNULL,check=True)
-        wt=self.root/'wt';subprocess.run(['git','-C',str(self.repo),'worktree','add','--detach',str(wt)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True)
+        subprocess.run(['git','-C',str(self.repo),'add','AGENTS.md'],env=self.env,check=True)
+        subprocess.run(['git','-C',str(self.repo),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-m','fixture'],env=self.env,stdout=subprocess.DEVNULL,check=True)
+        wt=self.root/'wt';subprocess.run(['git','-C',str(self.repo),'worktree','add','--detach',str(wt)],env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True)
         p=self.run_pc('--worktree',str(wt),'--apply');self.assertEqual(p.returncode,0,p.stderr)
         self.assertIn('PROJECT_PRIVATE_TEST',self.config(wt).read_text());self.assertEqual((wt/'AGENTS.md').read_text(),'TEAM_TEST_GUIDANCE')
 
