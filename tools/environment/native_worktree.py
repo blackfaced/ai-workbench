@@ -15,6 +15,44 @@ from context_release import ENTRY_ENV, GIT_RELEASE_ENV
 import context_startup as context
 
 
+def _resolve_dir(path):
+    try:
+        return Path(path).resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def _strip_shim_from_path(shim_dir, path_value):
+    if path_value is None:
+        return None
+    if not path_value:
+        return ''
+    target = _resolve_dir(shim_dir)
+    if target is None:
+        return path_value
+    kept = []
+    for entry in path_value.split(os.pathsep):
+        if _resolve_dir(entry or '.') == target:
+            continue
+        kept.append(entry)
+    return os.pathsep.join(kept)
+
+
+def _disarm_shim_path(registry):
+    integration = registry.get('native_worktree') if isinstance(registry, dict) else None
+    shim = integration.get('shim') if isinstance(integration, dict) else None
+    if not isinstance(shim, str) or not shim:
+        return
+    current = os.environ.get('PATH')
+    if not current:
+        return
+    stripped = _strip_shim_from_path(Path(shim).parent, current)
+    if stripped:
+        os.environ['PATH'] = stripped
+    else:
+        os.environ.pop('PATH', None)
+
+
 def failure(registry, cwd, exc):
     key=hashlib.sha256(str(Path(cwd).resolve()).encode()).hexdigest()
     context_io.atomic_write(Path(registry).parent/'failures'/(key+'.json'),json.dumps({'status':'BLOCKED','error_code':'AIWB_CONTEXT_STARTUP_BLOCKED','cwd':str(Path(cwd).resolve()),'verified_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'reason':str(exc)},indent=2)+'\n')
@@ -42,11 +80,13 @@ def arm(registry_path, target, entry, options, client, *, rules_revision=None):
     os.environ['AIWB_NATIVE_WORKTREE_OPTIONS']=json.dumps(options)
     if os.environ.get(ENTRY_ENV):
         os.environ[GIT_RELEASE_ENV] = Path(__file__).resolve().parent.name
-    os.environ['PATH']=str(shim.parent)+os.pathsep+os.environ['PATH']
+    rest = _strip_shim_from_path(shim.parent, os.environ.get('PATH'))
+    os.environ['PATH'] = str(shim.parent) + (os.pathsep + rest if rest else '')
 
 
 def prepare(registry_path, target, options=None, desktop=False, *, rules_revision=None):
     target=Path(target).resolve(strict=True)
+    _disarm_shim_path(context.read_json(registry_path))
     receipt=context.prepare(registry_path,target,receipt_name='native-worktree-startup.json',native_cwd=target,
                             client_options=options,persist_receipt=False,rules_revision=rules_revision)
     if receipt['status']!='PASS':raise RuntimeError('native worktree repository is not registered')
@@ -74,6 +114,7 @@ def prepare(registry_path, target, options=None, desktop=False, *, rules_revisio
 
 def git_proxy(registry_path,args):
     registry=context.read_json(registry_path);real=registry['native_worktree']['git']
+    _disarm_shim_path(registry)
     token=os.environ.get('AIWB_NATIVE_WORKTREE_TOKEN')
     if not token or os.environ.get('AIWB_NATIVE_WORKTREE_PREPARING')=='1':os.execv(real,[real,*args])
     path=Path(token)
@@ -122,7 +163,10 @@ def main(argv=None):
     target=Path(a.cwd or os.environ.get('CODEX_WORKTREE_PATH') or Path.cwd()).resolve()
     try:
         source=os.environ.get('CODEX_SOURCE_TREE_PATH')
-        if not source or context.git(source,'rev-parse','--path-format=absolute','--git-common-dir')!=context.git(target,'rev-parse','--path-format=absolute','--git-common-dir'):raise RuntimeError('Desktop source/destination identity is unavailable')
+        if not source:
+            raise RuntimeError('Desktop source/destination identity is unavailable')
+        _disarm_shim_path(context.read_json(a.registry))
+        if context.git(source,'rev-parse','--path-format=absolute','--git-common-dir')!=context.git(target,'rev-parse','--path-format=absolute','--git-common-dir'):raise RuntimeError('Desktop source/destination identity is unavailable')
         prepare(a.registry,target,desktop=True)
     except (RuntimeError,OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:failure(a.registry,target,exc);raise
     return 0
