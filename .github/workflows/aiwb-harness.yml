@@ -23,16 +23,14 @@ jobs:
           python-version: "3.11"
 
       - name: Run environment regression tests
+        run: python tools/environment/tests/run_environment_checks.py
+
+      - name: Run MemoryNexus task-entry tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          python tools/environment/tests/regression.py
-          if python -c 'import tomllib'; then
-            python tools/environment/tests/test_project_context_render.py
-            python tools/environment/tests/test_project_context_boundaries.py
-          else
-            python -c 'import sys; sys.path.insert(0,"tools/environment"); import project_context; assert project_context.load_toml_parser() is None'
-          fi
+          python skills/memorynexus-task-entry/tests/test_lookup.py
+          python skills/memorynexus-task-entry/tests/test_sync.py
 
   portability:
     name: portability (${{ matrix.os }}, Python ${{ matrix.python }})
@@ -58,13 +56,11 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Run environment regression tests
+        run: python tools/environment/tests/run_environment_checks.py
+
+      - name: Run MemoryNexus task-entry tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          python tools/environment/tests/regression.py
-          if python -c 'import tomllib'; then
-            python tools/environment/tests/test_project_context_render.py
-            python tools/environment/tests/test_project_context_boundaries.py
-          else
-            python -c 'import sys; sys.path.insert(0,"tools/environment"); import project_context; assert project_context.load_toml_parser() is None'
-          fi
+          python skills/memorynexus-task-entry/tests/test_lookup.py
+          python skills/memorynexus-task-entry/tests/test_sync.py

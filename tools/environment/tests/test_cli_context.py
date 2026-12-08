@@ -8,12 +8,13 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
-from test_botmux_context import Startup, TOOLS
+import test_botmux_context as fixtures
+TOOLS = fixtures.TOOLS
 sys.path.insert(0,str(TOOLS))
 import cli_context
 
 
-class Direct(Startup):
+class Direct(fixtures.Startup):
     # Inherited tests also exercise the shared implementation after refactoring.
     def setUp(self):
         super().setUp()
@@ -22,13 +23,14 @@ class Direct(Startup):
         self.native.write_text('#!'+sys.executable+'\nimport sys,os,json\nfrom pathlib import Path\nif "debug" not in sys.argv:\n Path(os.environ["CLI_RECORD"]).write_text(json.dumps({"args":sys.argv[1:],"cwd":os.getcwd(),"stdin":sys.stdin.read()})); sys.exit(23)\n'+'sys.stdin.read()\n'+body)
         self.env['CLI_RECORD']=str(self.root/'native-record.json')
     def direct(self,*args,cwd=None,input=None):
-        return subprocess.run([sys.executable,str(TOOLS/'cli_context.py'),'--registry',str(self.registry),'--client','codex','--',*args],cwd=cwd or self.wt,env=self.env,text=True,capture_output=True,input=input)
+        extra = {'input': input} if input is not None else {'stdin': subprocess.DEVNULL}
+        return subprocess.run([sys.executable,str(TOOLS/'cli_context.py'),'--registry',str(self.registry),'--client','codex','--',*args],cwd=cwd or self.wt,env=self.env,text=True,capture_output=True,**extra)
     def test_trae_verified_upgrade_and_branch_change_execute_native_quietly(self):
         self.managed_installer_upgrade()
         self.git(self.wt,'commit','--allow-empty','-qm','parallel branch')
         args=['exec','literal prompt']
         for _ in range(2):
-            r=subprocess.run([sys.executable,str(TOOLS/'cli_context.py'),'--registry',str(self.registry),'--client','trae','--',*args],cwd=self.wt,env=self.env,text=True,capture_output=True)
+            r=subprocess.run([sys.executable,str(TOOLS/'cli_context.py'),'--registry',str(self.registry),'--client','trae','--',*args],cwd=self.wt,env=self.env,text=True,capture_output=True,stdin=subprocess.DEVNULL)
             self.assertEqual(r.returncode,23,r.stderr)
             self.assertEqual(r.stderr,'')
             self.assertEqual(json.loads((self.root/'native-record.json').read_text())['args'],args)
@@ -200,7 +202,7 @@ class Direct(Startup):
         self.assertFalse((self.root/'native-record.json').exists());self.assertIn('FOREIGN',path.read_text())
         evidence=next((self.root/'failures').glob('*.json')).read_text();self.assertNotIn('private prompt',evidence)
     def test_same_origin_clone_and_non_git_no_setup(self):
-        other=self.root/'clone';subprocess.run(['git','clone','-q',str(self.repo),str(other)],check=True)
+        other=self.root/'clone';subprocess.run(['git','clone','-q',str(self.repo),str(other)],check=True,env=self.env)
         for cwd in [other,self.root]:
             r=self.direct('exec','prompt',cwd=cwd);self.assertEqual(r.returncode,23,r.stderr);self.assertFalse((cwd/'.codex').exists())
     def test_subdirectory_prepares_root_without_chdir(self):

@@ -71,6 +71,8 @@ python3 tools/environment/env.py restore --backup <UTC 时间戳> [--dry-run] [-
 「链接指向哪」—— `restore` 会一脸无辜地报成功，被改写的那份原内容却已经没了。`--force` 时改为**替换链接
 自己**（备份 `kind=symlink`，`restore` 把链接原样接回去），绝不去动它指向的文件。
 
+**祖先目录是符号链接时一律阻断（`--force` 也不接管）**：写入、删除和 `restore` 之前都会检查目标路径及状态/备份目录在 `$HOME` 之内的祖先目录链（即使 `TMPDIR` 指向 `$HOME` 内部也不会提前截断），在判断「已一致」之前即识别越界，并从可信根目录逐级以 `O_NOFOLLOW` 打开父目录描述符完成落盘、建链、删除与临时文件清理，防止穿透到外部目录。
+
 ## 受管边界
 
 Profile（`profiles/*.json`）声明以下组件：
@@ -175,50 +177,50 @@ python3 tools/environment/env.py restore --backup BACKUP_NAME
 
 ## 回归测试
 
-从仓库根目录运行环境回归。需要在本地复现 CI 的项目上下文检查时，使用 Python 3.11 运行下列三条命令，逐条确认退出码为 0：
+从仓库根目录运行 CI 使用的环境检查：
 
 ```sh
-python3.11 tools/environment/tests/regression.py
-python3.11 tools/environment/tests/test_project_context_render.py
-python3.11 tools/environment/tests/test_project_context_boundaries.py
+python3.11 tools/environment/tests/run_environment_checks.py
 ```
 
-只运行环境回归可用 `python3 tools/environment/tests/regression.py`。Python 3.9 的 CI 在缺少 TOML 解析器的环境中验证缺失解析器分支；完整上下文用例由 Python 3.11 执行。各平台实际运行的命令见 [Environment Checks](../../.github/workflows/aiwb-harness.yml)。
+Python 3.11 执行环境回归、项目上下文渲染与安装边界，以及 Botmux、直连 CLI 和原生 worktree 启动套件。Python 3.9 在同一入口执行环境回归并验证缺少 TOML 解析器的分支。只跑环境回归可用 `python3 tools/environment/tests/regression.py`。CI 还单列步骤运行 `skills/memorynexus-task-entry/tests/test_lookup.py` 与 `test_sync.py`，各平台实际命令见 [Environment Checks](../../.github/workflows/aiwb-harness.yml)。
 
 排查失败时记录候选提交、Python 版本、失败用例和退出码。复测单个套件时单列结果，在对应 Issue 中注明完整回归的状态。真实客户端加载与新 worktree 的验证步骤见[客户端验证指南](harness-validation.md)。
 
-全程在临时 HOME + 临时仓库副本里跑，**不碰真机配置**，只用标准库。六组用例分别钉住：
+全程在临时 HOME（含 `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XDG_STATE_HOME`）与临时仓库副本里跑，**不碰真机配置**，只用标准库。用例覆盖：
 ① 写入前的归属/摘要校验；② restore 的块级回滚、首装完整撤销、安装后改动保护；
 ③ 按客户端可发现全集判重名（含原生接口失败必须判错）；④ 工具缺失要装、版本低要更新；
-⑤ 历史副本清理不许丢东西、`--force` 接管后仍能原样撤回；⑥ 符号链接目标的接管与还原、更新回滚后
+⑤ 历史副本清理不许丢东西、`--force` 接管后仍能原样撤回；⑥ 符号链接目标的接管与还原、祖先目录软链越界阻断（含 `apply`/`--force`/`stale_copies`/`config_block`/`restore`）、更新回滚后
 安装记录仍认得出自己、原生发现的解析错误要传播、超时要真的超时且不留孤儿进程。
 另覆盖多 Mac Profile 的选择、未知主机失败和 Python 3.14 的 UTC 时间兼容性。
-任何一条不过即非 0 退出。CI 在 Ubuntu（Python 3.11 / 3.9）与 macOS（Python 3.11）运行同一套测试，不安装额外 Python 依赖。
+任何一条不过即非 0 退出。CI 在 Ubuntu（Python 3.11 / 3.9）与 macOS（Python 3.11）使用同一入口，依赖所选 Python 的标准库。
 
 ## 当前能力范围（别把它当成新机搭建入口）
 
-工作 Mac 与两台现有 Linux 机器已验证漂移检查、受管配置与 Skill 的安装/更新/回滚、已有工具的版本更新。
-家用 Mac mini 在 2026-09-12 验证了工具身份、Skill 安装与原生发现、幂等与回滚预览；没有验证软件升级、新机首装或模型驱动任务。详见[家用 Mac 验证记录](home-mac-validation.md)。
+工作 Mac 已验证对应 Profile 的漂移检查、受管 Skill 安装/更新/回滚与客户端发现；家用 Mac mini 已验证 `home-mac` 的漂移检查、Skill 安装、原生发现、真机 `restore --dry-run` 与隔离回归中的实际回滚，不含真机回滚、软件升级、新机首装或模型驱动任务，详见[家用 Mac 验证记录](home-mac-validation.md)。
 
-**尚未覆盖完整新机首装**：Linux 侧 `codex`、`uv`、`rg` 的首装命令曾在现有开发机的隔离容器中按当时的 Profile 命令验证；当前 `work-linux` Profile 未登记这些工具组件，因此现在的 `apply` 不会执行这些首装命令。受限网络需要先在执行安装命令的 shell 中配置 HTTP(S) 代理，Docker daemon 的代理不会自动传给容器。历史隔离测试、版本和限制见 [Linux 首装验证记录](linux-first-install-validation.md)；这项历史验证不等于当前 Profile 已接入，更不等于完整新机 `apply` + `check` 验收。
+当前公开 [work-linux.json](profiles/work-linux.json) 仅声明 3 个默认第一方 Skill（`test-design`、`writing-docs`、`self-test-report`）和 1 个显式启用的 `claude-confirm`（`--only claude-confirm`），**不声明 `config_block`、`tool`、包清单、`hook_files` 或客户端原生 `discovery_cmd`**。因此今天在 Linux 机器上运行 `--profile work-linux --apply` 只会处理这 3 个 Skill（不改 `~/.bashrc`，也不安装或更新任何 CLI 工具）；`--check` 只对比这些组件并检查已声明 Skill 目录的结构卫生。
+
+**尚未覆盖完整新机首装与历史 Linux 实机验证边界**：历史上在既有 Linux 开发机上曾验证过 `~/.bashrc` 的 `path-user-local-bin` 受管块、`/usr/bin/gh` 与 `/usr/local/bin/gh` 的双身份断言、`steelman-grill` 依赖跳过、`uv` 分流更新，以及隔离容器内的 `codex`/`uv`/`rg` 首装命令（见 [Linux 首装验证记录](linux-first-install-validation.md)）。受限网络需要先在执行安装命令的 shell 中配置 HTTP(S) 代理，Docker daemon 的代理不会自动传给容器。这些历史验证均未写入当前公开 `work-linux.json`，不等于当前 Profile 已启用，更不等于完整新机 `apply` + `check` 验收。
 
 ## 每台机器的差异
 
-| | work-mac | work-linux（dev-a / dev-b 共用） |
+| | work-mac | work-linux（当前公开 Profile） |
 | --- | --- | --- |
 | shell | `/bin/zsh` | `/bin/bash` |
-| 功能性修复 | 无（`~/.local/bin` 已在 PATH） | `path-user-local-bin` 写进 `~/.bashrc` 的非交互守卫**之前** |
+| 配置块 | 无（`~/.local/bin` 已在 PATH） | 当前未登记（不改 `~/.bashrc`） |
 | 包清单 | `packages/macos.Brewfile`（node/uv/gh/pipx/python@3.11/fzf/wget） | 无：保留现有系统包与用户态安装 |
-| `gh` | 只有 GitHub CLI 一份 | 两个组件分别断言 `/usr/bin/gh` 是 GitHub CLI、`/usr/local/bin/gh` 是内部主机查询工具；不改优先级、不卸载、不 alias，调用 GitHub CLI 时显式使用 `/usr/bin/gh` |
-| `steelman-grill` | 一份装在 `~/.agents/skills`，`~/.claude/skills` 走符号链接；`~/.codex/skills`、`~/.trae/skills` 的历史副本已清 | 同样只装 `~/.agents/skills`；依赖 `grilling` 缺失时跳过并报原因（dev-b 正是如此） |
-| `uv` 更新渠道 | `brew upgrade uv` | 按实际渠道分流：`~/.local/pipx/venvs/` 下的用 `pipx upgrade uv`，否则 `uv self update` |
+| 工具检查与更新 | 11 个工具（含 `codex`、`node`、`uv`、`gh`、`rg`、`claude`、`python3` 等；`uv`/`gh` 走 `brew upgrade`） | 当前未登记工具组件（不做版本/身份断言或自动更新） |
+| 默认 Skill | `steelman-grill`（`~/.agents/skills` + `~/.claude/skills` 符号链接）、`test-design`、`writing-docs`、`self-test-report` | `test-design`、`writing-docs`、`self-test-report`（仅写 `~/.agents/skills`；`writing-docs` 缺 `writing-for-agents` 时跳过） |
+| 显式 opt-in | `claude-confirm`（`--only claude-confirm`） | `claude-confirm`（`--only claude-confirm`） |
+| `check` 范围 | 工具 + Brewfile + Skill + 4 份 hook 去重 + Codex/Trae 原生发现 + `~/.zshrc` PATH 报告 | Skill + 已声明 Skill 目录结构卫生（无 hook 扫描，无原生 `discovery_cmd`） |
 
 Brewfile 只登记实测确认归 Homebrew 所有的 formula。**`ripgrep` 不在里面**（`rg` 归 Trae CLI 安装器），
 `jq`（系统 `/usr/bin/jq`）和 `pnpm`（brew node 里的 corepack shim）同理——写进去就是新造一个多渠道冲突。
 
-`tool` 的 observe 会在**登录 shell**（`-lc`）与**非交互 shell**（`-c`）两种上下文分别解析并分别报告。
-本地的非交互上下文继承调用者环境，**不等于真实 SSH 会话**：Linux 机器的权威证据是
-`ssh <host> 'command -v codex uv rg'` 与 `ssh <host> 'bash -lc "command -v codex uv rg"'` 都命中。
+当 Profile 声明 `tool` 组件时，observe 会在**登录 shell**（`-lc`）与**非交互 shell**（`-c`）两种上下文分别解析并分别报告。
+本地的非交互上下文继承调用者环境，**不等于真实 SSH 会话**：排查 Linux 远端 PATH 时的权威证据仍是
+`ssh <host> 'command -v codex uv rg'` 与 `ssh <host> 'bash -lc "command -v codex uv rg"'` 同时命中。
 
 ## 家用 Mac
 

@@ -17,7 +17,17 @@ class Startup(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name).resolve();self.repo=self.root/'repo';self.repo.mkdir()
         self.home=self.root/'home';self.home.mkdir()
-        self.env=dict(os.environ,HOME=str(self.home),CODEX_HOME=str(self.home/'.codex'),TRAE_HOME=str(self.home/'.trae'),PYTHONDONTWRITEBYTECODE='1')
+        self.env=dict(
+            os.environ,
+            HOME=str(self.home),
+            CODEX_HOME=str(self.home/'.codex'),
+            TRAE_HOME=str(self.home/'.trae'),
+            XDG_CONFIG_HOME=str(self.home/'.config'),
+            XDG_DATA_HOME=str(self.home/'.local/share'),
+            XDG_STATE_HOME=str(self.home/'.local/state'),
+            GIT_CONFIG_GLOBAL=str(self.home/'.gitconfig'),
+            PYTHONDONTWRITEBYTECODE='1',
+        )
         self.git(self.repo,'init','-q');self.git(self.repo,'config','user.email','probe@example.invalid');self.git(self.repo,'config','user.name','Probe')
         (self.repo/'AGENTS.md').write_text('Team "quoted" guidance\nsecond line\n');(self.repo/'runtime.txt').write_text('reviewed behavior')
         self.git(self.repo,'add','.');self.git(self.repo,'commit','-qm','fixture')
@@ -28,10 +38,10 @@ class Startup(unittest.TestCase):
         self.installer=self.root/'setup';self.installer.write_text('#!'+sys.executable+'\nimport runpy,sys\nsys.path.insert(0,'+repr(str(TOOLS))+')\nrunpy.run_path('+repr(str(TOOLS/'project_context.py'))+',run_name="__main__")\n');self.installer.chmod(0o755)
         self.native=self.root/'native';self.native.write_text('#!'+sys.executable+'\nfrom pathlib import Path\nimport json,tomllib\np=Path.cwd();d=tomllib.loads((p/".codex/config.toml").read_text())["developer_instructions"]\nprint(json.dumps([{"role":"developer","content":d},{"role":"user","content":(p/"AGENTS.md").read_text()}]))\n');self.native.chmod(0o755)
         sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
-        self.registry=self.root/'registry.json';entry={'repo':str(self.repo),'declaration':str(self.decl),'declaration_sha256':sha(self.decl),'pin':'fixture-pin','workenv':'fixture','companions':{str(self.doc):sha(self.doc)},'analysis_revision':subprocess.check_output(['git','-C',str(self.repo),'rev-parse','HEAD'],text=True).strip(),'source_files':{'runtime.txt':sha(self.repo/'runtime.txt'),'not-yet.txt':None},'team_sha256':sha(self.repo/'AGENTS.md')}
+        self.registry=self.root/'registry.json';entry={'repo':str(self.repo),'declaration':str(self.decl),'declaration_sha256':sha(self.decl),'pin':'fixture-pin','workenv':'fixture','companions':{str(self.doc):sha(self.doc)},'analysis_revision':subprocess.check_output(['git','-C',str(self.repo),'rev-parse','HEAD'],text=True,env=self.env).strip(),'source_files':{'runtime.txt':sha(self.repo/'runtime.txt'),'not-yet.txt':None},'team_sha256':sha(self.repo/'AGENTS.md')}
         self.registry.write_text(json.dumps({'version':1,'installer':{'path':str(self.installer),'sha256':sha(self.installer)},'clients':{'codex':str(self.native),'trae':str(self.native)},'projects':{str(self.repo/'.git'):entry}}))
     def git(self,root,*args):
-        subprocess.run(['git','-C',str(root),*args],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        subprocess.run(['git','-C',str(root),*args],check=True,env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     def run_gate(self,*args):
         return subprocess.run([sys.executable,str(TOOLS/'botmux_context.py'),'--registry',str(self.registry),*args],env=self.env,text=True,capture_output=True)
     def test_worktree_provision_trust_native_and_repeat(self):
@@ -39,29 +49,43 @@ class Startup(unittest.TestCase):
         result=json.loads(r.stdout);self.assertEqual(result['status'],'PASS');self.assertEqual(result['analysis']['status'],'CURRENT');self.assertTrue(all(all(x.values()) for x in result['checks'].values()))
         paths=[self.wt/'.codex/config.toml',self.wt/'.trae/traecli.toml',self.home/'.codex/config.toml',self.home/'.trae/traecli.toml'];before=[p.read_bytes() for p in paths]
         self.assertIn(str(self.wt),paths[2].read_text());r=self.run_gate('--check-cwd',str(self.wt));self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(before,[p.read_bytes() for p in paths])
-    def startup_module(self):
-        import importlib.util
-        sys.path.insert(0,str(TOOLS))
-        spec=importlib.util.spec_from_file_location('context_startup_cli_reuse',TOOLS/'context_startup.py')
-        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
-        return module
+    def prepare_cli_receipt(self):
+        script = """
+import json
+import sys
+from context_startup import prepare
+
+registry, checkout = sys.argv[1:]
+receipt = prepare(registry, checkout, receipt_name='cli-startup.json',
+                  native_cwd=checkout, reuse=True)
+print(json.dumps(receipt))
+"""
+        result = subprocess.run(
+            [sys.executable, '-c', script, str(self.registry), str(self.wt)],
+            cwd=TOOLS, env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
     def test_cli_launch_reuses_unchanged_checkout(self):
         # A direct CLI launch repeats this preflight on every start; an unchanged
         # checkout must be handed its prior receipt instead of re-verifying.
-        module=self.startup_module();receipt=self.wt/'.ai-workbench/project-context/cli-startup.json'
-        first=module.prepare(str(self.registry),str(self.wt),receipt_name='cli-startup.json',native_cwd=str(self.wt),reuse=True)
+        receipt=self.wt/'.ai-workbench/project-context/cli-startup.json'
+        first=self.prepare_cli_receipt()
+        self.assertIn(str(self.wt), (self.home / '.codex/config.toml').read_text())
+        self.assertIn(str(self.wt), (self.home / '.trae/traecli.toml').read_text())
         self.assertEqual(first['status'],'PASS');stamp=receipt.stat().st_mtime_ns
-        second=module.prepare(str(self.registry),str(self.wt),receipt_name='cli-startup.json',native_cwd=str(self.wt),reuse=True)
+        second=self.prepare_cli_receipt()
         self.assertEqual(receipt.stat().st_mtime_ns,stamp,'unchanged checkout must not be re-verified')
         self.assertEqual(second['verified_at'],first['verified_at'])
     def test_cli_launch_reverifies_after_client_update(self):
         # A client update can change what the client actually loads, so the
         # reuse must be dropped rather than trusting the stale receipt.
-        module=self.startup_module();receipt=self.wt/'.ai-workbench/project-context/cli-startup.json'
-        module.prepare(str(self.registry),str(self.wt),receipt_name='cli-startup.json',native_cwd=str(self.wt),reuse=True)
+        receipt=self.wt/'.ai-workbench/project-context/cli-startup.json'
+        self.prepare_cli_receipt()
         stamp=receipt.stat().st_mtime_ns
         client=Path(self.native).resolve();os.utime(client,(client.stat().st_atime,client.stat().st_mtime+2))
-        module.prepare(str(self.registry),str(self.wt),receipt_name='cli-startup.json',native_cwd=str(self.wt),reuse=True)
+        self.prepare_cli_receipt()
         self.assertNotEqual(receipt.stat().st_mtime_ns,stamp,'a client update must force re-verification')
     def test_foreign_native_blocks_before_shell_exec(self):
         p=self.wt/'.codex/config.toml';p.parent.mkdir();p.write_text('developer_instructions="user edits"\n');before=p.read_bytes()
@@ -146,7 +170,7 @@ class Startup(unittest.TestCase):
         self.assertEqual(team.read_text(),'This branch has its own team guidance\n')
         self.assertTrue(all(c['team_guidance'] for c in result['checks'].values()))
     def test_unregistered_repo_does_not_inherit_even_same_origin(self):
-        other=self.root/'other';subprocess.run(['git','clone','-q',str(self.repo),str(other)],check=True)
+        other=self.root/'other';subprocess.run(['git','clone','-q',str(self.repo),str(other)],check=True,env=self.env)
         r=self.run_gate('--check-cwd',str(other));self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(json.loads(r.stdout)['status'],'unregistered');self.assertFalse((other/'.codex').exists())
     def test_bash_argv_is_preserved_after_preflight(self):
         value='space quote " dollar $ backtick `';r=self.run_gate('--shell','/bin/bash','--','-i','-c','printf "%s" "$2" > "$1/argv.txt"','_',str(self.wt),value)
@@ -300,6 +324,33 @@ print(json.dumps([
         self.switch_client('native-noproj','from pathlib import Path\nimport json\np=Path.cwd()\nprint(json.dumps([{"role":"developer","content":"no project context"},{"role":"user","content":(p/"AGENTS.md").read_text()}]))\n')
         r=self.run_gate('--check-cwd',str(self.wt));self.assertEqual(r.returncode,78,r.stderr)
         self.assertIn('project_instructions',r.stderr)
+
+
+class FixtureIsolation(unittest.TestCase):
+    def test_standalone_startup_tests_ignore_caller_gitconfig(self):
+        with tempfile.TemporaryDirectory(prefix='aiwb-caller-git-') as caller_home:
+            home = Path(caller_home).resolve()
+            (home / '.gitconfig').write_text(
+                '[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /nonexistent-gpg-binary\n'
+            )
+            env = dict(
+                os.environ,
+                HOME=str(home),
+                XDG_CONFIG_HOME=str(home / '.config'),
+                GIT_CONFIG_GLOBAL=str(home / '.gitconfig'),
+                PYTHONDONTWRITEBYTECODE='1',
+            )
+            result = subprocess.run(
+                [
+                    sys.executable, '-m', 'unittest',
+                    'test_botmux_context.Startup.test_unregistered_repo_does_not_inherit_even_same_origin',
+                ],
+                cwd=Path(__file__).resolve().parent,
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__=='__main__':unittest.main()

@@ -100,8 +100,8 @@ class ClaudeConfirmLifecycle(unittest.TestCase):
             spec.loader.exec_module(module)
             write = module.write_claude_settings
 
-            def external_edit(*args):
-                result = write(*args)
+            def external_edit(*args, **kwargs):
+                result = write(*args, **kwargs)
                 current = json.loads(self.settings.read_text())
                 current['theme'] = 'external edit'
                 self.settings.write_text(json.dumps(current))

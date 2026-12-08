@@ -15,7 +15,9 @@
 """
 
 import argparse
+import contextlib
 import datetime
+import errno
 import hashlib
 import json
 import os
@@ -24,6 +26,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -43,6 +46,339 @@ MARKER = "ai-workbench:"
 
 def expand(path):
     return os.path.expanduser(path)
+
+
+def _is_under(path, root):
+    if root == os.path.sep:
+        return path.startswith(os.path.sep)
+    return path == root or path.startswith(root + os.sep)
+
+
+def trusted_root_for(path, stop_at=None):
+    """返回祖先目录校验的可信根目录。
+
+    $HOME（或其 realpath）下的目标始终以 $HOME 为边界，即使 TMPDIR 指向 $HOME 内部也不提前截断；
+    仅对 $HOME 之外的系统临时目录路径使用临时目录根，避免 macOS /var -> /private/var 误报。
+    """
+    abs_path = os.path.abspath(path)
+    if stop_at is not None:
+        return os.path.abspath(stop_at)
+    home = os.path.abspath(os.path.expanduser("~"))
+    real_home = os.path.realpath(home)
+    if _is_under(abs_path, home):
+        return home
+    if _is_under(abs_path, real_home):
+        return real_home
+    tmp = os.path.abspath(tempfile.gettempdir())
+    real_tmp = os.path.realpath(tmp)
+    if _is_under(abs_path, tmp):
+        return tmp
+    if _is_under(abs_path, real_tmp):
+        return real_tmp
+    return os.path.sep
+
+
+def symlink_ancestor(path, stop_at=None):
+    """返回路径祖先目录链里最接近目标的符号链接，没有则返回 None。"""
+    abs_path = os.path.abspath(path)
+    root = trusted_root_for(abs_path, stop_at=stop_at)
+    current = os.path.dirname(abs_path)
+    while current and current != root:
+        if os.path.islink(current):
+            return current
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return None
+
+
+def ensure_no_symlink_ancestor(path, action_desc="写入"):
+    bad = symlink_ancestor(path)
+    if bad:
+        raise RuntimeError("%s 的父目录 %s 是符号链接（-> %s），拒绝%s外部目录"
+                           % (path, bad, os.readlink(bad), action_desc))
+
+
+def ensure_state_boundary(require_backup=True):
+    """校验状态目录、安装记录与备份目录均不经由符号链接落盘。"""
+    targets = [("状态目录", STATE_DIR), ("安装记录", STATE_PATH)]
+    if require_backup:
+        targets.append(("备份目录", BACKUP_ROOT))
+    for label, target in targets:
+        bad = symlink_ancestor(target)
+        if bad:
+            raise RuntimeError("%s %s 的父目录 %s 是符号链接（-> %s），拒绝写入外部目录"
+                               % (label, target, bad, os.readlink(bad)))
+        if os.path.islink(target):
+            raise RuntimeError("%s %s 是符号链接（-> %s），拒绝写入外部目录"
+                               % (label, target, os.readlink(target)))
+
+
+def _validate_entry_name(name):
+    if not name or os.sep in name or name in (".", ".."):
+        raise RuntimeError("非法文件名：%s" % name)
+
+
+@contextlib.contextmanager
+def open_safe_dir(dir_path, create=False, mode=0o777, stop_at=None):
+    """从可信根目录逐级用 O_NOFOLLOW|O_DIRECTORY 打开目录，返回 (dir_fd, created_dirs)。"""
+    abs_dir = os.path.abspath(dir_path)
+    root = trusted_root_for(abs_dir, stop_at=stop_at)
+    rel = os.path.relpath(abs_dir, root)
+    parts = [] if rel == "." else rel.split(os.sep)
+    if any(part in ("", ".", "..") for part in parts):
+        raise RuntimeError("非法目录路径：%s" % dir_path)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    nofollow_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        cur_fd = os.open(root, dir_flags)
+    except OSError as exc:
+        raise RuntimeError("无法打开根目录 %s：%s" % (root, exc))
+    created = []
+    cur_path = root
+    yielded = False
+    try:
+        for part in parts:
+            next_path = os.path.join(cur_path, part)
+            try:
+                next_fd = os.open(part, nofollow_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                made = False
+                try:
+                    os.mkdir(part, mode, dir_fd=cur_fd)
+                    made = True
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(part, nofollow_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR, getattr(errno, "EMLINK", -1)):
+                        raise RuntimeError("%s 是符号链接或非目录，拒绝穿透外部目录" % next_path)
+                    raise
+                if made:
+                    created.append(next_path)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR, getattr(errno, "EMLINK", -1)):
+                    if os.path.islink(next_path):
+                        raise RuntimeError("%s 是符号链接（-> %s），拒绝穿透外部目录"
+                                           % (next_path, os.readlink(next_path)))
+                    raise RuntimeError("%s 不是普通目录，拒绝操作" % next_path)
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+            cur_path = next_path
+        yielded = True
+        yield cur_fd, created
+    finally:
+        if cur_fd is not None:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+        if not yielded and created:
+            safe_rmdir_empty(reversed(created))
+
+
+def read_file_in_dir(dir_fd, name):
+    """在已校验的目录描述符内以 O_NOFOLLOW 读取普通文件，返回 (bytes, stat_result)。"""
+    _validate_entry_name(name)
+    fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+    with os.fdopen(fd, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError("%s 不是普通文件" % name)
+        return handle.read(), st
+
+
+def _default_file_mode():
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return 0o666 & ~mask
+
+
+def atomic_write_in_dir(dir_fd, name, data_bytes, mode=None, allow_replace_symlink=False,
+                        prefix=".aiwb-env-", fsync=False, utime_ns=None):
+    """在已校验的目录描述符内完成临时文件写入、原子替换和异常清理。"""
+    _validate_entry_name(name)
+    existing_st = None
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode):
+            if not allow_replace_symlink:
+                raise RuntimeError("%s 是符号链接，拒绝写入" % name)
+        elif not stat.S_ISREG(st.st_mode):
+            raise RuntimeError("%s 不是普通文件，拒绝写入" % name)
+        else:
+            existing_st = st
+    except FileNotFoundError:
+        pass
+    if mode is not None:
+        target_mode = mode
+    elif existing_st is not None:
+        target_mode = stat.S_IMODE(existing_st.st_mode)
+    else:
+        target_mode = _default_file_mode()
+    tmp_name = None
+    tmp_fd = None
+    for _ in range(32):
+        candidate = "%s%s.tmp" % (prefix, os.urandom(6).hex())
+        try:
+            tmp_fd = os.open(
+                candidate,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=dir_fd,
+            )
+            tmp_name = candidate
+            break
+        except FileExistsError:
+            continue
+    if tmp_fd is None:
+        raise RuntimeError("无法在受管目录中创建临时文件")
+    replaced = False
+    try:
+        os.fchmod(tmp_fd, target_mode)
+        with os.fdopen(tmp_fd, "wb") as handle:
+            tmp_fd = None
+            handle.write(data_bytes)
+            handle.flush()
+            if fsync:
+                os.fsync(handle.fileno())
+        if utime_ns is not None:
+            try:
+                os.utime(tmp_name, ns=utime_ns, dir_fd=dir_fd, follow_symlinks=False)
+            except (NotImplementedError, OSError):
+                pass
+        if not allow_replace_symlink:
+            try:
+                st_now = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if stat.S_ISLNK(st_now.st_mode):
+                    raise RuntimeError("%s 在写入前变成符号链接，拒绝覆盖" % name)
+            except FileNotFoundError:
+                pass
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
+    finally:
+        if tmp_fd is not None:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp_name is not None and not replaced:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+
+def safe_unlink_in_dir(dir_fd, name, display_path=None, expect_symlink=None):
+    """在已校验的目录描述符内删除目标文件或符号链接。"""
+    _validate_entry_name(name)
+    label = display_path or name
+    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    is_link = stat.S_ISLNK(st.st_mode)
+    if expect_symlink is True and not is_link:
+        raise RuntimeError("%s 已不是符号链接，拒绝按链接删除" % label)
+    if expect_symlink is False and is_link:
+        raise RuntimeError("%s 是符号链接，拒绝删除" % label)
+    os.unlink(name, dir_fd=dir_fd)
+
+
+def safe_unlink(path, expect_symlink=None):
+    """通过已校验的父目录描述符删除目标文件或符号链接。"""
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    name = os.path.basename(abs_path)
+    with open_safe_dir(parent, create=False) as (dir_fd, _):
+        safe_unlink_in_dir(dir_fd, name, display_path=path, expect_symlink=expect_symlink)
+
+
+def safe_symlink_in_dir(dir_fd, name, target, display_path=None, allow_replace_file=False):
+    """在已校验的目录描述符内原子写入符号链接。"""
+    _validate_entry_name(name)
+    label = display_path or name
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            raise RuntimeError("%s 已存在且是目录，拒绝覆盖" % label)
+        if not stat.S_ISLNK(st.st_mode) and not (allow_replace_file and stat.S_ISREG(st.st_mode)):
+            raise RuntimeError("%s 已存在且不是符号链接，拒绝覆盖" % label)
+    except FileNotFoundError:
+        pass
+    tmp_name = None
+    for _ in range(32):
+        candidate = ".aiwb-link-%s.tmp" % os.urandom(6).hex()
+        try:
+            os.symlink(target, candidate, dir_fd=dir_fd)
+            tmp_name = candidate
+            break
+        except FileExistsError:
+            continue
+    if tmp_name is None:
+        raise RuntimeError("无法在受管目录中创建临时符号链接")
+    replaced = False
+    try:
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+
+def safe_symlink(target, link_path, allow_replace_file=False):
+    """通过已校验的父目录描述符原子写入符号链接，返回新建目录列表。"""
+    abs_link = os.path.abspath(link_path)
+    parent = os.path.dirname(abs_link)
+    name = os.path.basename(abs_link)
+    created_dirs = []
+    wrote = False
+    try:
+        with open_safe_dir(parent, create=True) as (dir_fd, created_dirs):
+            safe_symlink_in_dir(dir_fd, name, target, display_path=link_path,
+                                allow_replace_file=allow_replace_file)
+            wrote = True
+    finally:
+        if not wrote and created_dirs:
+            safe_rmdir_empty(reversed(created_dirs))
+    return created_dirs
+
+
+def safe_rmdir_empty(paths, log=None):
+    """按给定顺序（通常由内向外）通过父目录描述符删除仍为空的真实目录。"""
+    for dpath in paths:
+        abs_dir = os.path.abspath(dpath)
+        parent = os.path.dirname(abs_dir)
+        name = os.path.basename(abs_dir)
+        try:
+            with open_safe_dir(parent, create=False) as (parent_fd, _):
+                st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                if not stat.S_ISDIR(st.st_mode):
+                    continue
+                os.rmdir(name, dir_fd=parent_fd)
+                if log:
+                    log("    连同本入口新建的空目录一起删除：%s" % dpath)
+        except (FileNotFoundError, RuntimeError):
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                continue
+            raise
+
+
+def symlink_subdirs(root):
+    found = []
+    for dirpath, dirnames, _filenames in os.walk(root):
+        for dirname in sorted(dirnames):
+            candidate = os.path.join(dirpath, dirname)
+            if os.path.islink(candidate):
+                found.append(os.path.relpath(candidate, root))
+    return found
 
 
 def read_text(path):
@@ -103,11 +439,13 @@ def load_state():
 
 
 def save_state(state):
-    if not os.path.isdir(STATE_DIR):
-        os.makedirs(STATE_DIR)
-    with open(STATE_PATH, "w", encoding="utf-8") as handle:
-        json.dump(state, handle, ensure_ascii=False, indent=2, sort_keys=True)
-        handle.write("\n")
+    ensure_state_boundary(require_backup=False)
+    payload = (json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    with open_safe_dir(STATE_DIR, create=True) as (dir_fd, _):
+        atomic_write_in_dir(
+            dir_fd, os.path.basename(STATE_PATH), payload,
+            allow_replace_symlink=False, prefix=".aiwb-state-",
+        )
 
 
 MANIFEST_VERSION = 2
@@ -135,68 +473,122 @@ class Backup(object):
 
     def _ensure_dir(self):
         if self.dir is None:
+            ensure_state_boundary(require_backup=True)
             # 同一秒内跑两次（回归脚本、连着两条 apply）不能撞名，撞了就崩在半路。
-            base = os.path.join(BACKUP_ROOT, utc_stamp())
-            candidate, serial = base, 1
-            while os.path.exists(candidate):
-                candidate = "%s-%d" % (base, serial)
-                serial += 1
-            self.dir = candidate
-            os.makedirs(self.dir, mode=0o700)
+            stamp = utc_stamp()
+            with open_safe_dir(BACKUP_ROOT, create=True) as (root_fd, _):
+                candidate_name = stamp
+                serial = 1
+                while True:
+                    try:
+                        os.mkdir(candidate_name, 0o700, dir_fd=root_fd)
+                        self.dir = os.path.join(BACKUP_ROOT, candidate_name)
+                        break
+                    except FileExistsError:
+                        candidate_name = "%s-%d" % (stamp, serial)
+                        serial += 1
         return self.dir
 
     def _flush(self):
-        with open(os.path.join(self.dir, "manifest.json"), "w", encoding="utf-8") as handle:
-            json.dump({"version": MANIFEST_VERSION, "created_at": utc_iso(),
-                       "entries": self.entries}, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
+        ensure_state_boundary(require_backup=True)
+        payload = (json.dumps({"version": MANIFEST_VERSION, "created_at": utc_iso(),
+                               "entries": self.entries}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        with open_safe_dir(self.dir, create=False) as (dir_fd, _):
+            atomic_write_in_dir(
+                dir_fd, "manifest.json", payload,
+                allow_replace_symlink=False, prefix=".aiwb-manifest-",
+            )
 
     def save(self, path, component=None, kind="file", block=None, created_dir=None,
-             state_before=None):
+             created_dirs=None, state_before=None, backup_mode=None, src_dir_fd=None):
         """写入前登记现状。路径不存在也要登记 —— 首装的撤销全靠这条。
 
         `state_before` 记的是「这次写入之前，安装记录里关于它的那条」：
         更新的回滚要把上一版记录放回去，不能一律销号（销了就变成「不是本入口装的」）。
         """
         self._ensure_dir()
+        abs_path = os.path.abspath(path)
+        parent = os.path.dirname(abs_path)
+        name = os.path.basename(abs_path)
+        if src_dir_fd is None:
+            ensure_no_symlink_ancestor(abs_path, "备份")
         entry = {
             "component": component,
             "kind": kind,
             "original_path": path,
-            "existed": os.path.lexists(path),
+            "existed": False,
             "backup_file": None,
             "sha256": None,
             "mtime": None,
             "link_target": None,
             "created_dir": created_dir,
+            "created_dirs": list(created_dirs) if created_dirs else ([created_dir] if created_dir else []),
             "block": block,
             "sha256_after_apply": None,
             "link_after": None,
             "state_before": state_before or {},
         }
-        if entry["existed"]:
-            if os.path.islink(path):
+        raw_bytes = None
+        src_st = None
+
+        def _inspect(dir_fd):
+            nonlocal raw_bytes, src_st
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            entry["existed"] = True
+            if stat.S_ISLNK(st.st_mode):
                 entry["kind"] = "symlink"
-                entry["link_target"] = os.readlink(path)
+                entry["link_target"] = os.readlink(name, dir_fd=dir_fd)
             else:
-                flat = "%03d_%s" % (len(self.entries), path.lstrip("/").replace("/", "_"))
-                shutil.copy2(path, os.path.join(self.dir, flat))
-                entry["backup_file"] = flat
-                entry["sha256"] = sha256_file(path)
-                entry["mtime"] = utc_iso(os.stat(path).st_mtime)
+                raw_bytes, src_st = read_file_in_dir(dir_fd, name)
+
+        try:
+            if src_dir_fd is not None:
+                _inspect(src_dir_fd)
+            else:
+                with open_safe_dir(parent, create=False) as (fd, _):
+                    _inspect(fd)
+        except FileNotFoundError:
+            entry["existed"] = False
+        if raw_bytes is not None:
+            flat = "%03d_%s" % (len(self.entries), path.lstrip("/").replace("/", "_"))
+            target_mode = backup_mode if backup_mode is not None else stat.S_IMODE(src_st.st_mode)
+            with open_safe_dir(self.dir, create=False) as (bdir_fd, _):
+                atomic_write_in_dir(
+                    bdir_fd, flat, raw_bytes, mode=target_mode,
+                    allow_replace_symlink=False, prefix=".aiwb-bak-",
+                    utime_ns=(src_st.st_atime_ns, src_st.st_mtime_ns),
+                )
+            entry["backup_file"] = flat
+            entry["sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+            entry["mtime"] = utc_iso(src_st.st_mtime)
         self.entries.append(entry)
         self._flush()
         return entry
 
-    def mark_written(self, entry):
-        path = entry["original_path"]
-        if os.path.islink(path):
-            entry["link_after"] = os.readlink(path)
-        elif os.path.isfile(path):
-            entry["sha256_after_apply"] = sha256_file(path)
-            if entry.get("block"):
-                entry["block"]["applied_body"] = extract_block(
-                    read_text(path), entry["block"]["begin"], entry["block"]["end"])
+    def mark_written(self, entry, src_dir_fd=None):
+        abs_path = os.path.abspath(entry["original_path"])
+        parent = os.path.dirname(abs_path)
+        name = os.path.basename(abs_path)
+
+        def _record(dir_fd):
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                entry["link_after"] = os.readlink(name, dir_fd=dir_fd)
+            elif stat.S_ISREG(st.st_mode):
+                raw_bytes, _ = read_file_in_dir(dir_fd, name)
+                entry["sha256_after_apply"] = hashlib.sha256(raw_bytes).hexdigest()
+                if entry.get("block"):
+                    entry["block"]["applied_body"] = extract_block(
+                        raw_bytes.decode("utf-8"), entry["block"]["begin"], entry["block"]["end"])
+
+        try:
+            if src_dir_fd is not None:
+                _record(src_dir_fd)
+            else:
+                with open_safe_dir(parent, create=False) as (dir_fd, _):
+                    _record(dir_fd)
+        except FileNotFoundError:
+            pass
         self._flush()
         return entry
 
@@ -326,43 +718,69 @@ def extract_block(text, begin, end):
 
 
 def write_block(path, begin, end, body, insert_before_re, ctx, component):
-    exists = os.path.isfile(path)
-    lines = read_text(path).splitlines() if exists else []
-    previous_body = extract_block("\n".join(lines), begin, end)
-    block = [begin] + body.split("\n") + [end]
-    inserted_blank_after = False
-    if begin in lines and end in lines[lines.index(begin) + 1:]:
-        start = lines.index(begin)
-        stop = lines.index(end, start + 1)
-        lines[start:stop + 1] = block
-    elif insert_before_re:
-        pattern = re.compile(insert_before_re)
-        hit = None
-        for index, line in enumerate(lines):
-            if pattern.search(line):
-                hit = index
-                break
-        if hit is None:
-            # 宁可失败也不要插错位置：dev-a 的守卫位置决定这个块有没有效果。
-            raise RuntimeError("insert_before_re %r 在 %s 里没有命中，拒绝盲插" % (insert_before_re, path))
-        lines[hit:hit] = block + [""]
-        inserted_blank_after = True
-    else:
-        if lines and lines[-1].strip():
-            lines.append("")
-        lines.extend(block)
-    entry = ctx.backup_save(path, component=component, kind="config_block",
-                        block={"begin": begin, "end": end,
-                               "previous_body": previous_body,
-                               "inserted_blank_after": inserted_blank_after,
-                               "applied_body": None})
-    tmp = path + ".aiwb-env-tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(lines) + "\n")
-    if exists:
-        shutil.copymode(path, tmp)
-    os.replace(tmp, path)
-    ctx.backup.mark_written(entry)
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    name = os.path.basename(abs_path)
+    ensure_no_symlink_ancestor(abs_path, "写入")
+    if os.path.islink(abs_path):
+        raise RuntimeError("%s 是符号链接（-> %s），拒绝顺着链接改写外部文件" % (path, os.readlink(abs_path)))
+    created_dirs = []
+    wrote = False
+    try:
+        with open_safe_dir(parent, create=True) as (dir_fd, created_dirs):
+            try:
+                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode):
+                    raise RuntimeError("%s 是符号链接（-> %s），拒绝顺着链接改写外部文件"
+                                       % (path, os.readlink(name, dir_fd=dir_fd)))
+                if not stat.S_ISREG(st.st_mode):
+                    raise RuntimeError("%s 不是普通文件，拒绝写入" % path)
+                raw_bytes, _ = read_file_in_dir(dir_fd, name)
+                lines = raw_bytes.decode("utf-8").splitlines()
+            except FileNotFoundError:
+                lines = []
+            previous_body = extract_block("\n".join(lines), begin, end)
+            block = [begin] + body.split("\n") + [end]
+            inserted_blank_after = False
+            if begin in lines and end in lines[lines.index(begin) + 1:]:
+                start = lines.index(begin)
+                stop = lines.index(end, start + 1)
+                lines[start:stop + 1] = block
+            elif insert_before_re:
+                pattern = re.compile(insert_before_re)
+                hit = None
+                for index, line in enumerate(lines):
+                    if pattern.search(line):
+                        hit = index
+                        break
+                if hit is None:
+                    # 宁可失败也不要插错位置：dev-a 的守卫位置决定这个块有没有效果。
+                    raise RuntimeError("insert_before_re %r 在 %s 里没有命中，拒绝盲插" % (insert_before_re, path))
+                lines[hit:hit] = block + [""]
+                inserted_blank_after = True
+            else:
+                if lines and lines[-1].strip():
+                    lines.append("")
+                lines.extend(block)
+            entry = ctx.backup_save(
+                path, component=component, kind="config_block",
+                created_dir=(created_dirs[-1] if created_dirs else None),
+                created_dirs=created_dirs,
+                block={"begin": begin, "end": end,
+                       "previous_body": previous_body,
+                       "inserted_blank_after": inserted_blank_after,
+                       "applied_body": None},
+                src_dir_fd=dir_fd,
+            )
+            atomic_write_in_dir(
+                dir_fd, name, ("\n".join(lines) + "\n").encode("utf-8"),
+                allow_replace_symlink=False, prefix=".aiwb-env-",
+            )
+            wrote = True
+            ctx.backup.mark_written(entry, src_dir_fd=dir_fd)
+    finally:
+        if not wrote and created_dirs:
+            safe_rmdir_empty(reversed(created_dirs))
 
 
 def overwrite_guard(ctx, cid, path, actual):
@@ -398,6 +816,23 @@ def plan_config_block(comp, ctx, plan):
     path = expand(comp["path"])
     begin, end = block_markers(comp)
     desired = "\n".join(comp["body"])
+    bad_parent = symlink_ancestor(path)
+    if bad_parent:
+        plan.observe(cid, [
+            "文件：%s（父目录是符号链接 %s -> %s）" % (path, bad_parent, os.readlink(bad_parent)),
+            "为什么受管：%s" % comp.get("why", "(未写)"),
+        ])
+        plan.block(cid, "%s 的父目录 %s 是符号链接（-> %s），拒绝穿透外部目录（--force 也不接管）"
+                   % (path, bad_parent, os.readlink(bad_parent)))
+        return
+    if os.path.islink(path):
+        plan.observe(cid, [
+            "文件：%s（符号链接 -> %s）" % (path, os.readlink(path)),
+            "为什么受管：%s" % comp.get("why", "(未写)"),
+        ])
+        plan.block(cid, "%s 是符号链接（-> %s），受管块不顺着链接改写外部文件（--force 也不接管）"
+                   % (path, os.readlink(path)))
+        return
     text = read_text(path) if os.path.isfile(path) else ""
     current = extract_block(text, begin, end)
     plan.observe(cid, [
@@ -598,6 +1033,13 @@ def render_skill(frontmatter, body):
 
 def plan_managed_file(ctx, plan, lines, label, sub, path, desired, version, summary):
     """一个受管文件的三段式：观测 → 归属证明 → 写入计划。SKILL.md 与附带文件共用。"""
+    bad_parent = symlink_ancestor(path)
+    if bad_parent:
+        lines.append("%s：%s 父目录是符号链接（%s -> %s），拒绝越界"
+                     % (label, path, bad_parent, os.readlink(bad_parent)))
+        plan.block(sub, "%s 的父目录 %s 是符号链接（-> %s），拒绝穿透外部目录（--force 也不接管）"
+                   % (path, bad_parent, os.readlink(bad_parent)))
+        return False
     link = os.path.islink(path)
     actual = None if link else (read_text(path) if os.path.isfile(path) else None)
     lines.append("%s：%s %s" % (label, path,
@@ -605,7 +1047,7 @@ def plan_managed_file(ctx, plan, lines, label, sub, path, desired, version, summ
                                ("一致" if actual == desired else
                                 ("待更新" if actual is not None else "待安装"))))
     if not link and actual == desired:
-        return
+        return True
     # 与 config_block 同一条规则：目标已存在时，先证明这份是我上次留下的。
     if link:
         reason = link_guard(ctx, plan, sub, path)
@@ -615,9 +1057,10 @@ def plan_managed_file(ctx, plan, lines, label, sub, path, desired, version, summ
         reason = None
     if reason:
         plan.block(sub, reason)
-        return
+        return False
     plan.change(sub, "%s → %s" % (summary, path),
                 _file_writer(ctx, sub, path, desired, version))
+    return True
 
 
 def link_guard(ctx, plan, cid, path):
@@ -662,31 +1105,45 @@ def plan_skill(comp, ctx, plan):
             desired = render_skill(frontmatter, body)
         except ValueError as exc:
             die("%s/%s: %s" % (cid, client, exc))
-        desired_map[target] = desired
-        plan_managed_file(ctx, plan, lines, client, "%s:%s" % (cid, client), target, desired,
-                          comp.get("revision"),
-                          "渲染 %s 的 %s 客户端正文" % (name, client))
+        client_ok = plan_managed_file(ctx, plan, lines, client, "%s:%s" % (cid, client), target, desired,
+                                      comp.get("revision"),
+                                      "渲染 %s 的 %s 客户端正文" % (name, client))
+        if client_ok:
+            desired_map[target] = desired
         # 附带文件：客户端专属的界面 / 策略描述（如 Codex 的 agents/openai.yaml）。
         # 不带上它，收敛到单副本时会把 allow_implicit_invocation:false 这类策略静悄悄丢掉。
         for rel in sorted(spec.get("files", {})):
             fpath = os.path.join(skill_dir, rel)
             want = read_text(os.path.join(REPO_ROOT, spec["files"][rel]))
-            desired_map[fpath] = want
-            plan_managed_file(ctx, plan, lines, client, "%s:%s:%s" % (cid, client, rel),
-                              fpath, want, comp.get("revision"),
-                              "写入 %s 的附带文件" % name)
+            file_ok = plan_managed_file(ctx, plan, lines, client, "%s:%s:%s" % (cid, client, rel),
+                                        fpath, want, comp.get("revision"),
+                                        "写入 %s 的附带文件" % name)
+            if file_ok:
+                desired_map[fpath] = want
+            else:
+                client_ok = False
         if spec.get("link_from"):
             link = os.path.join(expand(spec["link_from"]), name)
-            want = os.path.relpath(skill_dir, os.path.dirname(link))
-            have = os.readlink(link) if os.path.islink(link) else None
-            lines.append("%s：符号链接 %s -> %s" % (client, link, have or "缺失"))
-            if have != want:
-                if have is None and os.path.exists(link):
-                    plan.block("%s:%s" % (cid, client), "%s 已存在且不是符号链接，不覆盖" % link)
-                else:
-                    plan.change("%s:%s-link" % (cid, client),
-                                "建立符号链接 %s -> %s" % (link, want),
-                                _link_writer(ctx, cid, client, link, want))
+            bad_parent = symlink_ancestor(link)
+            if bad_parent:
+                lines.append("%s：符号链接 %s 父目录是符号链接（%s -> %s），拒绝越界"
+                             % (client, link, bad_parent, os.readlink(bad_parent)))
+                plan.block("%s:%s-link" % (cid, client),
+                           "%s 的父目录 %s 是符号链接（-> %s），拒绝穿透外部目录（--force 也不接管）"
+                           % (link, bad_parent, os.readlink(bad_parent)))
+            elif not client_ok:
+                lines.append("%s：跳过符号链接 %s（正文或配套文件未通过规划）" % (client, link))
+            else:
+                want = os.path.relpath(skill_dir, os.path.dirname(link))
+                have = os.readlink(link) if os.path.islink(link) else None
+                lines.append("%s：符号链接 %s -> %s" % (client, link, have or "缺失"))
+                if have != want:
+                    if have is None and os.path.exists(link):
+                        plan.block("%s:%s" % (cid, client), "%s 已存在且不是符号链接，不覆盖" % link)
+                    else:
+                        plan.change("%s:%s-link" % (cid, client),
+                                    "建立符号链接 %s -> %s" % (link, want),
+                                    _link_writer(ctx, cid, client, link, want))
 
     # 历史副本：同一个 Skill 在多个客户端目录里各放一份，会被聚合发现成重名。
     # 只清 Profile 显式点名的路径，且只在「里面每个文件都能在受管副本里找到一模一样的对应物」时动手 ——
@@ -695,6 +1152,13 @@ def plan_skill(comp, ctx, plan):
     for index, raw in enumerate(comp.get("stale_copies", [])):
         stale_dir = expand(raw)
         sub = "%s:stale%d" % (cid, index)
+        bad_parent = symlink_ancestor(stale_dir)
+        if bad_parent:
+            lines.append("历史副本 %s：父目录是符号链接（%s -> %s），拒绝越界"
+                         % (stale_dir, bad_parent, os.readlink(bad_parent)))
+            plan.block(sub, "%s 的父目录 %s 是符号链接（-> %s），拒绝穿透外部目录（--force 也不接管）"
+                       % (stale_dir, bad_parent, os.readlink(bad_parent)))
+            continue
         if os.path.islink(stale_dir):
             # 关键：符号链接要按链接删。顺着它 listdir/unlink 会删到受管副本的真身。
             lines.append("历史副本 %s：是符号链接 -> %s，删链接即可" % (stale_dir, os.readlink(stale_dir)))
@@ -703,6 +1167,12 @@ def plan_skill(comp, ctx, plan):
             continue
         if not os.path.exists(stale_dir):
             lines.append("历史副本 %s：已不存在 ✓" % stale_dir)
+            continue
+        bad_subdirs = symlink_subdirs(stale_dir)
+        if bad_subdirs:
+            lines.append("历史副本 %s：内含符号链接子目录 %s，拒绝越界删除" % (stale_dir, bad_subdirs))
+            plan.block(sub, "%s 内含符号链接子目录 %s，拒绝清理（--force 也不接管）"
+                       % (stale_dir, bad_subdirs))
             continue
         files = sorted(relative_files(stale_dir))
         lines.append("历史副本 %s：仍在（内含 %s）" % (stale_dir, files))
@@ -740,6 +1210,8 @@ def has_identical_copy(stale_dir, rel, managed_dirs, desired_map):
     digest = sha256_file(src)
     for managed_dir in managed_dirs:
         twin = os.path.join(managed_dir, rel)
+        if symlink_ancestor(twin):
+            continue
         if twin in desired_map:
             if sha256_text(desired_map[twin]) == digest:
                 return True
@@ -755,7 +1227,7 @@ def recorded_as_ours(ctx, path):
     是的话删它不丢任何东西 —— 内容随时能从仓库重新渲染出来，
     不必因为「新版正文多了一行 author」就把清理永久卡在 block。
     """
-    if not os.path.isfile(path) or os.path.islink(path):
+    if symlink_ancestor(path) or not os.path.isfile(path) or os.path.islink(path):
         return False
     digest = sha256_file(path)
     for entry in ctx.state.get("components", {}).values():
@@ -766,47 +1238,92 @@ def recorded_as_ours(ctx, path):
 
 def _stale_link_remover(ctx, sub, link):
     def action():
-        entry = ctx.backup_save(link, component=sub, kind="symlink")
-        os.unlink(link)
-        ctx.backup.mark_written(entry)
+        abs_link = os.path.abspath(link)
+        parent = os.path.dirname(abs_link)
+        name = os.path.basename(abs_link)
+        ensure_no_symlink_ancestor(abs_link, "删除")
+        with open_safe_dir(parent, create=False) as (dir_fd, _):
+            entry = ctx.backup_save(link, component=sub, kind="symlink", src_dir_fd=dir_fd)
+            safe_unlink_in_dir(dir_fd, name, display_path=link, expect_symlink=True)
+            ctx.backup.mark_written(entry, src_dir_fd=dir_fd)
         ctx.state.get("components", {}).pop(sub, None)
     return action
 
 
 def _stale_remover(ctx, sub, stale_dir, files):
     def action():
+        abs_stale = os.path.abspath(stale_dir)
+        ensure_no_symlink_ancestor(abs_stale, "删除")
+        if os.path.islink(abs_stale):
+            raise RuntimeError("%s 在删除前变成了符号链接，拒绝顺着链接删除" % stale_dir)
+        with open_safe_dir(abs_stale, create=False):
+            bad_subdirs = symlink_subdirs(abs_stale)
+            if bad_subdirs:
+                raise RuntimeError("%s 内含符号链接子目录 %s，拒绝删除" % (stale_dir, bad_subdirs))
+        dirs_to_prune = set([abs_stale])
+        for dirpath, dirnames, _filenames in os.walk(abs_stale):
+            for dirname in dirnames:
+                candidate = os.path.join(dirpath, dirname)
+                if not os.path.islink(candidate):
+                    dirs_to_prune.add(candidate)
         for rel in files:
-            target = os.path.join(stale_dir, rel)
+            target = os.path.join(abs_stale, rel)
+            ensure_no_symlink_ancestor(target, "删除")
+            parent = os.path.dirname(target)
+            name = os.path.basename(target)
+            cur = parent
+            while cur and _is_under(cur, abs_stale):
+                dirs_to_prune.add(cur)
+                if cur == abs_stale:
+                    break
+                cur = os.path.dirname(cur)
             owners = [k for k, v in ctx.state.get("components", {}).items()
                       if v.get("path") == target]
-            entry = ctx.backup_save(target, component="%s:%s" % (sub, rel), kind="file",
-                                    state_keys=owners)
-            os.unlink(target)
-            ctx.backup.mark_written(entry)
+            with open_safe_dir(parent, create=False) as (dir_fd, _):
+                entry = ctx.backup_save(target, component="%s:%s" % (sub, rel), kind="file",
+                                        state_keys=owners, src_dir_fd=dir_fd)
+                safe_unlink_in_dir(dir_fd, name, display_path=target)
+                ctx.backup.mark_written(entry, src_dir_fd=dir_fd)
             # 旧版 Profile 可能把这个副本记成了一个正式组件，一并销号（回滚时按 state_before 复原）
             for cid in owners:
                 ctx.state["components"].pop(cid)
-        for dirpath, _dirnames, _filenames in sorted(os.walk(stale_dir), reverse=True):
-            if not os.listdir(dirpath):
-                os.rmdir(dirpath)
+        safe_rmdir_empty(sorted(dirs_to_prune, key=len, reverse=True))
         ctx.state.get("components", {}).pop(sub, None)
     return action
 
 
 def _file_writer(ctx, sub, path, content, version):
     def action():
-        parent = os.path.dirname(path)
-        created_dir = None if os.path.isdir(parent) else parent
-        if created_dir:
-            os.makedirs(parent)
-        entry = ctx.backup_save(path, component=sub, kind="file", created_dir=created_dir)
-        if os.path.islink(path):
-            # 关键：open(path,"w") 会顺着链接改写它指向的那个文件，而备份只存了链接本身，
-            # restore 于是「成功」了却还不回原内容。改成替换链接自己。
-            os.unlink(path)
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        ctx.backup.mark_written(entry)
+        abs_path = os.path.abspath(path)
+        parent = os.path.dirname(abs_path)
+        name = os.path.basename(abs_path)
+        ensure_no_symlink_ancestor(abs_path, "写入")
+        created_dirs = []
+        wrote = False
+        try:
+            with open_safe_dir(parent, create=True) as (dir_fd, created_dirs):
+                try:
+                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                    if stat.S_ISLNK(st.st_mode) and not ctx.force:
+                        raise RuntimeError("%s 是符号链接（-> %s），拒绝写入"
+                                           % (path, os.readlink(name, dir_fd=dir_fd)))
+                except FileNotFoundError:
+                    pass
+                entry = ctx.backup_save(
+                    path, component=sub, kind="file",
+                    created_dir=(created_dirs[-1] if created_dirs else None),
+                    created_dirs=created_dirs,
+                    src_dir_fd=dir_fd,
+                )
+                atomic_write_in_dir(
+                    dir_fd, name, content.encode("utf-8"),
+                    allow_replace_symlink=ctx.force, prefix=".aiwb-file-",
+                )
+                wrote = True
+                ctx.backup.mark_written(entry, src_dir_fd=dir_fd)
+        finally:
+            if not wrote and created_dirs:
+                safe_rmdir_empty(reversed(created_dirs))
         ctx.record(sub, {"path": path, "sha256_after_apply": sha256_text(content),
                          "version": version, "owner": "ai-workbench-repo"})
     return action
@@ -814,16 +1331,27 @@ def _file_writer(ctx, sub, path, content, version):
 
 def _link_writer(ctx, cid, client, link, want):
     def action():
-        parent = os.path.dirname(link)
-        created_dir = None if os.path.isdir(parent) else parent
-        if created_dir:
-            os.makedirs(parent)
-        entry = ctx.backup_save(link, component="%s:%s-link" % (cid, client),
-                                kind="symlink", created_dir=created_dir)
-        if os.path.islink(link):
-            os.unlink(link)
-        os.symlink(want, link)
-        ctx.backup.mark_written(entry)
+        abs_link = os.path.abspath(link)
+        parent = os.path.dirname(abs_link)
+        name = os.path.basename(abs_link)
+        ensure_no_symlink_ancestor(abs_link, "写入")
+        created_dirs = []
+        wrote = False
+        try:
+            with open_safe_dir(parent, create=True) as (dir_fd, created_dirs):
+                entry = ctx.backup_save(
+                    link, component="%s:%s-link" % (cid, client),
+                    kind="symlink",
+                    created_dir=(created_dirs[-1] if created_dirs else None),
+                    created_dirs=created_dirs,
+                    src_dir_fd=dir_fd,
+                )
+                safe_symlink_in_dir(dir_fd, name, want, display_path=link)
+                wrote = True
+                ctx.backup.mark_written(entry, src_dir_fd=dir_fd)
+        finally:
+            if not wrote and created_dirs:
+                safe_rmdir_empty(reversed(created_dirs))
         ctx.record("%s:%s-link" % (cid, client),
                    {"path": link, "sha256_after_apply": None, "version": None,
                     "owner": "ai-workbench-repo"})
@@ -874,13 +1402,27 @@ def _reject_json_constant(value):
 
 
 def read_claude_settings(path):
-    if os.path.islink(path):
+    abs_path = os.path.abspath(path)
+    bad = symlink_ancestor(abs_path)
+    if bad:
+        raise ValueError('settings parent is a symlink: %s' % bad)
+    if os.path.islink(abs_path):
         raise ValueError('settings path is a symlink')
-    if not os.path.exists(path):
+    parent = os.path.dirname(abs_path)
+    name = os.path.basename(abs_path)
+    try:
+        with open_safe_dir(parent, create=False) as (dir_fd, _):
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError('settings path is a symlink')
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError('settings path is not a file')
+            raw_bytes, _ = read_file_in_dir(dir_fd, name)
+            text = raw_bytes.decode('utf-8')
+    except FileNotFoundError:
         return {}, None
-    if not os.path.isfile(path):
-        raise ValueError('settings path is not a file')
-    text = read_text(path)
+    except RuntimeError as exc:
+        raise ValueError(str(exc))
     data = json.loads(text, object_pairs_hook=_unique_json_object, parse_constant=_reject_json_constant)
     if not isinstance(data, dict) or not isinstance(data.get('hooks', {}), dict):
         raise ValueError('settings and hooks must be JSON objects')
@@ -892,29 +1434,93 @@ def read_claude_settings(path):
     return data, text
 
 
-def write_claude_settings(path, data, expected_raw):
-    parent = os.path.dirname(path)
-    os.makedirs(parent, mode=0o700, exist_ok=True)
-    mode = (os.stat(path).st_mode & 0o777) if os.path.isfile(path) else 0o600
+def _write_claude_settings_in_dir(dir_fd, name, data, expected_raw):
+    _validate_entry_name(name)
     written_raw = json.dumps(data, ensure_ascii=False, indent=2) + '\n'
-    fd, tmp = tempfile.mkstemp(prefix='.aiwb-settings-', dir=parent)
+    mode = 0o600
     try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISLNK(st.st_mode):
+            raise RuntimeError('settings path is a symlink')
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError('settings path is not a file')
+        mode = stat.S_IMODE(st.st_mode)
+    except FileNotFoundError:
+        pass
+    tmp_name = None
+    tmp_fd = None
+    for _ in range(32):
+        candidate = '.aiwb-settings-%s.tmp' % os.urandom(6).hex()
+        try:
+            tmp_fd = os.open(
+                candidate,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0),
+                0o600,
+                dir_fd=dir_fd,
+            )
+            tmp_name = candidate
+            break
+        except FileExistsError:
+            continue
+    if tmp_fd is None:
+        raise RuntimeError('cannot create temporary settings file')
+    replaced = False
+    try:
+        os.fchmod(tmp_fd, mode)
+        with os.fdopen(tmp_fd, 'w', encoding='utf-8') as handle:
+            tmp_fd = None
             handle.write(written_raw)
             handle.flush()
             os.fsync(handle.fileno())
         try:
-            _current, current_raw = read_claude_settings(path)
-        except (OSError, ValueError) as exc:
+            st_now = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(st_now.st_mode):
+                raise ValueError('settings path is a symlink')
+            if not stat.S_ISREG(st_now.st_mode):
+                raise ValueError('settings path is not a file')
+            now_bytes, _ = read_file_in_dir(dir_fd, name)
+            current_raw = now_bytes.decode('utf-8')
+        except FileNotFoundError:
+            current_raw = None
+        except (OSError, ValueError, RuntimeError) as exc:
             raise RuntimeError('cannot recheck settings: %s' % exc)
         if current_raw != expected_raw:
             raise RuntimeError('settings changed during write; rerun plan')
-        os.replace(tmp, path)
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
         return written_raw
     finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+        if tmp_fd is not None:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp_name is not None and not replaced:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+
+def write_claude_settings(path, data, expected_raw, dir_fd=None):
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    name = os.path.basename(abs_path)
+    if dir_fd is not None:
+        return _write_claude_settings_in_dir(dir_fd, name, data, expected_raw)
+    bad = symlink_ancestor(abs_path)
+    if bad:
+        raise RuntimeError('settings parent is a symlink: %s' % bad)
+    created_dirs = []
+    wrote = False
+    try:
+        with open_safe_dir(parent, create=True, mode=0o700) as (fd, created_dirs):
+            written_raw = _write_claude_settings_in_dir(fd, name, data, expected_raw)
+            wrote = True
+            return written_raw
+    finally:
+        if not wrote and created_dirs:
+            safe_rmdir_empty(reversed(created_dirs))
 
 
 def plan_claude_confirm(comp, ctx, plan):
@@ -928,6 +1534,12 @@ def plan_claude_confirm(comp, ctx, plan):
     registration = cid + ':registration'
     script_id = cid + ':script'
     lines = ['script: %s' % script, 'settings: %s' % settings]
+    bad_script_parent = symlink_ancestor(script)
+    if bad_script_parent:
+        plan.observe(cid, lines)
+        plan.block(cid, '%s 的父目录 %s 是符号链接（-> %s），拒绝穿透外部目录（--force 也不接管）'
+                   % (script, bad_script_parent, os.readlink(bad_script_parent)))
+        return
     if os.path.lexists(script) and not (os.path.isfile(script) or os.path.islink(script)):
         plan.observe(cid, lines)
         plan.block(cid, 'hook script target is not a file')
@@ -990,20 +1602,30 @@ def plan_claude_confirm(comp, ctx, plan):
                 raise RuntimeError('cannot inspect settings: %s' % exc)
             if current_raw != ctx.claude_settings_expected[settings]:
                 raise RuntimeError('settings changed after planning; rerun plan')
-            parent = os.path.dirname(settings)
-            created_dir = None if os.path.isdir(parent) else parent
-            entry = ctx.backup_save(settings, component=registration, kind='json_hook',
-                                    created_dir=created_dir)
-            entry['json_hook'] = {'group': group, 'created_hooks': 'hooks' not in current,
-                                  'created_event': 'PreToolUse' not in current.get('hooks', {}),
-                                  'applied': False}
-            ctx.backup._flush()
-            if entry.get('backup_file'):
-                os.chmod(os.path.join(ctx.backup.dir, entry['backup_file']), 0o600)
-            current.setdefault('hooks', {}).setdefault('PreToolUse', []).append(group)
-            ctx.claude_settings_expected[settings] = write_claude_settings(settings, current, current_raw)
-            entry['json_hook']['applied'] = True
-            ctx.backup.mark_written(entry)
+            parent = os.path.dirname(os.path.abspath(settings))
+            created_dirs = []
+            wrote = False
+            try:
+                with open_safe_dir(parent, create=True, mode=0o700) as (dir_fd, created_dirs):
+                    entry = ctx.backup_save(
+                        settings, component=registration, kind='json_hook',
+                        created_dir=(created_dirs[-1] if created_dirs else None),
+                        created_dirs=created_dirs, backup_mode=0o600,
+                        src_dir_fd=dir_fd,
+                    )
+                    entry['json_hook'] = {'group': group, 'created_hooks': 'hooks' not in current,
+                                          'created_event': 'PreToolUse' not in current.get('hooks', {}),
+                                          'applied': False}
+                    ctx.backup._flush()
+                    current.setdefault('hooks', {}).setdefault('PreToolUse', []).append(group)
+                    ctx.claude_settings_expected[settings] = write_claude_settings(
+                        settings, current, current_raw, dir_fd=dir_fd)
+                    wrote = True
+                    entry['json_hook']['applied'] = True
+                    ctx.backup.mark_written(entry, src_dir_fd=dir_fd)
+            finally:
+                if not wrote and created_dirs:
+                    safe_rmdir_empty(reversed(created_dirs))
             ctx.record(registration, {'path': settings, 'owner': 'ai-workbench-repo',
                                       'group': group})
         plan.change(registration, 'register one Claude PreToolUse hook', register)
@@ -1398,6 +2020,13 @@ def cmd_run(args, verb):
             exit_code = 1
         if not plan.changes:
             report.line("  无变更（幂等）")
+        else:
+            try:
+                ensure_state_boundary(require_backup=True)
+            except RuntimeError as exc:
+                report.line("  ✗ 状态或备份目录边界检查失败，未执行任何写入：%s" % exc)
+                report.flush()
+                return 1
         for cid, summary, action in plan.changes:
             report.line("  → %s：%s" % (cid, summary))
             report.flush()
@@ -1405,7 +2034,10 @@ def cmd_run(args, verb):
                 action()
             except (RuntimeError, OSError) as exc:
                 sys.stdout.write("  ✗ %s 中止：%s\n" % (cid, exc))
-                save_state(ctx.state)  # 保留已成功项的记录
+                try:
+                    save_state(ctx.state)  # 保留已成功项的记录
+                except (RuntimeError, OSError) as state_exc:
+                    sys.stdout.write("  ✗ 安装记录保存失败：%s\n" % state_exc)
                 if ctx.backup.dir:
                     sys.stdout.write("  可用于检查和回滚的备份：%s\n" % ctx.backup.dir)
                 return 1
@@ -1463,34 +2095,107 @@ def restore_guard(entry):
     return "当前是 %s，但安装后本应不存在" % kind
 
 
+def _entry_created_dirs(entry):
+    dirs = list(entry.get("created_dirs") or [])
+    if not dirs and entry.get("created_dir"):
+        dirs = [entry["created_dir"]]
+    return dirs
+
+
+def restore_boundary_error(entry):
+    """检查还原路径的祖先目录与受管块/JSON 软链边界。
+
+    这类越界不能用 --force 绕过：顺着父目录软链删除或覆盖会改到外部目录里的文件。
+    """
+    target = entry["original_path"]
+    bad = symlink_ancestor(target)
+    if bad:
+        return "%s 的父目录 %s 是符号链接（-> %s），拒绝还原到外部目录" % (
+            target, bad, os.readlink(bad))
+    if entry["kind"] in ("config_block", "json_hook") and os.path.islink(target):
+        return "%s 是符号链接（-> %s），拒绝顺着链接改写外部文件" % (
+            target, os.readlink(target))
+    for created in _entry_created_dirs(entry):
+        if os.path.islink(created):
+            return "目录 %s 是符号链接（-> %s），拒绝还原操作" % (
+                created, os.readlink(created))
+        bad_created = symlink_ancestor(created)
+        if bad_created:
+            return "目录 %s 的父目录 %s 是符号链接（-> %s），拒绝还原操作" % (
+                created, bad_created, os.readlink(bad_created))
+    return None
+
+
+RESTORE_OK = "restored"
+RESTORE_SKIPPED = "skipped"
+RESTORE_FAILED = "failed"
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _is_valid_sha256(value):
+    return isinstance(value, str) and bool(SHA256_HEX_RE.match(value))
+
+
 def restore_config_block(entry, path, force, log):
+    abs_path = os.path.abspath(path)
+    bad = symlink_ancestor(abs_path)
+    if bad:
+        log("    失败：%s 的父目录 %s 是符号链接（-> %s），拒绝还原到外部目录"
+            % (path, bad, os.readlink(bad)))
+        return RESTORE_FAILED
+    if os.path.islink(abs_path):
+        log("    失败：%s 是符号链接（-> %s），拒绝顺着链接改写外部文件"
+            % (path, os.readlink(abs_path)))
+        return RESTORE_FAILED
+    parent = os.path.dirname(abs_path)
+    name = os.path.basename(abs_path)
     block = entry["block"]
-    text = read_text(path) if os.path.isfile(path) else None
-    if text is None:
+    try:
+        with open_safe_dir(parent, create=False) as (dir_fd, _):
+            try:
+                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode):
+                    log("    失败：%s 是符号链接（-> %s），拒绝顺着链接改写外部文件"
+                        % (path, os.readlink(name, dir_fd=dir_fd)))
+                    return RESTORE_FAILED
+                if not stat.S_ISREG(st.st_mode):
+                    log("    失败：文件不是普通文件")
+                    return RESTORE_FAILED
+                raw_bytes, _ = read_file_in_dir(dir_fd, name)
+                text = raw_bytes.decode("utf-8")
+            except FileNotFoundError:
+                log("    文件已不存在，跳过")
+                return RESTORE_SKIPPED
+            body = extract_block(text, block["begin"], block["end"])
+            if body is None:
+                log("    受管块已不在文件里，无需回滚")
+                return RESTORE_SKIPPED
+            if block.get("applied_body") is not None and body != block["applied_body"] and not force:
+                log("    块内容与安装后记录不一致（安装后被改过），跳过；确认要覆盖再加 --force")
+                return RESTORE_SKIPPED
+            lines = text.splitlines()
+            start = lines.index(block["begin"])
+            stop = lines.index(block["end"], start + 1)
+            if block["previous_body"] is None:
+                cut_to = stop + 1
+                if block.get("inserted_blank_after") and cut_to < len(lines) and not lines[cut_to].strip():
+                    cut_to += 1  # 连同当初为它插入的那个空行一起撤掉
+                del lines[start:cut_to]
+                log("    删除受管块（安装前它不存在）")
+            else:
+                lines[start:stop + 1] = [block["begin"]] + block["previous_body"].split("\n") + [block["end"]]
+                log("    回滚受管块到安装前的正文")
+            atomic_write_in_dir(
+                dir_fd, name, ("\n".join(lines) + "\n").encode("utf-8"),
+                allow_replace_symlink=False, prefix=".aiwb-restore-",
+            )
+    except FileNotFoundError:
         log("    文件已不存在，跳过")
-        return False
-    body = extract_block(text, block["begin"], block["end"])
-    if body is None:
-        log("    受管块已不在文件里，无需回滚")
-        return False
-    if block.get("applied_body") is not None and body != block["applied_body"] and not force:
-        log("    块内容与安装后记录不一致（安装后被改过），跳过；确认要覆盖再加 --force")
-        return False
-    lines = text.splitlines()
-    start = lines.index(block["begin"])
-    stop = lines.index(block["end"], start + 1)
-    if block["previous_body"] is None:
-        cut_to = stop + 1
-        if block.get("inserted_blank_after") and cut_to < len(lines) and not lines[cut_to].strip():
-            cut_to += 1  # 连同当初为它插入的那个空行一起撤掉
-        del lines[start:cut_to]
-        log("    删除受管块（安装前它不存在）")
-    else:
-        lines[start:stop + 1] = [block["begin"]] + block["previous_body"].split("\n") + [block["end"]]
-        log("    回滚受管块到安装前的正文")
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(lines) + "\n")
-    return True
+        return RESTORE_SKIPPED
+    except (OSError, RuntimeError, UnicodeDecodeError, ValueError) as exc:
+        log("    失败：%s" % exc)
+        return RESTORE_FAILED
+    return RESTORE_OK
 
 
 def claude_hook_restore_state(entry):
@@ -1516,11 +2221,11 @@ def restore_claude_hook(entry):
     state, error = claude_hook_restore_state(entry)
     if error:
         print('    跳过：%s' % error)
-        return False
+        return RESTORE_FAILED
     data, raw, matches = state
     if not matches:
         print('    注册未写入，无需变更设置')
-        return True
+        return RESTORE_OK
     meta = entry['json_hook']
     groups = data['hooks']['PreToolUse']
     groups.remove(matches[0])
@@ -1531,29 +2236,47 @@ def restore_claude_hook(entry):
     path = entry['original_path']
     try:
         if not entry['existed'] and not data:
-            _current, current_raw = read_claude_settings(path)
-            if current_raw != raw:
-                raise RuntimeError('settings changed during restore')
-            os.unlink(path)
-            created = entry.get('created_dir')
-            if created and os.path.isdir(created) and not os.listdir(created):
-                os.rmdir(created)
+            abs_path = os.path.abspath(path)
+            with open_safe_dir(os.path.dirname(abs_path), create=False) as (dir_fd, _):
+                current_bytes, _ = read_file_in_dir(dir_fd, os.path.basename(abs_path))
+                if current_bytes.decode('utf-8') != raw:
+                    raise RuntimeError('settings changed during restore')
+                safe_unlink_in_dir(dir_fd, os.path.basename(abs_path),
+                                   display_path=path, expect_symlink=False)
+            safe_rmdir_empty(reversed(_entry_created_dirs(entry)))
         else:
             write_claude_settings(path, data, raw)
     except (OSError, ValueError, RuntimeError) as exc:
         print('    跳过：%s' % exc)
-        return False
+        return RESTORE_FAILED
     print('    已移除受管 hook；保留其余设置')
-    return True
+    return RESTORE_OK
 
 
 def cmd_restore(args):
-    path = os.path.join(BACKUP_ROOT, args.backup)
+    try:
+        ensure_state_boundary(require_backup=True)
+    except RuntimeError as exc:
+        print("错误：状态或备份目录边界检查失败：%s" % exc, file=sys.stderr)
+        return 1
+    abs_root = os.path.abspath(BACKUP_ROOT)
+    path = os.path.abspath(os.path.join(abs_root, args.backup))
+    if os.path.dirname(path) != abs_root or args.backup in (".", "..") or os.sep in args.backup:
+        die("非法备份名：%s" % args.backup)
+    if os.path.islink(path) or symlink_ancestor(path):
+        print("错误：备份目录 %s 命中符号链接边界，拒绝回滚" % path, file=sys.stderr)
+        return 1
     manifest_path = os.path.join(path, "manifest.json")
-    if not os.path.isfile(manifest_path):
-        available = sorted(os.listdir(BACKUP_ROOT)) if os.path.isdir(BACKUP_ROOT) else []
+    if os.path.islink(manifest_path):
+        print("错误：备份清单 %s 是符号链接，拒绝回滚" % manifest_path, file=sys.stderr)
+        return 1
+    try:
+        with open_safe_dir(path, create=False) as (bdir_fd, _):
+            raw_manifest, _ = read_file_in_dir(bdir_fd, "manifest.json")
+    except (FileNotFoundError, OSError, RuntimeError):
+        available = sorted(os.listdir(BACKUP_ROOT)) if os.path.isdir(BACKUP_ROOT) and not os.path.islink(BACKUP_ROOT) else []
         die("找不到备份 %s；现有备份：%s" % (manifest_path, available))
-    manifest = json.loads(read_text(manifest_path))
+    manifest = json.loads(raw_manifest.decode("utf-8"))
     if manifest.get("version") != MANIFEST_VERSION:
         die("备份 %s 是 v%s 格式，本版 restore 只认 v%d（旧备份请手工比对）"
             % (args.backup, manifest.get("version", 1), MANIFEST_VERSION))
@@ -1561,8 +2284,10 @@ def cmd_restore(args):
     print("从 %s 还原 %d 条写入记录%s" % (path, len(entries),
                                         "（--dry-run，只预览）" if args.dry_run else ""))
     state = load_state()
-    done = skipped = 0
+    done = skipped = failed = 0
     hook_restore_failed = False
+    boundary_failed = False
+    restore_failed = False
     hook_components = {e['component'].rsplit(':', 1)[0] for e in entries
                        if e.get('kind') == 'json_hook' and e.get('component')}
     blocked_hook_scripts = set()
@@ -1574,17 +2299,46 @@ def cmd_restore(args):
             skipped += 1
             hook_restore_failed = True
             continue
-        kind, value = current_shape(target)
         print("  [%s] %s" % (entry.get("component") or "?", target))
+        boundary_reason = restore_boundary_error(entry)
+        if boundary_reason:
+            print("    记录：kind=%s 安装前%s / 当前=越界未读取"
+                  % (entry["kind"], "存在" if entry["existed"] else "不存在"))
+            print("    跳过：%s；请人工核对（--force 不接管此条目）" % boundary_reason)
+            skipped += 1
+            boundary_failed = True
+            if entry['kind'] == 'json_hook':
+                blocked_hook_scripts.add(component.rsplit(':', 1)[0] + ':script')
+                hook_restore_failed = True
+            continue
+        try:
+            kind, value = current_shape(target)
+        except (OSError, RuntimeError) as exc:
+            print("    失败：无法检查当前目标：%s" % exc)
+            failed += 1
+            restore_failed = True
+            if entry['kind'] == 'json_hook':
+                blocked_hook_scripts.add(component.rsplit(':', 1)[0] + ':script')
+                hook_restore_failed = True
+            continue
         print("    记录：kind=%s 安装前%s / 当前=%s"
               % (entry["kind"], "存在" if entry["existed"] else "不存在", kind))
         # 受管块用块级判断：文件整体 sha 一变（用户在别处加了行）就跳过的话，
         # 「保留安装后新增内容」与「撤销受管块」这两件事会互相打架。
         block_scoped = entry["kind"] == "config_block" and entry["existed"]
-        if entry['kind'] == 'json_hook':
-            _state, reason = claude_hook_restore_state(entry)
-        else:
-            reason = None if block_scoped else restore_guard(entry)
+        try:
+            if entry['kind'] == 'json_hook':
+                _state, reason = claude_hook_restore_state(entry)
+            else:
+                reason = None if block_scoped else restore_guard(entry)
+        except (OSError, RuntimeError, UnicodeDecodeError, ValueError) as exc:
+            print("    失败：无法核对当前目标：%s" % exc)
+            failed += 1
+            restore_failed = True
+            if entry['kind'] == 'json_hook':
+                blocked_hook_scripts.add(component.rsplit(':', 1)[0] + ':script')
+                hook_restore_failed = True
+            continue
         if reason and (not args.force or entry['kind'] == 'json_hook'):
             if entry['kind'] == 'json_hook':
                 print('    跳过：%s；请人工核对（--force 不接管此条目）' % reason)
@@ -1598,10 +2352,16 @@ def cmd_restore(args):
                 hook_restore_failed = True
             continue
         if args.dry_run:
+            _payload, backup_err = load_verified_restore_backup(entry, path)
+            if backup_err:
+                print("    失败：%s" % backup_err)
+                failed += 1
+                restore_failed = True
+                continue
             print("    将执行：%s" % restore_intent(entry))
             continue
-        changed = apply_restore(entry, path, args.force)
-        if changed:
+        outcome = apply_restore(entry, path, args.force)
+        if outcome == RESTORE_OK:
             done += 1
             # 首装的撤销要销号；更新的回滚要把上一版记录放回去 ——
             # 一律销号的话，「装 v1 → 更新 v2 → 回滚」之后 v1 就成了「不是本入口装的」。
@@ -1611,16 +2371,51 @@ def cmd_restore(args):
                 print("    安装记录回到上一版（%s）" % ", ".join(sorted(before)))
             elif entry.get("component"):
                 state.get("components", {}).pop(entry["component"], None)
-        else:
+        elif outcome == RESTORE_SKIPPED:
             skipped += 1
+        else:
+            failed += 1
+            restore_failed = True
+            if restore_boundary_error(entry):
+                boundary_failed = True
             if entry['kind'] == 'json_hook':
                 blocked_hook_scripts.add(component.rsplit(':', 1)[0] + ':script')
                 hook_restore_failed = True
     if not args.dry_run:
         save_state(state)
-        print("已还原 %d 条，跳过 %d 条；安装记录同步回滚（首装的销号，更新的回到上一版）" % (done, skipped))
+        summary = "已还原 %d 条，跳过 %d 条" % (done, skipped)
+        if failed:
+            summary += "，失败 %d 条" % failed
+        print("%s；安装记录同步回滚（首装的销号，更新的回到上一版）" % summary)
         print("提示：还原后再跑一次 plan，确认结论回到「未安装」而不是「被改过」")
-    return 1 if hook_restore_failed else 0
+    return 1 if (hook_restore_failed or boundary_failed or restore_failed) else 0
+
+
+def load_verified_restore_backup(entry, backup_dir):
+    """只读校验回滚所需的备份元信息与内容，供 --dry-run 与实际 restore 共用。"""
+    if not entry.get("existed") or entry.get("kind") in ("config_block", "json_hook"):
+        return None, None
+    if entry.get("kind") == "symlink":
+        link_target = entry.get("link_target")
+        if not isinstance(link_target, str) or not link_target:
+            return None, "备份清单缺少有效的 link_target 字段，保留当前目标"
+        return link_target, None
+    backup_file = entry.get("backup_file")
+    if not isinstance(backup_file, str) or not backup_file:
+        return None, "备份清单缺少 backup_file 字段，保留当前目标"
+    expected_sha = entry.get("sha256")
+    if not _is_valid_sha256(expected_sha):
+        return None, "备份清单缺少有效的 sha256 摘要，保留当前目标不覆盖"
+    try:
+        with open_safe_dir(backup_dir, create=False) as (bdir_fd, _):
+            raw_bytes, st = read_file_in_dir(bdir_fd, backup_file)
+    except (OSError, RuntimeError) as exc:
+        return None, "无法读取备份文件 %s：%s" % (backup_file, exc)
+    backup_sha = hashlib.sha256(raw_bytes).hexdigest()
+    if backup_sha != expected_sha:
+        return None, ("备份文件 sha256=%s 与记录 %s 不一致，保留当前目标不覆盖"
+                      % (backup_sha[:12], expected_sha[:12]))
+    return (raw_bytes, st, expected_sha), None
 
 
 def restore_intent(entry):
@@ -1632,7 +2427,7 @@ def restore_intent(entry):
         return "删除 %s（安装前它不存在）" % entry["original_path"]
     if entry["kind"] == "symlink":
         return "把符号链接指回 %s" % entry["link_target"]
-    return "用备份文件覆盖回去（sha256=%s）" % (entry["sha256"] or "?")[:12]
+    return "用备份文件覆盖回去（sha256=%s）" % str(entry.get("sha256") or "?")[:12]
 
 
 def apply_restore(entry, backup_dir, force):
@@ -1641,38 +2436,78 @@ def apply_restore(entry, backup_dir, force):
     def log(text):
         print(text)
 
+    boundary_reason = restore_boundary_error(entry)
+    if boundary_reason:
+        log("    失败：%s；请人工核对（--force 不接管此条目）" % boundary_reason)
+        return RESTORE_FAILED
     if entry['kind'] == 'json_hook':
         return restore_claude_hook(entry)
     if entry["kind"] == "config_block":
         if entry["existed"]:
             return restore_config_block(entry, target, force, log)
-        if os.path.lexists(target):
-            os.unlink(target)
+        try:
+            safe_unlink(target, expect_symlink=False)
             log("    删除文件（安装前它不存在）")
-            return True
-        return False
+            safe_rmdir_empty(reversed(_entry_created_dirs(entry)), log)
+            return RESTORE_OK
+        except FileNotFoundError:
+            return RESTORE_SKIPPED
+        except (OSError, RuntimeError) as exc:
+            log("    失败：%s" % exc)
+            return RESTORE_FAILED
     if not entry["existed"]:
-        if os.path.lexists(target):
-            os.unlink(target)
+        try:
+            safe_unlink(target)
             log("    已删除（安装前它不存在）")
-        created = entry.get("created_dir")
-        if created and os.path.isdir(created) and not os.listdir(created):
-            os.rmdir(created)
-            log("    连同本入口新建的空目录一起删除：%s" % created)
-        return True
+        except FileNotFoundError:
+            pass
+        except (OSError, RuntimeError) as exc:
+            log("    失败：%s" % exc)
+            return RESTORE_FAILED
+        safe_rmdir_empty(reversed(_entry_created_dirs(entry)), log)
+        return RESTORE_OK
+    payload, backup_err = load_verified_restore_backup(entry, backup_dir)
+    if backup_err:
+        log("    失败：%s" % backup_err)
+        return RESTORE_FAILED
     if entry["kind"] == "symlink":
-        if os.path.lexists(target):
-            os.unlink(target)
-        os.symlink(entry["link_target"], target)
-        log("    符号链接已指回 %s" % entry["link_target"])
-        return True
-    parent = os.path.dirname(target)
-    if not os.path.isdir(parent):
-        os.makedirs(parent)
-    shutil.copy2(os.path.join(backup_dir, entry["backup_file"]), target)
-    ok = sha256_file(target) == entry["sha256"]
-    log("    已还原 sha256=%s %s" % (sha256_file(target)[:12], "✓" if ok else "✗ 不一致"))
-    return True
+        link_target = payload
+        try:
+            safe_symlink(link_target, target, allow_replace_file=True)
+            log("    符号链接已指回 %s" % link_target)
+            return RESTORE_OK
+        except (OSError, RuntimeError) as exc:
+            log("    失败：%s" % exc)
+            return RESTORE_FAILED
+    raw_bytes, st, expected_sha = payload
+    abs_target = os.path.abspath(target)
+    parent = os.path.dirname(abs_target)
+    name = os.path.basename(abs_target)
+    created_dirs = []
+    wrote = False
+    try:
+        with open_safe_dir(parent, create=True) as (dir_fd, created_dirs):
+            atomic_write_in_dir(
+                dir_fd, name, raw_bytes,
+                mode=stat.S_IMODE(st.st_mode),
+                allow_replace_symlink=bool(force),
+                prefix=".aiwb-restore-",
+                utime_ns=(st.st_atime_ns, st.st_mtime_ns),
+            )
+            wrote = True
+            restored_bytes, _ = read_file_in_dir(dir_fd, name)
+    except (OSError, RuntimeError) as exc:
+        log("    失败：%s" % exc)
+        return RESTORE_FAILED
+    finally:
+        if not wrote and created_dirs:
+            safe_rmdir_empty(reversed(created_dirs))
+    restored_sha = hashlib.sha256(restored_bytes).hexdigest()
+    if restored_sha != expected_sha:
+        log("    失败：还原后 sha256=%s 与记录 %s 不一致" % (restored_sha[:12], expected_sha[:12]))
+        return RESTORE_FAILED
+    log("    已还原 sha256=%s ✓" % restored_sha[:12])
+    return RESTORE_OK
 
 
 def main(argv):

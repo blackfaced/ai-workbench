@@ -48,9 +48,21 @@ def write(path, text):
         h.write(text)
 
 
+def isolated_env(home):
+    return dict(
+        os.environ,
+        HOME=home,
+        CODEX_HOME=os.path.join(home, ".codex"),
+        XDG_CONFIG_HOME=os.path.join(home, ".config"),
+        XDG_DATA_HOME=os.path.join(home, ".local", "share"),
+        XDG_STATE_HOME=os.path.join(home, ".local", "state"),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+
+
 def run(args, env=None, manage_trust=False):
     if env is None:
-        env = dict(os.environ, HOME=TEST_HOME.name, CODEX_HOME=os.path.join(TEST_HOME.name, ".codex"))
+        env = isolated_env(TEST_HOME.name)
     full = list(args)
     if "--repo" in full and "--declaration" not in full:
         repo = full[full.index("--repo")+1]
@@ -391,7 +403,7 @@ def test_trust_governance():
     repo = tempfile.mkdtemp(prefix="trust-repo-")
     os.makedirs(repo + "/.codex")
     open(repo + "/.codex/config.toml", "w").write("")
-    env = dict(os.environ, HOME=home)
+    env = isolated_env(home)
     rc, out = run(["--repo", repo, "--profile", "none",
                   "--manage-trust", "--apply"], env=env, manage_trust=True)
     require(rc == 0, "trust apply rc=0")
@@ -436,7 +448,7 @@ def test_trust_realpath_cleanup():
     open(repo + "/.codex/config.toml", "w").write("")
     homecfg = home + "/.codex/config.toml"
     open(homecfg, "w").write('model="o4"\n')
-    env = dict(os.environ, HOME=home)
+    env = isolated_env(home)
     # first run through the alias path writes ONLY the realpath key
     rc, out = run(["--repo", repo + "/../repo", "--profile", "none",
                    "--manage-trust", "--apply"], env=env, manage_trust=True)
