@@ -42,25 +42,32 @@ description: Claude Code 跨目录/跨仓会话的默认创建、恢复与查看
 全局固定 release 不含本机配置；凭据保留在外置 user 配置或显式环境路径，不随安装复制。
 
 `auth_token` 可写明文，也可用 `auth_token_env` 指向环境变量名。
-`base_url` 指向本机端口会被拒绝。
+`base_url` 默认拒绝本机端口；若指向固定端口的常驻本机桥接服务，需在对应 provider 下显式
+声明 `"allow_loopback": true`。若 `~/.claude/settings.json` 含 `env.ANTHROPIC_*` 会覆盖
+子进程环境变量，可配置 `override_settings: true`（或 `settings_file`）由工具通过
+`--settings` 持久化覆盖模型与网关。
 
 ## 派发
 
 ```bash
 cc-dispatch start <目录> <名字> <任务>
+cc-dispatch start --read-only <目录> <名字> <任务>   # 纯只读调研/提案（不放行目录写入）
 ```
 
 后台会话没有终端，权限弹窗没人按会永久卡在 `waiting`。权限按
-**CLI `--permission-mode` > 本机配置 `permission_mode` > 内置兜底 `dontAsk`** 生效：
+**CLI 参数 > 本机配置 `config.json` > 内置兜底 `dontAsk`** 生效：
 
-- 默认直接调用 `cc-dispatch start`，沿用用户已通过 `config.json` 配置的权限档位与硬护栏
-  （`cc-dispatch check` 可核对生效模式和 `guardrails` 条数）。
-- 当生效模式为 `bypassPermissions` 时，工具强制挂载 `--disallowedTools` 锁死
-  `git push`、`git reset --hard`、`git clean`、`git branch -D`、`rm -rf`、
-  `gh pr merge`、`kubectl delete`、`terraform apply|destroy` 等高危不可逆操作，
-  加上用户配置的 `extra_disallowed_tools`。
-- 纯只读调研/评审可显式收紧为 `cc-dispatch start --permission-mode dontAsk ...`；
-  切勿在未经用户批准时把权限调高于配置默认，也不要移除硬护栏。
+- 默认直接调用 `cc-dispatch start`，沿用用户已通过 `config.json` 配置的权限档位、
+  目标目录写白名单（`workspace_write`）与硬护栏（`cc-dispatch check` 可核对生效模式、
+  `workspace` 和 `guardrails` 条数）。
+- 推荐的 `dontAsk` + `workspace_write: true` 配置下，worker 与 `acceptEdits` router
+  同属 `prompting` 档，**跨会话消息双向自动送达、不弹确认框**；目标工作目录内自动放行
+  路径限定的 `Write`/`Edit`，目录外写入与未白名单高危命令仍默认拒绝，同时强制挂载
+  `--disallowedTools` 锁死 `git push`、`git reset --hard`、`git clean`、`git branch -D`、
+  `rm -rf`、`gh pr merge`、`kubectl delete`、`terraform apply|destroy` 及用户追加规则。
+- 纯只读调研、评审或「先出提案再实施」阶段，显式传 `cc-dispatch start --read-only ...`
+  （强制 `dontAsk` 且关闭目录写入）；方案敲定后再用 `cc-dispatch resume --bg --workspace-write ...`
+  切入实现态。切勿在未经用户批准时把权限调高于配置默认，也不要移除硬护栏。
 
 名字用于后续寻址，取业务语义（`fix-topic`、`release-review`），不要 `worker1`。
 返回短 id，会话立刻在会话列表里以 `bg` 标记出现。
@@ -119,8 +126,10 @@ resume，它会在 B 仓静默运行、改错仓的文件，CLI 不报任何错�
 - 权限确认弹窗且状态 `waiting` → 当前权限模式需要交互确认，`claude stop` 后换
   `--permission-mode` 重新派发，或用 `resume --bg` 切换模式续跑。
 - 状态 `done` 但没有产出 → 动作被 `dontAsk` 或硬护栏拒绝，读它的最终回答确认被拒的是哪一步。
-- 跨会话消息未立刻送达 → 若 router 与 worker 权限档位不同（如 `acceptEdits` 与
-  `bypassPermissions`），Claude Code 可能暂挂消息待人确认；提示用户在对应窗口放行即可。
+- 跨会话消息未立刻送达 → 若 router 与 worker 跨权限大类（如 `acceptEdits` 属
+  `prompting` 档而 worker 用 `bypassPermissions` 属 `bypass` 档），Claude Code 会双向
+  暂挂消息待人确认（默认 5 分钟超时过期）；建议优先用 `dontAsk` + `workspace_write`
+  保持同档位。
 
 ## 授权边界
 

@@ -2,13 +2,17 @@
 
 Domain: coding, ops
 
-The optional Claude hook approves the following test invocations,
-including virtual environment executables, `uv run`, a leading `PYTHONPATH` assignment,
-and chains joined by `&&` when every segment qualifies.
+The optional Claude hook approves trusted test invocations and read-only static
+checks, including virtual environment executables, `uv run`, leading safe
+non-loader environment assignments (including literal `$PWD` paths), optional
+numeric `timeout`/`gtimeout` wrappers, and chains joined by `&&` when every
+segment qualifies.
 
 - `python3 tests/test_example.py` (the filename can be in any directory)
 - `python3 -m unittest`, including named tests and discovery
 - `pytest` and `python3 -m pytest`, including options and node IDs
+- `go test` (without `-exec`), `cargo test`, `npm`/`pnpm`/`yarn` test scripts, `vitest`, `jest`, `mvn`/`./mvnw` (`test`, `test-compile`, `compile`), and `gradle`/`./gradlew` (`test`, `check`, `compileJava`, `compileTestJava`)
+- Read-only static checks and version/package queries: `python -m py_compile`, `ruff check` (without `--fix`/`--output-file`), `ruff format --check`/`--diff`, `mypy` (without report file writers), `pyright`, `flake8`, `go vet` (without `-vettool`), `cargo check`/`clippy` (without `--fix`), `tsc --noEmit`, `pip show`/`list`, and standard `--version`/`-V` queries
 
 It also approves common file inspections and explicitly configured read queries,
 including pipelines with text or stdin-only JSON filters. Ordinary Git fetches, Git pushes,
@@ -42,8 +46,11 @@ are not inspected.
 ## File inspection
 
 Common read options for `ls`, `cat`, `grep`/`rg`, `head`/`tail`, `nl`, `cut`, `tr`,
-`sort`, `uniq`, `wc`, stdout-only `printf`, and numeric
-`sed -n` line printing are supported.
+`sort`, `uniq`, `wc`, stdout-only `printf`, numeric `sed -n` line printing,
+`which`, `command -v`/`-V`, bare `env`, `shasum`/`sha256sum`/`md5`/`md5sum`/`cksum`,
+`stat`, `file`, `realpath`, `readlink`, `dirname`, `basename`, `uname`, `hostname`,
+`whoami`, `id`, read-only `date`, `du`, `df`, `comm`, `diff`, and `cmp` are supported
+(including UTF-8 non-ASCII filenames and literal `$PWD` paths).
 `cd`, `pwd`, `echo` and `true` can accompany these inspections.
 The hook adds `--no-config` to approved `rg` invocations. When
 `RIPGREP_CONFIG_PATH` is set, commands that use the configuration go through
@@ -97,7 +104,7 @@ for ref in v1 v2; do git show "$ref:README.md" | grep example; done
 
 One shared policy covers `status`, `diff`, `log`, `show`, `ls-files`, `ls-tree`,
 `rev-parse`, `rev-list`, `show-ref`, `merge-base`, `describe`, `shortlog`, `grep`,
-`diff-tree`, `blame`, and plain `cat-file` reads. It also supports branch/tag
+`diff-tree`, `blame`, `check-ignore`, `ls-remote` (without `--upload-pack`), and plain `cat-file` reads. It also supports branch/tag
 listing, remote URL inspection and `worktree list`. Ordinary branch and worktree
 creation is supported separately as described above; other changes to these
 objects are left to Claude's permissions.
