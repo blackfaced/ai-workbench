@@ -75,15 +75,22 @@ mkdir -p ~/.claude/dispatch
 
 如果 `~/.claude/settings.json` 里配置了 `env.ANTHROPIC_*` 或 `modelPicker`，它们会覆盖
 进程环境变量。此时可在 provider 下设置 `"override_settings": true`（及可选 `env`、
-`settings` 块，或指向现成文件的 `settings_file`）：`cc-dispatch` 会生成权限 `0600` 的
-持久化覆盖文件并通过 `--settings <path>` 传入，既稳定覆盖默认网关/模型与模型选择器，
-又不把凭据暴露在命令行参数或 daemon roster 中。
+`settings` 块，或指向现成文件的 `settings_file`）：`cc-dispatch` 会按选中模型生成权限
+`0600` 的持久化覆盖文件并通过 `--settings <path>` 传入，既稳定覆盖默认网关/模型与模型
+选择器、避免多会话互相踩配置，又不把凭据暴露在命令行参数或 daemon roster 中。
+
+如果某个网关上的高优先级模型容易排队超时，可在 provider 下配置 `"model_priority":
+["model-1", "model-2", ...]` 与 `"model_probe_timeout_seconds": 8`：`start` / `resume`
+启动前按优先级发极小探活请求，自动选用第一个快速返回的模型，跳过排队或限流模型；需要
+强制指定模型时传 `--model <id>` 即可跳过探活，`cc-dispatch check --probe` 可直接验证
+当前各候选模型的响应情况。
 
 ## 用法
 
 ```bash
-# 检查配置，不启动任何会话
+# 检查配置，不启动任何会话（加 --probe 可实测 model_priority 队列）
 cc-dispatch check
+cc-dispatch check --probe
 
 # 新建后台会话并立刻开始
 cc-dispatch start <目录> <名字> <任务>
