@@ -50,9 +50,17 @@ description: Claude Code 跨目录/跨仓会话的默认创建、恢复与查看
 cc-dispatch start <目录> <名字> <任务>
 ```
 
-后台会话没有终端，权限弹窗没人按会永久卡在 `waiting`。工具默认传
-`--permission-mode dontAsk`：需要授权的动作直接拒绝而非卡住。
-用户直接批准其他权限模式后，才显式传 `--permission-mode`；派发意图不扩大授权。
+后台会话没有终端，权限弹窗没人按会永久卡在 `waiting`。权限按
+**CLI `--permission-mode` > 本机配置 `permission_mode` > 内置兜底 `dontAsk`** 生效：
+
+- 默认直接调用 `cc-dispatch start`，沿用用户已通过 `config.json` 配置的权限档位与硬护栏
+  （`cc-dispatch check` 可核对生效模式和 `guardrails` 条数）。
+- 当生效模式为 `bypassPermissions` 时，工具强制挂载 `--disallowedTools` 锁死
+  `git push`、`git reset --hard`、`git clean`、`git branch -D`、`rm -rf`、
+  `gh pr merge`、`kubectl delete`、`terraform apply|destroy` 等高危不可逆操作，
+  加上用户配置的 `extra_disallowed_tools`。
+- 纯只读调研/评审可显式收紧为 `cc-dispatch start --permission-mode dontAsk ...`；
+  切勿在未经用户批准时把权限调高于配置默认，也不要移除硬护栏。
 
 名字用于后续寻址，取业务语义（`fix-topic`、`release-review`），不要 `worker1`。
 返回短 id，会话立刻在会话列表里以 `bg` 标记出现。
@@ -62,12 +70,13 @@ cc-dispatch start <目录> <名字> <任务>
 ## 续跑
 
 ```bash
-cc-dispatch resume <session-id> <目录> <任务>
+cc-dispatch resume <session-id> <目录> <任务>        # -p 单轮同步等答案
+cc-dispatch resume --bg <session-id> <目录> <任务>   # 以常驻后台会话续跑（可切换权限模式）
 ```
 
-一次调用完成一轮并返回结果，适合同步等答案的短任务。
+单轮短任务用默认 `-p`；需要把已停止的 worker 重新拉回后台继续多轮协作时加 `--bg`。
 
-完成判据：输出里有模型的实际回答，而不是错误信息。
+完成判据：`-p` 输出里有模型的实际回答（非报错）；`--bg` 时 `list` 出现该会话且 `cwd` 正确。
 
 ## 查看与自检
 
@@ -107,9 +116,11 @@ resume，它会在 B 仓静默运行、改错仓的文件，CLI 不报任何错�
 **worker 无响应时**先 `claude logs <id>`：
 
 - `Connection refused` → 环境被污染，不要手工 `claude --bg`，用本工具。
-- 权限确认弹窗且状态 `waiting` → 权限模式过强，`claude stop` 后换
-  `--permission-mode` 重新派发。
-- 状态 `done` 但没有产出 → 动作被 `dontAsk` 拒绝，读它的最终回答确认被拒的是哪一步。
+- 权限确认弹窗且状态 `waiting` → 当前权限模式需要交互确认，`claude stop` 后换
+  `--permission-mode` 重新派发，或用 `resume --bg` 切换模式续跑。
+- 状态 `done` 但没有产出 → 动作被 `dontAsk` 或硬护栏拒绝，读它的最终回答确认被拒的是哪一步。
+- 跨会话消息未立刻送达 → 若 router 与 worker 权限档位不同（如 `acceptEdits` 与
+  `bypassPermissions`），Claude Code 可能暂挂消息待人确认；提示用户在对应窗口放行即可。
 
 ## 授权边界
 
@@ -127,5 +138,6 @@ resume，它会在 B 仓静默运行、改错仓的文件，CLI 不报任何错�
 ## 交互会话做 worker 的代价
 
 交互会话（`entrypoint=cli` 且非 `--bg`）可以收发消息，但它的权限弹窗**只有人能按**。
-把长任务交给它时，它会停在 `waiting` 等人，而不是像 `--bg` worker 那样被 `dontAsk`
-直接拒绝。要无人值守就用 `start` 起后台 worker，别拿现成交互会话当自动化执行器。
+把长任务交给它时，它会停在 `waiting` 等人，而不是像 `--bg` worker 那样按配置无人值守
+执行，或在触发 `dontAsk` / 硬护栏时立即拒绝返回。要无人值守就用 `start` 起后台 worker，
+别拿现成交互会话当自动化执行器。

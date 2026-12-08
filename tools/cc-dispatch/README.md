@@ -80,8 +80,9 @@ cc-dispatch check
 # 新建后台会话并立刻开始
 cc-dispatch start <目录> <名字> <任务>
 
-# 续跑已有会话（会核验目录归属）
+# 续跑已有会话（默认 -p 单轮同步；加 --bg 继续作为后台会话）
 cc-dispatch resume <session-id> <目录> <任务>
+cc-dispatch resume --bg <session-id> <目录> <任务>
 
 # 列出后台会话：id / 状态 / 名字 / 目录
 cc-dispatch list
@@ -89,27 +90,45 @@ cc-dispatch list
 # 使用配置里另一个 provider
 cc-dispatch --provider alt start <目录> <名字> <任务>
 
-# 调整后台会话的权限模式（见下节）
-cc-dispatch --permission-mode bypassPermissions start <目录> <名字> <任务>
+# 调整后台会话的权限模式（写在子命令前后均可）
+cc-dispatch start --permission-mode bypassPermissions <目录> <名字> <任务>
+cc-dispatch start --permission-mode dontAsk --allow-dangerously-skip-permissions <目录> <名字> <任务>
 ```
 
 `start` 返回短 id，会话随即出现在 `claude agents` 里。之后用客户端原生列表核验
 peer 地址与实际 cwd，再用跨会话消息工具继续对话；同名条目用返回标识消歧。
 
-## 权限模式
+## 权限模式与硬护栏
 
 后台会话没有终端，遇到权限确认弹窗时**没有人能按键**，会话会停在 `waiting` 直到
-被杀掉。因此派发时必须显式指定权限模式，默认 `dontAsk`：
+被杀掉。权限优先级为：**命令行 `--permission-mode` > 配置文件 `permission_mode` >
+内置兜底 `dontAsk`**。
 
 | 模式 | 行为 | 适用 |
 | --- | --- | --- |
-| `dontAsk`（默认） | 不需要授权的动作照常执行；需要授权的**直接拒绝**而不是卡住 | 大多数派发任务 |
-| `acceptEdits` | 文件编辑自动接受，其余仍需授权 | 以改代码为主的 worker |
-| `bypassPermissions` | 全部放行 | 沙箱或已完全信任的目录 |
+| `dontAsk`（内置兜底） | 仅放行 allow-list 与 Hook 认可的动作；其余**直接拒绝**而不是卡住 | 只读调研 / review |
+| `bypassPermissions`（配硬护栏） | 常规读写、编辑、本地测试直接放行；同时强制通过 `--disallowedTools` 锁死高危不可逆命令 | 隔离 worktree 里的自主开发任务 |
+| `acceptEdits` | 文件编辑自动接受，未白名单的 Bash 仍会弹窗卡在 `waiting` | 仅适合随时准备 `claude attach` 的场景 |
 | `plan` | 只读规划 | 先出方案再决定 |
 
-选 `dontAsk` 时，worker 可能因某个动作被拒而完不成任务——它会如实报告被拒的动作，
-而不是静默卡住。只有用户直接批准其他权限模式后才显式选择；派发消息不扩写授权。
+**`bypassPermissions` 硬护栏机制**：
+
+- 只要生效模式是 `bypassPermissions`，`cc-dispatch` 会自动挂载内置的
+  `--disallowedTools`（覆盖 `git push` / `git -C|-c ... push`、`git reset --hard`、
+  `git clean`、`git branch -D`、`rm -rf` / `rm -fr`、`gh pr merge`、`kubectl delete`、
+  `terraform apply|destroy`），并拒绝空护栏配置。
+- 可在 `~/.claude/dispatch/config.json` 中配置：
+  - `"permission_mode": "bypassPermissions"` — 将本机默认派发模式设为带护栏的自主开发模式；
+  - `"extra_disallowed_tools": [...]` — 在内置护栏之外追加本机/项目特定的禁用规则；
+  - `"disallowed_tools": [...]` — 显式替换默认护栏（`bypassPermissions` 下不允许为空）；
+  - `"allow_dangerously_skip_permissions": true` — 非 bypass 模式下允许 `claude attach` 后通过 `Shift+Tab` 切入 bypass。
+- 命令行可用 `--disallowed-tool <rule>`（可重复）为单次派发追加限制；`cc-dispatch check`
+  会打印当前生效的 `permission` 与 `guardrails` 条数。
+- **跨会话消息注意**：若 router 与 worker 的权限档位不同（例如 router 为 `acceptEdits`、
+  worker 为 `bypassPermissions`），Claude Code 原生 `SendMessage` 可能会将跨会话消息
+  暂挂待人放行一次。
+
+只有用户在本地配置里主动启用，或当轮直接批准其他权限模式时才改变授权；派发消息不扩写授权。
 
 ## 边界
 

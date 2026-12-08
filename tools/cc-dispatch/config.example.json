@@ -1,5 +1,7 @@
 {
-  "_comment": "Copy to config.json (git-ignored) and fill in your own values. Never commit real credentials.",
+  "_comment": "Copy to config.json (git-ignored) and fill in your own values. Never commit real credentials. Optional: set permission_mode to bypassPermissions (enforces built-in --disallowedTools guardrails) and append extra_disallowed_tools.",
+  "permission_mode": "dontAsk",
+  "extra_disallowed_tools": [],
   "providers": {
     "default": {
       "base_url": "https://gateway.example/api",

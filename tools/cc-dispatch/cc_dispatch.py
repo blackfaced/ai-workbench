@@ -63,9 +63,30 @@ STRIP_ENV = (
 )
 
 # 后台会话没有终端，遇到权限确认弹窗会永久 waiting。
-# 默认用 dontAsk：不需要授权的动作照常做，需要授权的直接拒绝而不是卡住。
-# 需要更强的自主性时用 --permission-mode bypassPermissions 显式选择。
+# 未在配置文件里显式指定时，内置兜底为 dontAsk：需要授权的动作直接拒绝而非卡死。
+# 在配置或命令行启用 bypassPermissions 时，必须同时挂载 --disallowedTools 硬护栏，
+# 锁死不可逆或对外修改操作，避免后台会话裸奔。
 DEFAULT_PERMISSION_MODE = "dontAsk"
+PERMISSION_MODES = ("dontAsk", "acceptEdits", "bypassPermissions", "plan")
+
+DEFAULT_BYPASS_DISALLOWED_TOOLS = (
+    "Bash(git push)",
+    "Bash(git push *)",
+    "Bash(git -C * push)",
+    "Bash(git -C * push *)",
+    "Bash(git -c * push)",
+    "Bash(git -c * push *)",
+    "Bash(git reset --hard)",
+    "Bash(git reset --hard *)",
+    "Bash(git clean *)",
+    "Bash(git branch -D *)",
+    "Bash(rm -rf *)",
+    "Bash(rm -fr *)",
+    "Bash(gh pr merge *)",
+    "Bash(kubectl delete *)",
+    "Bash(terraform apply *)",
+    "Bash(terraform destroy *)",
+)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LOCAL_CONFIG = os.path.join(REPO_ROOT, "tools", "cc-dispatch", "config.json")
@@ -184,6 +205,91 @@ def redact(text: str, secrets) -> str:
         if s:
             text = text.replace(s, "***")
     return text
+
+
+def _validate_tool_rules(value, field_name: str) -> list:
+    if not isinstance(value, (list, tuple)):
+        raise DispatchError(f"{field_name} 必须是字符串列表")
+    rules = []
+    for item in value:
+        if not isinstance(item, str):
+            raise DispatchError(f"{field_name} 的每一项都必须是字符串")
+        cleaned = item.strip()
+        if not cleaned or any(ch in cleaned for ch in "\r\n\x00"):
+            raise DispatchError(f"{field_name} 包含空项或换行控制字符")
+        rules.append(cleaned)
+    return rules
+
+
+def _dedupe(items) -> list:
+    seen = set()
+    out = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _effective_disallowed_tools(mode: str, disallowed_tools) -> list:
+    if disallowed_tools is None:
+        rules = list(DEFAULT_BYPASS_DISALLOWED_TOOLS) if mode == "bypassPermissions" else []
+    else:
+        rules = _dedupe(_validate_tool_rules(disallowed_tools, "disallowed_tools"))
+    if mode == "bypassPermissions" and not rules:
+        raise DispatchError(
+            "bypassPermissions 模式必须配置非空的 disallowed_tools 硬护栏，禁止裸奔放行"
+        )
+    return rules
+
+
+def resolve_permissions(config: dict,
+                        cli_mode: str | None = None,
+                        cli_disallowed: list | None = None,
+                        cli_allow_skip: bool | None = None) -> dict:
+    """解析权限模式与硬护栏。优先级：CLI 参数 > 配置文件 > 内置兜底。"""
+    cfg_mode = config.get("permission_mode")
+    if cfg_mode is not None:
+        if not isinstance(cfg_mode, str) or cfg_mode not in PERMISSION_MODES:
+            raise DispatchError(
+                f"配置里的 permission_mode 无效：{cfg_mode!r}；"
+                f"可选：{', '.join(PERMISSION_MODES)}"
+            )
+    if cli_mode is not None and cli_mode not in PERMISSION_MODES:
+        raise DispatchError(
+            f"无效的 --permission-mode：{cli_mode!r}；"
+            f"可选：{', '.join(PERMISSION_MODES)}"
+        )
+    mode = cli_mode or cfg_mode or DEFAULT_PERMISSION_MODE
+
+    if "disallowed_tools" in config and config["disallowed_tools"] is not None:
+        base_rules = _validate_tool_rules(config["disallowed_tools"], "disallowed_tools")
+    elif mode == "bypassPermissions":
+        base_rules = list(DEFAULT_BYPASS_DISALLOWED_TOOLS)
+    else:
+        base_rules = []
+
+    extra_cfg = config.get("extra_disallowed_tools")
+    extra_rules = (
+        _validate_tool_rules(extra_cfg, "extra_disallowed_tools")
+        if extra_cfg is not None else []
+    )
+    cli_rules = (
+        _validate_tool_rules(cli_disallowed, "--disallowed-tool")
+        if cli_disallowed else []
+    )
+    disallowed = _effective_disallowed_tools(mode, base_rules + extra_rules + cli_rules)
+
+    cfg_allow_skip = config.get("allow_dangerously_skip_permissions", False)
+    if not isinstance(cfg_allow_skip, bool):
+        raise DispatchError("配置里的 allow_dangerously_skip_permissions 必须是布尔值")
+    allow_skip = bool(cli_allow_skip) or cfg_allow_skip
+
+    return {
+        "permission_mode": mode,
+        "disallowed_tools": disallowed,
+        "allow_dangerously_skip_permissions": allow_skip,
+    }
 
 
 # ------------------------------------------------------------------ 会话归属
@@ -305,18 +411,45 @@ def resolve_binary() -> str:
 
 def build_start_argv(directory: str, name: str, prompt: str,
                      binary: str | None = None,
-                     permission_mode: str | None = None) -> list:
+                     permission_mode: str | None = None,
+                     disallowed_tools: list | tuple | None = None,
+                     allow_dangerously_skip_permissions: bool = False) -> list:
     mode = permission_mode or DEFAULT_PERMISSION_MODE
-    return [binary or resolve_binary(), "--bg",
-            "--permission-mode", mode, "-n", name, prompt]
+    disallowed = _effective_disallowed_tools(mode, disallowed_tools)
+    argv = [binary or resolve_binary(), "--bg", "--permission-mode", mode]
+    if allow_dangerously_skip_permissions and mode != "bypassPermissions":
+        argv.append("--allow-dangerously-skip-permissions")
+    if disallowed:
+        argv.extend(["--disallowedTools", *disallowed])
+    argv.extend(["-n", name])
+    if prompt.startswith("-"):
+        argv.append("--")
+    argv.append(prompt)
+    return argv
 
 
 def build_resume_argv(session_id: str, prompt: str,
                       binary: str | None = None,
-                      permission_mode: str | None = None) -> list:
+                      permission_mode: str | None = None,
+                      disallowed_tools: list | tuple | None = None,
+                      allow_dangerously_skip_permissions: bool = False,
+                      background: bool = False) -> list:
     mode = permission_mode or DEFAULT_PERMISSION_MODE
-    return [binary or resolve_binary(), "--resume", session_id, "-p",
-            "--permission-mode", mode, prompt]
+    disallowed = _effective_disallowed_tools(mode, disallowed_tools)
+    if background:
+        argv = [binary or resolve_binary(), "--bg", "--resume", session_id,
+                "--permission-mode", mode]
+    else:
+        argv = [binary or resolve_binary(), "--resume", session_id, "-p",
+                "--permission-mode", mode]
+    if allow_dangerously_skip_permissions and mode != "bypassPermissions":
+        argv.append("--allow-dangerously-skip-permissions")
+    if disallowed:
+        argv.extend(["--disallowedTools", *disallowed, "--"])
+    elif prompt.startswith("-"):
+        argv.append("--")
+    argv.append(prompt)
+    return argv
 
 
 def _agents_json() -> list:
@@ -365,11 +498,53 @@ def _run(argv: list, cwd: str, provider: dict) -> int:
     return proc.returncode
 
 
+def _opt_str(args, primary: str, secondary: str, default: str | None = None) -> str | None:
+    vals = vars(args)
+    for key in (secondary, primary):
+        val = vals.get(key)
+        if isinstance(val, str):
+            return val
+    return default
+
+
+def _opt_list(args, primary: str, secondary: str) -> list:
+    vals = vars(args)
+    out = []
+    for key in (primary, secondary):
+        val = vals.get(key)
+        if isinstance(val, list):
+            out.extend(val)
+    return out
+
+
+def _opt_bool(args, primary: str, secondary: str) -> bool:
+    vals = vars(args)
+    return vals.get(primary) is True or vals.get(secondary) is True
+
+
 def cmd_start(args) -> int:
     validate_start_args(args.directory, args.name, args.prompt)
-    provider = resolve_provider(load_config(), args.provider)
-    argv = build_start_argv(args.directory, args.name, args.prompt,
-                            permission_mode=getattr(args, "permission_mode", None))
+    cfg = load_config()
+    provider_name = _opt_str(args, "provider", "sub_provider", default="default")
+    provider = resolve_provider(cfg, provider_name)
+    perms = resolve_permissions(
+        cfg,
+        cli_mode=_opt_str(args, "permission_mode", "sub_permission_mode"),
+        cli_disallowed=_opt_list(args, "disallowed_tools", "sub_disallowed_tools") or None,
+        cli_allow_skip=_opt_bool(
+            args,
+            "allow_dangerously_skip_permissions",
+            "sub_allow_dangerously_skip_permissions",
+        ),
+    )
+    argv = build_start_argv(
+        args.directory,
+        args.name,
+        args.prompt,
+        permission_mode=perms["permission_mode"],
+        disallowed_tools=perms["disallowed_tools"],
+        allow_dangerously_skip_permissions=perms["allow_dangerously_skip_permissions"],
+    )
     return _run(argv, os.path.expanduser(args.directory), provider)
 
 
@@ -387,9 +562,27 @@ def cmd_resume(args) -> int:
             f"先 `claude stop {args.session_id[:8]}`，或 `claude attach "
             f"{args.session_id[:8]}` 进入它的终端继续对话。"
         )
-    provider = resolve_provider(load_config(), args.provider)
-    argv = build_resume_argv(args.session_id, args.prompt,
-                             permission_mode=getattr(args, "permission_mode", None))
+    cfg = load_config()
+    provider_name = _opt_str(args, "provider", "sub_provider", default="default")
+    provider = resolve_provider(cfg, provider_name)
+    perms = resolve_permissions(
+        cfg,
+        cli_mode=_opt_str(args, "permission_mode", "sub_permission_mode"),
+        cli_disallowed=_opt_list(args, "disallowed_tools", "sub_disallowed_tools") or None,
+        cli_allow_skip=_opt_bool(
+            args,
+            "allow_dangerously_skip_permissions",
+            "sub_allow_dangerously_skip_permissions",
+        ),
+    )
+    argv = build_resume_argv(
+        args.session_id,
+        args.prompt,
+        permission_mode=perms["permission_mode"],
+        disallowed_tools=perms["disallowed_tools"],
+        allow_dangerously_skip_permissions=perms["allow_dangerously_skip_permissions"],
+        background=vars(args).get("bg") is True,
+    )
     return _run(argv, os.path.expanduser(args.directory), provider)
 
 
@@ -408,38 +601,85 @@ def cmd_list(args) -> int:
 def cmd_check(args) -> int:
     """检查配置是否可用，不启动任何会话。"""
     cfg = load_config()
-    name = args.provider
+    name = _opt_str(args, "provider", "sub_provider", default="default")
     provider = resolve_provider(cfg, name)
+    perms = resolve_permissions(
+        cfg,
+        cli_mode=_opt_str(args, "permission_mode", "sub_permission_mode"),
+        cli_disallowed=_opt_list(args, "disallowed_tools", "sub_disallowed_tools") or None,
+        cli_allow_skip=_opt_bool(
+            args,
+            "allow_dangerously_skip_permissions",
+            "sub_allow_dangerously_skip_permissions",
+        ),
+    )
     print(f"provider   : {name}")
     print(f"base_url   : {provider['base_url']}")
     print(f"model      : {provider['model'] or '(继承默认)'}")
     print(f"auth_token : {'已配置（%d 字符）' % len(provider['auth_token'])}")
+    print(f"permission : {perms['permission_mode']}")
+    print(f"guardrails : {len(perms['disallowed_tools'])} 条 disallowed_tools")
     print(f"binary     : {resolve_binary()}")
     return 0
 
 
 # ------------------------------------------------------------------ CLI
 
+def _add_shared_options(parser, *, subcommand: bool = False) -> None:
+    import argparse
+    prefix = "sub_" if subcommand else ""
+    sup = argparse.SUPPRESS if subcommand else None
+    parser.add_argument(
+        "--provider",
+        dest=f"{prefix}provider",
+        default=sup,
+        help="使用配置里的哪个 provider（默认 default）",
+    )
+    parser.add_argument(
+        "--permission-mode",
+        dest=f"{prefix}permission_mode",
+        default=sup,
+        choices=list(PERMISSION_MODES),
+        help="后台会话的权限模式（未配置时默认 dontAsk；bypassPermissions 会强制挂载 --disallowedTools 硬护栏）",
+    )
+    parser.add_argument(
+        "--disallowed-tool",
+        dest=f"{prefix}disallowed_tools",
+        action="append",
+        default=sup,
+        help="追加一条禁止工具/命令规则（可重复传参，透传给 --disallowedTools）",
+    )
+    parser.add_argument(
+        "--allow-dangerously-skip-permissions",
+        dest=f"{prefix}allow_dangerously_skip_permissions",
+        action="store_true",
+        default=sup,
+        help="在非 bypass 模式下仍允许 attach 后通过 Shift+Tab 切入 bypassPermissions",
+    )
+
+
 def main(argv=None) -> int:
     import argparse
     p = argparse.ArgumentParser(
         prog="cc-dispatch",
         description="跨目录派发 Claude Code 后台会话")
-    p.add_argument("--provider", default="default",
-                   help="使用配置里的哪个 provider（默认 default）")
-    p.add_argument("--permission-mode", default=DEFAULT_PERMISSION_MODE,
-                   choices=["dontAsk", "acceptEdits", "bypassPermissions", "plan"],
-                   help="后台会话的权限模式（默认 dontAsk：需要授权的动作直接拒绝，"
-                        "不会因无终端确认而卡死）")
+    _add_shared_options(p, subcommand=False)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("start", help="新建后台会话并立刻开始")
+    _add_shared_options(s, subcommand=True)
     s.add_argument("directory")
     s.add_argument("name")
     s.add_argument("prompt")
     s.set_defaults(func=cmd_start)
 
     r = sub.add_parser("resume", help="续跑已有会话（多轮）")
+    _add_shared_options(r, subcommand=True)
+    r.add_argument(
+        "--bg",
+        action="store_true",
+        help="以常驻后台会话模式续跑（claude --bg --resume），而非 -p 单轮同步输出",
+    )
     r.add_argument("session_id")
     r.add_argument("directory")
     r.add_argument("prompt")
@@ -449,6 +689,7 @@ def main(argv=None) -> int:
     ls.set_defaults(func=cmd_list)
 
     ck = sub.add_parser("check", help="检查配置是否可用")
+    _add_shared_options(ck, subcommand=True)
     ck.set_defaults(func=cmd_check)
 
     args = p.parse_args(argv)
