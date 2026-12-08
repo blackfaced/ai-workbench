@@ -181,6 +181,122 @@ class TestConfigLoading(ConfigTestCase):
                 "env": {"BAD": "line1\nline2"},
             }}})
 
+    def test_model_priority_selects_first_healthy_and_isolates_settings_files(self):
+        cfg = {"providers": {"default": {
+            "base_url": PLACEHOLDER_BASE,
+            "auth_token": "tok-placeholder",
+            "model": "model-a",
+            "model_priority": ["model-a", "model-b", "model-c"],
+            "model_probe_timeout_seconds": 5,
+            "override_settings": True,
+        }}}
+        p = cd.resolve_provider(cfg)
+        seen = []
+
+        def fake_probe(base, token, model, timeout):
+            seen.append((model, timeout))
+            if model == "model-a":
+                return False, "timeout>5s"
+            if model == "model-b":
+                return True, "1.2s"
+            return True, "0.5s"
+
+        chosen, results = cd.select_provider_model(p, probe_fn=fake_probe)
+        self.assertEqual(chosen["model"], "model-b")
+        self.assertEqual(seen, [("model-a", 5.0), ("model-b", 5.0)])
+        self.assertEqual(len(results), 2)
+        summary = cd._format_probe_summary(chosen["model"], results)
+        self.assertIn("model-b", summary)
+        self.assertIn("model-a=timeout>5s", summary)
+
+        gen_dir = os.path.join(self._td.name, "gen-multi")
+        path_a = cd.materialize_provider_settings(dict(p, model="model-a"), state_dir=gen_dir)
+        path_b = cd.materialize_provider_settings(chosen, state_dir=gen_dir)
+        self.assertNotEqual(path_a, path_b)
+        with open(path_a) as f:
+            self.assertEqual(json.load(f)["model"], "model-a")
+        with open(path_b) as f:
+            self.assertEqual(json.load(f)["model"], "model-b")
+
+    def test_model_priority_cli_model_skips_probe_and_all_fail_falls_back(self):
+        cfg = {"providers": {"default": {
+            "base_url": PLACEHOLDER_BASE,
+            "auth_token": "tok-placeholder",
+            "model_priority": ["model-a", "model-b"],
+        }}}
+        p = cd.resolve_provider(cfg)
+        self.assertEqual(p["model"], "model-a")
+
+        def boom(*_args):
+            raise AssertionError("should not probe when --model is explicit")
+
+        chosen, results = cd.select_provider_model(p, cli_model="model-c", probe_fn=boom)
+        self.assertEqual(chosen["model"], "model-c")
+        self.assertEqual(results, [])
+
+        fallback, fail_results = cd.select_provider_model(
+            p, probe_fn=lambda *_args: (False, "HTTP 503")
+        )
+        self.assertEqual(fallback["model"], "model-a")
+        self.assertEqual(len(fail_results), 2)
+        self.assertIn("回退使用 model-a", cd._format_probe_summary(fallback["model"], fail_results))
+
+    def test_probe_model_against_local_http_fixture_redacts_secret(self):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length) or b"{}")
+                model = body.get("model")
+                if model == "good-model":
+                    payload = json.dumps({"id": "m1", "type": "message", "content": []}).encode()
+                    self.send_response(200)
+                else:
+                    payload = b'{"type":"error"}'
+                    self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{port}"
+            ok, detail = cd.probe_model(url, "secret-token-xyz", "good-model", timeout=3.0)
+            self.assertTrue(ok, detail)
+            bad_ok, bad_detail = cd.probe_model(url, "secret-token-xyz", "busy-model", timeout=3.0)
+            self.assertFalse(bad_ok)
+            self.assertEqual(bad_detail, "HTTP 503")
+            self.assertNotIn("secret-token-xyz", bad_detail)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_invalid_model_priority_and_timeout_rejected(self):
+        with self.assertRaises(cd.DispatchError):
+            cd.resolve_provider({"providers": {"default": {
+                "base_url": PLACEHOLDER_BASE, "auth_token": "t",
+                "model_priority": "not-a-list",
+            }}})
+        with self.assertRaises(cd.DispatchError):
+            cd.resolve_provider({"providers": {"default": {
+                "base_url": PLACEHOLDER_BASE, "auth_token": "t",
+                "model_probe_timeout_seconds": 0.1,
+            }}})
+        with self.assertRaises(cd.DispatchError):
+            cd.resolve_provider({"providers": {"default": {
+                "base_url": PLACEHOLDER_BASE, "auth_token": "t",
+                "model_probe_timeout_seconds": True,
+            }}})
+
     def test_missing_token_is_reported(self):
         path = self.home.write_config(token="")
         with self.assertRaises(cd.DispatchError) as ctx:

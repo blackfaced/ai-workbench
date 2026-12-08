@@ -45,7 +45,8 @@ description: Claude Code 跨目录/跨仓会话的默认创建、恢复与查看
 `base_url` 默认拒绝本机端口；若指向固定端口的常驻本机桥接服务，需在对应 provider 下显式
 声明 `"allow_loopback": true`。若 `~/.claude/settings.json` 含 `env.ANTHROPIC_*` 会覆盖
 子进程环境变量，可配置 `override_settings: true`（或 `settings_file`）由工具通过
-`--settings` 持久化覆盖模型与网关。
+`--settings` 持久化覆盖模型与网关；配置 `model_priority` 后，启动前会自动按优先级探活
+并跳过排队/限流模型（单次可用 `--model` 覆盖，`cc-dispatch check --probe` 可测当前队列）。
 
 ## 派发
 

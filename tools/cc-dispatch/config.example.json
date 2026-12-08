@@ -8,7 +8,9 @@
     "default": {
       "base_url": "https://gateway.example/api",
       "auth_token_env": "CC_DISPATCH_AUTH_TOKEN",
-      "model": "model-id-placeholder"
+      "model": "model-id-placeholder",
+      "model_priority": [],
+      "model_probe_timeout_seconds": 8
     }
   }
 }

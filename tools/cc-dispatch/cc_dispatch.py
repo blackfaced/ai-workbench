@@ -68,6 +68,7 @@ STRIP_ENV = (
 # 锁死不可逆或对外修改操作，避免后台会话裸奔。
 DEFAULT_PERMISSION_MODE = "dontAsk"
 PERMISSION_MODES = ("dontAsk", "acceptEdits", "bypassPermissions", "plan")
+DEFAULT_MODEL_PROBE_TIMEOUT_SECONDS = 8.0
 
 DEFAULT_BYPASS_DISALLOWED_TOOLS = (
     "Bash(git push)",
@@ -187,6 +188,21 @@ def resolve_provider(config: dict, name: str = "default") -> dict:
         token_from_env = True
 
     model = (p.get("model") or "").strip()
+    raw_priority = p.get("model_priority")
+    model_priority = (
+        _dedupe(_validate_tool_rules(raw_priority, f"provider {name!r} 的 model_priority"))
+        if raw_priority is not None else []
+    )
+    if not model and model_priority:
+        model = model_priority[0]
+    probe_timeout = p.get("model_probe_timeout_seconds", DEFAULT_MODEL_PROBE_TIMEOUT_SECONDS)
+    if (isinstance(probe_timeout, bool)
+            or not isinstance(probe_timeout, (int, float))
+            or not 0.5 <= float(probe_timeout) <= 120.0):
+        raise DispatchError(
+            f"provider {name!r} 的 model_probe_timeout_seconds 必须是 0.5~120 之间的数字"
+        )
+    probe_timeout = float(probe_timeout)
     extra_env = (
         _validate_env_map(p["env"], f"provider {name!r} 的 env")
         if p.get("env") is not None else {}
@@ -212,6 +228,8 @@ def resolve_provider(config: dict, name: str = "default") -> dict:
         "base_url": base,
         "auth_token": token,
         "model": model,
+        "model_priority": model_priority,
+        "model_probe_timeout_seconds": probe_timeout,
         "allow_loopback": allow_loopback,
         "env": extra_env,
         "settings_file": settings_file,
@@ -219,6 +237,100 @@ def resolve_provider(config: dict, name: str = "default") -> dict:
         "override_settings": override_settings,
         "token_from_env": token_from_env,
     }
+
+
+def probe_model(base_url: str, auth_token: str, model: str,
+                timeout: float = DEFAULT_MODEL_PROBE_TIMEOUT_SECONDS) -> tuple:
+    """用极小请求探测指定模型当前是否可快速响应（未排队/未限流）。"""
+    import time
+    import urllib.error
+    import urllib.request
+
+    endpoint = base_url.rstrip("/")
+    if not endpoint.endswith("/v1/messages"):
+        endpoint = endpoint + "/v1/messages"
+    body = json.dumps({
+        "model": model,
+        "max_tokens": 1,
+        "messages": [{"role": "user", "content": "OK"}],
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {auth_token}",
+            "x-api-key": auth_token,
+            "anthropic-version": "2023-06-01",
+        },
+        method="POST",
+    )
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            elapsed = time.monotonic() - started
+            if resp.status != 200:
+                return False, f"HTTP {resp.status}"
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError:
+                return False, "invalid JSON"
+            if isinstance(data, dict) and data.get("type") == "error":
+                return False, "API error"
+            return True, f"{elapsed:.1f}s"
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return False, f"HTTP {code}"
+    except Exception as exc:
+        reason = redact(str(exc), [auth_token]).strip()
+        if "timed out" in reason.lower():
+            return False, f"timeout>{timeout:g}s"
+        return False, (reason[:60] or exc.__class__.__name__)
+
+
+def select_provider_model(provider: dict,
+                          cli_model: str | None = None,
+                          probe_fn=None) -> tuple:
+    """按 CLI --model 或 provider.model_priority 选出首个可用且不排队的模型。"""
+    if cli_model is not None:
+        cleaned = cli_model.strip()
+        if not cleaned or any(ch in cleaned for ch in "\r\n\x00"):
+            raise DispatchError(f"无效的 --model：{cli_model!r}")
+        return dict(provider, model=cleaned), []
+
+    candidates = list(provider.get("model_priority") or [])
+    if not candidates:
+        return dict(provider), []
+
+    fn = probe_fn or probe_model
+    timeout = provider.get("model_probe_timeout_seconds", DEFAULT_MODEL_PROBE_TIMEOUT_SECONDS)
+    results = []
+    for candidate in candidates:
+        ok, detail = fn(provider["base_url"], provider["auth_token"], candidate, timeout)
+        results.append((candidate, bool(ok), detail))
+        if ok:
+            return dict(provider, model=candidate), results
+
+    fallback = provider.get("model") or candidates[0]
+    return dict(provider, model=fallback), results
+
+
+def _format_probe_summary(selected_model: str, results: list) -> str:
+    if not results:
+        return ""
+    matched = [item for item in results if item[1]]
+    skipped = [f"{m}={detail}" for m, ok, detail in results if not ok]
+    if matched:
+        winner, _, elapsed = matched[0]
+        if skipped:
+            return f"cc-dispatch: 已选模型 {winner}（{elapsed}；跳过：{', '.join(skipped)}）"
+        return f"cc-dispatch: 已选模型 {winner}（{elapsed}）"
+    return f"cc-dispatch: 所有候选模型探测失败（{', '.join(skipped)}），回退使用 {selected_model}"
 
 
 def _safe_provider_slug(name: str) -> str:
@@ -229,7 +341,8 @@ def _safe_provider_slug(name: str) -> str:
 def materialize_provider_settings(provider: dict, state_dir: str | None = None) -> str | None:
     """生成或返回持久化 --settings 文件，覆盖 ~/.claude/settings.json 的 env/model。
 
-    通过 0600 文件而非内联 JSON 传参，避免凭据出现在 argv、ps 与 daemon roster 中。
+    通过 0600 文件而非内联 JSON 传参，避免凭据出现在 argv、ps 与 daemon roster 中；
+    文件名带选中模型 slug，避免多并发会话选用不同模型时互相覆盖。
     """
     if provider.get("settings_file"):
         path = os.path.abspath(os.path.expanduser(provider["settings_file"]))
@@ -248,13 +361,16 @@ def materialize_provider_settings(provider: dict, state_dir: str | None = None) 
         env_map["ANTHROPIC_AUTH_TOKEN"] = provider["auth_token"]
     if provider.get("model"):
         env_map["ANTHROPIC_MODEL"] = provider["model"]
-        env_map.setdefault("ANTHROPIC_DEFAULT_MODEL", provider["model"])
-        payload.setdefault("model", provider["model"])
+        env_map["ANTHROPIC_DEFAULT_MODEL"] = provider["model"]
+        payload["model"] = provider["model"]
     payload["env"] = env_map
 
     target_dir = state_dir or os.path.join(claude_home(), "dispatch", "generated")
     os.makedirs(target_dir, mode=0o700, exist_ok=True)
-    target = os.path.join(target_dir, f"{_safe_provider_slug(provider.get('name', 'default'))}.settings.json")
+    slug = _safe_provider_slug(provider.get("name", "default"))
+    if provider.get("model"):
+        slug = f"{slug}--{_safe_provider_slug(provider['model'])}"
+    target = os.path.join(target_dir, f"{slug}.settings.json")
     tmp = f"{target}.{os.getpid()}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -739,6 +855,12 @@ def cmd_start(args) -> int:
     cfg = load_config()
     provider_name = _opt_str(args, "provider", "sub_provider", default="default")
     provider = resolve_provider(cfg, provider_name)
+    provider, probe_results = select_provider_model(
+        provider, cli_model=_opt_str(args, "model", "sub_model")
+    )
+    summary = _format_probe_summary(provider.get("model", ""), probe_results)
+    if summary:
+        print(summary, file=sys.stderr)
     perms = _resolve_cli_permissions(cfg, args)
     settings_path = materialize_provider_settings(provider)
     argv = build_start_argv(
@@ -771,6 +893,12 @@ def cmd_resume(args) -> int:
     cfg = load_config()
     provider_name = _opt_str(args, "provider", "sub_provider", default="default")
     provider = resolve_provider(cfg, provider_name)
+    provider, probe_results = select_provider_model(
+        provider, cli_model=_opt_str(args, "model", "sub_model")
+    )
+    summary = _format_probe_summary(provider.get("model", ""), probe_results)
+    if summary:
+        print(summary, file=sys.stderr)
     perms = _resolve_cli_permissions(cfg, args)
     settings_path = materialize_provider_settings(provider)
     argv = build_resume_argv(
@@ -799,10 +927,16 @@ def cmd_list(args) -> int:
 
 
 def cmd_check(args) -> int:
-    """检查配置是否可用，不启动任何会话。"""
+    """检查配置是否可用，不启动任何会话。加 --probe 可实测模型优先级队列。"""
     cfg = load_config()
     name = _opt_str(args, "provider", "sub_provider", default="default")
     provider = resolve_provider(cfg, name)
+    cli_model = _opt_str(args, "model", "sub_model")
+    probe_results = []
+    if vars(args).get("probe") is True:
+        provider, probe_results = select_provider_model(provider, cli_model=cli_model)
+    elif cli_model:
+        provider = dict(provider, model=cli_model.strip())
     perms = _resolve_cli_permissions(cfg, args)
     ws_label = "write（目标目录内 Write/Edit）" if perms["workspace_write"] else "read-only"
     if perms["permission_mode"] == "bypassPermissions":
@@ -814,15 +948,24 @@ def cmd_check(args) -> int:
             raise DispatchError(f"provider settings_file 不存在：{path}")
         settings_label = path
     elif provider.get("override_settings") or provider.get("settings"):
+        slug = _safe_provider_slug(name)
+        if provider.get("model"):
+            slug = f"{slug}--{_safe_provider_slug(provider['model'])}"
         settings_label = os.path.join(
             claude_home(), "dispatch", "generated",
-            f"{_safe_provider_slug(name)}.settings.json（启动时生成覆盖）",
+            f"{slug}.settings.json（启动时生成覆盖）",
         )
     print(f"provider   : {name}")
     print(f"base_url   : {provider['base_url']}")
     if provider.get("allow_loopback"):
         print("loopback   : allowed（常驻本机桥接服务）")
     print(f"model      : {provider['model'] or '(继承默认)'}")
+    if provider.get("model_priority"):
+        chain = " -> ".join(provider["model_priority"])
+        print(f"priority   : {chain}（单模型探测超时 {provider['model_probe_timeout_seconds']:g}s）")
+    if probe_results:
+        parts = [f"{m}:{'OK ' + d if ok else d}" for m, ok, d in probe_results]
+        print(f"probe      : {' | '.join(parts)} => {provider['model']}")
     print(f"auth_token : {'已配置（%d 字符）' % len(provider['auth_token'])}")
     if settings_label:
         print(f"settings   : {settings_label}")
@@ -846,6 +989,12 @@ def _add_shared_options(parser, *, subcommand: bool = False) -> None:
         dest=f"{prefix}provider",
         default=sup,
         help="使用配置里的哪个 provider（默认 default）",
+    )
+    parser.add_argument(
+        "--model",
+        dest=f"{prefix}model",
+        default=sup,
+        help="显式指定模型 ID（跳过 model_priority 启动探活）",
     )
     parser.add_argument(
         "--permission-mode",
@@ -931,6 +1080,11 @@ def main(argv=None) -> int:
 
     ck = sub.add_parser("check", help="检查配置是否可用")
     _add_shared_options(ck, subcommand=True)
+    ck.add_argument(
+        "--probe",
+        action="store_true",
+        help="按 model_priority 实测候选模型响应速度（发送极小探活请求）",
+    )
     ck.set_defaults(func=cmd_check)
 
     args = p.parse_args(argv)
