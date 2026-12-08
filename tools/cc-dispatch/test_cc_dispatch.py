@@ -286,11 +286,146 @@ class TestCommandBuilding(unittest.TestCase):
                                    permission_mode="bypassPermissions")
         i = argv.index("--permission-mode")
         self.assertEqual(argv[i + 1], "bypassPermissions")
+        self.assertIn("--disallowedTools", argv)
+        self.assertIn("Bash(git push)", argv)
+        self.assertIn("Bash(git push *)", argv)
+        self.assertIn("Bash(rm -rf *)", argv)
+        self.assertEqual(argv[-2:], ["w1", "do it"])
+
+    def test_bypass_rejects_empty_guardrails(self):
+        with self.assertRaises(cd.DispatchError):
+            cd.build_start_argv("/work/a", "w1", "do it", binary="/bin/claude",
+                                permission_mode="bypassPermissions",
+                                disallowed_tools=[])
+
+    def test_bypass_resume_terminates_disallowed_tools_before_prompt(self):
+        argv = cd.build_resume_argv("sid-1", "go", binary="/bin/claude",
+                                    permission_mode="bypassPermissions")
+        self.assertEqual(argv[:4], ["/bin/claude", "--resume", "sid-1", "-p"])
+        self.assertIn("--disallowedTools", argv)
+        self.assertEqual(argv[-2:], ["--", "go"])
+
+    def test_resume_background_uses_bg_flag(self):
+        argv = cd.build_resume_argv("sid-1", "go", binary="/bin/claude",
+                                    permission_mode="bypassPermissions",
+                                    background=True)
+        self.assertEqual(argv[:4], ["/bin/claude", "--bg", "--resume", "sid-1"])
+        self.assertNotIn("-p", argv)
+        self.assertIn("--disallowedTools", argv)
+        self.assertEqual(argv[-2:], ["--", "go"])
+
+    def test_start_guards_dash_prefixed_prompt(self):
+        argv = cd.build_start_argv("/work/a", "w1", "-check this", binary="/bin/claude")
+        self.assertEqual(argv[-3:], ["w1", "--", "-check this"])
+
+    def test_allow_dangerously_skip_flag_passed_only_when_not_bypass(self):
+        argv = cd.build_start_argv("/work/a", "w1", "do it", binary="/bin/claude",
+                                   permission_mode="dontAsk",
+                                   allow_dangerously_skip_permissions=True)
+        self.assertIn("--allow-dangerously-skip-permissions", argv)
+        bypass = cd.build_start_argv("/work/a", "w1", "do it", binary="/bin/claude",
+                                     permission_mode="bypassPermissions",
+                                     allow_dangerously_skip_permissions=True)
+        self.assertNotIn("--allow-dangerously-skip-permissions", bypass)
 
     def test_wrapper_names_recognised(self):
         self.assertTrue(cd.is_wrapper_path("/x/claude-wrapper"))
         self.assertTrue(cd.is_wrapper_path("/x/agent-acp"))
         self.assertFalse(cd.is_wrapper_path("/x/versions/2.0.0"))
+
+
+class TestPermissionPolicy(ConfigTestCase):
+    def test_defaults_to_dont_ask_without_config_fields(self):
+        perms = cd.resolve_permissions({"providers": {}})
+        self.assertEqual(perms["permission_mode"], "dontAsk")
+        self.assertEqual(perms["disallowed_tools"], [])
+        self.assertFalse(perms["allow_dangerously_skip_permissions"])
+
+    def test_config_bypass_injects_default_and_extra_guardrails(self):
+        cfg = {
+            "permission_mode": "bypassPermissions",
+            "extra_disallowed_tools": ["mcp__demo__delete_item", "Bash(git push *)"],
+        }
+        perms = cd.resolve_permissions(cfg)
+        self.assertEqual(perms["permission_mode"], "bypassPermissions")
+        self.assertIn("Bash(git push)", perms["disallowed_tools"])
+        self.assertIn("mcp__demo__delete_item", perms["disallowed_tools"])
+        self.assertEqual(perms["disallowed_tools"].count("Bash(git push *)"), 1)
+
+    def test_cli_permission_mode_overrides_config(self):
+        cfg = {"permission_mode": "bypassPermissions"}
+        perms = cd.resolve_permissions(cfg, cli_mode="dontAsk")
+        self.assertEqual(perms["permission_mode"], "dontAsk")
+        self.assertEqual(perms["disallowed_tools"], [])
+
+    def test_cli_extra_disallowed_tools_appended(self):
+        cfg = {"permission_mode": "bypassPermissions"}
+        perms = cd.resolve_permissions(cfg, cli_disallowed=["Bash(curl *)"])
+        self.assertIn("Bash(curl *)", perms["disallowed_tools"])
+        self.assertIn("Bash(git push *)", perms["disallowed_tools"])
+
+    def test_invalid_config_permission_mode_rejected(self):
+        with self.assertRaises(cd.DispatchError):
+            cd.resolve_permissions({"permission_mode": "unsafe"})
+
+    def test_empty_disallowed_tools_rejected_for_bypass(self):
+        with self.assertRaises(cd.DispatchError):
+            cd.resolve_permissions({"permission_mode": "bypassPermissions",
+                                    "disallowed_tools": []})
+
+    def test_invalid_disallowed_tools_entry_rejected(self):
+        for bad in ("not-a-list", [""], ["   "], ["Bash(a)\nBash(b)"]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(cd.DispatchError):
+                    cd.resolve_permissions({"disallowed_tools": bad})
+
+    def test_invalid_allow_skip_type_rejected(self):
+        with self.assertRaises(cd.DispatchError):
+            cd.resolve_permissions({"allow_dangerously_skip_permissions": "yes"})
+
+
+class TestCliFlagPlacement(ConfigTestCase):
+    def test_start_accepts_permission_mode_after_subcommand(self):
+        cfg_path = self.home.write_config()
+        captured = {}
+
+        def fake_run(argv, cwd, provider):
+            captured["argv"] = argv
+            return 0
+
+        with mock.patch.dict(os.environ, {"CC_DISPATCH_CONFIG": cfg_path}), \
+             mock.patch.object(cd, "resolve_binary", return_value="/bin/claude"), \
+             mock.patch.object(cd, "_run", side_effect=fake_run):
+            rc = cd.main(["start", "--permission-mode", "bypassPermissions",
+                          "--disallowed-tool", "Bash(curl *)",
+                          self._td.name, "w1", "do work"])
+        self.assertEqual(rc, 0)
+        argv = captured["argv"]
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
+        self.assertIn("Bash(curl *)", argv)
+        self.assertIn("Bash(git push *)", argv)
+
+    def test_resume_accepts_bg_and_mode_after_subcommand(self):
+        cfg_path = self.home.write_config()
+        self.home.write_transcript("sid-bg", self._td.name)
+        captured = {}
+
+        def fake_run(argv, cwd, provider):
+            captured["argv"] = argv
+            return 0
+
+        with mock.patch.dict(os.environ, {"CC_DISPATCH_CONFIG": cfg_path}), \
+             mock.patch.object(cd, "projects_root", return_value=self.home.projects), \
+             mock.patch.object(cd, "is_session_running", return_value=False), \
+             mock.patch.object(cd, "resolve_binary", return_value="/bin/claude"), \
+             mock.patch.object(cd, "_run", side_effect=fake_run):
+            rc = cd.main(["resume", "--bg", "--permission-mode", "bypassPermissions",
+                          "sid-bg", self._td.name, "continue"])
+        self.assertEqual(rc, 0)
+        argv = captured["argv"]
+        self.assertEqual(argv[:4], ["/bin/claude", "--bg", "--resume", "sid-bg"])
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
+        self.assertEqual(argv[-2:], ["--", "continue"])
 
 
 if __name__ == "__main__":

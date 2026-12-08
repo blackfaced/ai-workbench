@@ -273,6 +273,33 @@ class InstallationTests(unittest.TestCase):
         self.assertNotIn('bypassPermissions', args)
         self.assertNotIn('test-secret', result.stdout + result.stderr)
 
+    def test_global_start_honors_user_config_bypass_with_guardrails(self):
+        config = self.home / '.claude/dispatch/config.json'
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({
+            'permission_mode': 'bypassPermissions',
+            'extra_disallowed_tools': ['mcp__demo__delete_item'],
+            'providers': {'default': {
+                'base_url': 'https://gateway.example/api',
+                'auth_token': 'test-secret',
+                'model': 'test-model',
+            }},
+        }))
+        self.use_fake_cli()
+        self.assertEqual(self.cli('apply').returncode, 0)
+        checked = self.run_entry('check')
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn('permission : bypassPermissions', checked.stdout)
+        result = self.run_entry('start', str(self.cwd), 'dev-task', 'implement feature')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = result.stdout.splitlines()
+        self.assertEqual(args[args.index('--permission-mode') + 1], 'bypassPermissions')
+        self.assertIn('--disallowedTools', args)
+        self.assertIn('Bash(git push *)', args)
+        self.assertIn('mcp__demo__delete_item', args)
+        self.assertEqual(args[-2:], ['dev-task', 'implement feature'])
+        self.assertNotIn('test-secret', result.stdout + result.stderr)
+
     def test_mutable_ref_and_missing_local_object_are_rejected_without_writes(self):
         for pin in ('main', self.pin[:7], '0' * 40):
             result = self.cli('apply', pin=pin)
