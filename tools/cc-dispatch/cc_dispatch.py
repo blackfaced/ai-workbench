@@ -136,8 +136,21 @@ def _read_config_file(path: str) -> dict:
     return cfg
 
 
+def _validate_env_map(value, field_name: str) -> dict:
+    if not isinstance(value, dict):
+        raise DispatchError(f"{field_name} 必须是键值对象")
+    out = {}
+    for k, v in value.items():
+        if not isinstance(k, str) or not k.strip() or not isinstance(v, str):
+            raise DispatchError(f"{field_name} 的键和值都必须是字符串")
+        if any(ch in k or ch in v for ch in "\r\n\x00"):
+            raise DispatchError(f"{field_name} 包含非法控制字符")
+        out[k] = v
+    return out
+
+
 def resolve_provider(config: dict, name: str = "default") -> dict:
-    """取一个 provider 的三元组，并把 auth_token_env 解析成实际值。"""
+    """取一个 provider 的配置，并把 auth_token_env 解析成实际值。"""
     providers = config.get("providers") or {}
     if name not in providers:
         known = ", ".join(sorted(providers)) or "(空)"
@@ -147,14 +160,18 @@ def resolve_provider(config: dict, name: str = "default") -> dict:
     base = (p.get("base_url") or "").strip()
     if not base:
         raise DispatchError(f"provider {name!r} 缺少 base_url")
-    if _is_loopback(base):
+    allow_loopback = p.get("allow_loopback", False)
+    if not isinstance(allow_loopback, bool):
+        raise DispatchError(f"provider {name!r} 的 allow_loopback 必须是布尔值")
+    if _is_loopback(base) and not allow_loopback:
         raise DispatchError(
             f"provider {name!r} 的 base_url 指向本机端口（{base}）。\n"
             "本机转发代理的端口随其宿主进程退出而失效，不能用于后台会话。\n"
-            "请改成长期可达的网关地址。"
+            "请改成长期可达的网关地址；若指向本机常驻桥接守护进程，请在该 provider 中显式设置 \"allow_loopback\": true。"
         )
 
     token = (p.get("auth_token") or "").strip()
+    token_from_env = False
     if not token:
         env_name = (p.get("auth_token_env") or "").strip()
         if not env_name:
@@ -167,9 +184,92 @@ def resolve_provider(config: dict, name: str = "default") -> dict:
                 f"provider {name!r} 的 auth_token_env={env_name}，"
                 "但该环境变量为空或未设置"
             )
+        token_from_env = True
 
     model = (p.get("model") or "").strip()
-    return {"base_url": base, "auth_token": token, "model": model}
+    extra_env = (
+        _validate_env_map(p["env"], f"provider {name!r} 的 env")
+        if p.get("env") is not None else {}
+    )
+    settings_file = p.get("settings_file")
+    if settings_file is not None:
+        if not isinstance(settings_file, str) or not settings_file.strip():
+            raise DispatchError(f"provider {name!r} 的 settings_file 必须是非空字符串")
+        settings_file = settings_file.strip()
+    settings = p.get("settings")
+    if settings is not None and not isinstance(settings, dict):
+        raise DispatchError(f"provider {name!r} 的 settings 必须是对象")
+    if settings_file and settings is not None:
+        raise DispatchError(f"provider {name!r} 不能同时设置 settings_file 和 settings")
+    override_settings = p.get("override_settings", settings is not None)
+    if not isinstance(override_settings, bool):
+        raise DispatchError(f"provider {name!r} 的 override_settings 必须是布尔值")
+    if settings_file and p.get("override_settings") is True:
+        raise DispatchError(f"provider {name!r} 不能同时设置 settings_file 和 override_settings")
+
+    return {
+        "name": name,
+        "base_url": base,
+        "auth_token": token,
+        "model": model,
+        "allow_loopback": allow_loopback,
+        "env": extra_env,
+        "settings_file": settings_file,
+        "settings": settings,
+        "override_settings": override_settings,
+        "token_from_env": token_from_env,
+    }
+
+
+def _safe_provider_slug(name: str) -> str:
+    slug = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in name).strip("._-")
+    return slug or "default"
+
+
+def materialize_provider_settings(provider: dict, state_dir: str | None = None) -> str | None:
+    """生成或返回持久化 --settings 文件，覆盖 ~/.claude/settings.json 的 env/model。
+
+    通过 0600 文件而非内联 JSON 传参，避免凭据出现在 argv、ps 与 daemon roster 中。
+    """
+    if provider.get("settings_file"):
+        path = os.path.abspath(os.path.expanduser(provider["settings_file"]))
+        if not os.path.isfile(path):
+            raise DispatchError(f"provider settings_file 不存在：{path}")
+        return path
+    if not provider.get("override_settings") and not provider.get("settings"):
+        return None
+
+    payload = json.loads(json.dumps(provider.get("settings") or {}))
+    env_map = dict(payload.get("env") or {})
+    env_map.update(provider.get("env") or {})
+    env_map["ANTHROPIC_BASE_URL"] = provider["base_url"]
+    env_map.setdefault("ANTHROPIC_API_KEY", "")
+    if not provider.get("token_from_env"):
+        env_map["ANTHROPIC_AUTH_TOKEN"] = provider["auth_token"]
+    if provider.get("model"):
+        env_map["ANTHROPIC_MODEL"] = provider["model"]
+        env_map.setdefault("ANTHROPIC_DEFAULT_MODEL", provider["model"])
+        payload.setdefault("model", provider["model"])
+    payload["env"] = env_map
+
+    target_dir = state_dir or os.path.join(claude_home(), "dispatch", "generated")
+    os.makedirs(target_dir, mode=0o700, exist_ok=True)
+    target = os.path.join(target_dir, f"{_safe_provider_slug(provider.get('name', 'default'))}.settings.json")
+    tmp = f"{target}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return target
 
 
 _LOOPBACK_HOSTS = (
@@ -231,6 +331,18 @@ def _dedupe(items) -> list:
     return out
 
 
+def workspace_write_rules(directory: str) -> list:
+    """为目标目录生成路径限定的 Write/Edit 白名单规则（供 dontAsk 下安全写入）。"""
+    expanded = os.path.abspath(os.path.expanduser(directory)).rstrip("/")
+    resolved = _norm(directory)
+    if not resolved or not expanded:
+        raise DispatchError("workspace_write 不能对根目录 '/' 启用")
+    rules = [f"Write(/{resolved}/**)", f"Edit(/{resolved}/**)"]
+    if expanded != resolved:
+        rules.extend([f"Write(/{expanded}/**)", f"Edit(/{expanded}/**)"])
+    return rules
+
+
 def _effective_disallowed_tools(mode: str, disallowed_tools) -> list:
     if disallowed_tools is None:
         rules = list(DEFAULT_BYPASS_DISALLOWED_TOOLS) if mode == "bypassPermissions" else []
@@ -246,8 +358,11 @@ def _effective_disallowed_tools(mode: str, disallowed_tools) -> list:
 def resolve_permissions(config: dict,
                         cli_mode: str | None = None,
                         cli_disallowed: list | None = None,
-                        cli_allow_skip: bool | None = None) -> dict:
-    """解析权限模式与硬护栏。优先级：CLI 参数 > 配置文件 > 内置兜底。"""
+                        cli_allow_skip: bool | None = None,
+                        cli_workspace_write: bool | None = None,
+                        cli_read_only: bool = False,
+                        cli_allowed: list | None = None) -> dict:
+    """解析权限模式、目标目录写白名单与硬护栏。优先级：CLI 参数 > 配置文件 > 内置兜底。"""
     cfg_mode = config.get("permission_mode")
     if cfg_mode is not None:
         if not isinstance(cfg_mode, str) or cfg_mode not in PERMISSION_MODES:
@@ -260,11 +375,52 @@ def resolve_permissions(config: dict,
             f"无效的 --permission-mode：{cli_mode!r}；"
             f"可选：{', '.join(PERMISSION_MODES)}"
         )
-    mode = cli_mode or cfg_mode or DEFAULT_PERMISSION_MODE
+    if cli_read_only:
+        if cli_workspace_write is True:
+            raise DispatchError("--read-only 不能与 --workspace-write 同时使用")
+        if cli_mode is not None and cli_mode != "dontAsk":
+            raise DispatchError("--read-only 只能配合 dontAsk，不能与非 dontAsk 的 --permission-mode 同时使用")
+
+    mode = "dontAsk" if cli_read_only else (cli_mode or cfg_mode or DEFAULT_PERMISSION_MODE)
+
+    cfg_ws_write = config.get("workspace_write", False)
+    if not isinstance(cfg_ws_write, bool):
+        raise DispatchError("配置里的 workspace_write 必须是布尔值")
+    if cli_read_only or mode == "bypassPermissions":
+        workspace_write = False
+    elif cli_workspace_write is not None:
+        workspace_write = cli_workspace_write
+    else:
+        workspace_write = cfg_ws_write
+
+    cfg_allowed = config.get("allowed_tools")
+    cfg_extra_allowed = config.get("extra_allowed_tools")
+    allowed_base = (
+        _validate_tool_rules(cfg_allowed, "allowed_tools")
+        if cfg_allowed is not None else []
+    )
+    allowed_extra = (
+        _validate_tool_rules(cfg_extra_allowed, "extra_allowed_tools")
+        if cfg_extra_allowed is not None else []
+    )
+    allowed_cli = (
+        _validate_tool_rules(cli_allowed, "--allowed-tool")
+        if cli_allowed else []
+    )
+    allowed = (
+        [] if mode == "bypassPermissions"
+        else _dedupe(allowed_base + allowed_extra + allowed_cli)
+    )
+
+    cfg_guardrails = config.get("guardrails")
+    if cfg_guardrails is not None and not isinstance(cfg_guardrails, bool):
+        raise DispatchError("配置里的 guardrails 必须是布尔值")
 
     if "disallowed_tools" in config and config["disallowed_tools"] is not None:
         base_rules = _validate_tool_rules(config["disallowed_tools"], "disallowed_tools")
-    elif mode == "bypassPermissions":
+    elif (mode == "bypassPermissions" or workspace_write
+          or cfg_guardrails is True
+          or (cfg_guardrails is None and cfg_ws_write)):
         base_rules = list(DEFAULT_BYPASS_DISALLOWED_TOOLS)
     else:
         base_rules = []
@@ -287,6 +443,8 @@ def resolve_permissions(config: dict,
 
     return {
         "permission_mode": mode,
+        "workspace_write": workspace_write,
+        "allowed_tools": allowed,
         "disallowed_tools": disallowed,
         "allow_dangerously_skip_permissions": allow_skip,
     }
@@ -413,12 +571,23 @@ def build_start_argv(directory: str, name: str, prompt: str,
                      binary: str | None = None,
                      permission_mode: str | None = None,
                      disallowed_tools: list | tuple | None = None,
-                     allow_dangerously_skip_permissions: bool = False) -> list:
+                     allow_dangerously_skip_permissions: bool = False,
+                     allowed_tools: list | tuple | None = None,
+                     settings_path: str | None = None) -> list:
     mode = permission_mode or DEFAULT_PERMISSION_MODE
+    allowed = (
+        [] if (allowed_tools is None or mode == "bypassPermissions")
+        else _dedupe(_validate_tool_rules(allowed_tools, "allowed_tools"))
+    )
     disallowed = _effective_disallowed_tools(mode, disallowed_tools)
-    argv = [binary or resolve_binary(), "--bg", "--permission-mode", mode]
+    argv = [binary or resolve_binary(), "--bg"]
+    if settings_path:
+        argv.extend(["--settings", settings_path])
+    argv.extend(["--permission-mode", mode])
     if allow_dangerously_skip_permissions and mode != "bypassPermissions":
         argv.append("--allow-dangerously-skip-permissions")
+    if allowed:
+        argv.extend(["--allowedTools", *allowed])
     if disallowed:
         argv.extend(["--disallowedTools", *disallowed])
     argv.extend(["-n", name])
@@ -433,20 +602,29 @@ def build_resume_argv(session_id: str, prompt: str,
                       permission_mode: str | None = None,
                       disallowed_tools: list | tuple | None = None,
                       allow_dangerously_skip_permissions: bool = False,
-                      background: bool = False) -> list:
+                      background: bool = False,
+                      allowed_tools: list | tuple | None = None,
+                      settings_path: str | None = None) -> list:
     mode = permission_mode or DEFAULT_PERMISSION_MODE
+    allowed = (
+        [] if (allowed_tools is None or mode == "bypassPermissions")
+        else _dedupe(_validate_tool_rules(allowed_tools, "allowed_tools"))
+    )
     disallowed = _effective_disallowed_tools(mode, disallowed_tools)
     if background:
-        argv = [binary or resolve_binary(), "--bg", "--resume", session_id,
-                "--permission-mode", mode]
+        argv = [binary or resolve_binary(), "--bg", "--resume", session_id]
     else:
-        argv = [binary or resolve_binary(), "--resume", session_id, "-p",
-                "--permission-mode", mode]
+        argv = [binary or resolve_binary(), "--resume", session_id, "-p"]
+    if settings_path:
+        argv.extend(["--settings", settings_path])
+    argv.extend(["--permission-mode", mode])
     if allow_dangerously_skip_permissions and mode != "bypassPermissions":
         argv.append("--allow-dangerously-skip-permissions")
+    if allowed:
+        argv.extend(["--allowedTools", *allowed])
     if disallowed:
-        argv.extend(["--disallowedTools", *disallowed, "--"])
-    elif prompt.startswith("-"):
+        argv.extend(["--disallowedTools", *disallowed])
+    if allowed or disallowed or prompt.startswith("-"):
         argv.append("--")
     argv.append(prompt)
     return argv
@@ -478,6 +656,7 @@ def is_session_running(session_id: str) -> bool:
 
 def _run(argv: list, cwd: str, provider: dict) -> int:
     env = clean_env(dict(os.environ))
+    env.update(provider.get("env") or {})
     env["ANTHROPIC_BASE_URL"] = provider["base_url"]
     env["ANTHROPIC_AUTH_TOKEN"] = provider["auth_token"]
     if provider.get("model"):
@@ -522,12 +701,17 @@ def _opt_bool(args, primary: str, secondary: str) -> bool:
     return vals.get(primary) is True or vals.get(secondary) is True
 
 
-def cmd_start(args) -> int:
-    validate_start_args(args.directory, args.name, args.prompt)
-    cfg = load_config()
-    provider_name = _opt_str(args, "provider", "sub_provider", default="default")
-    provider = resolve_provider(cfg, provider_name)
-    perms = resolve_permissions(
+def _opt_tribool(args, primary: str, secondary: str) -> bool | None:
+    vals = vars(args)
+    for key in (secondary, primary):
+        val = vals.get(key)
+        if isinstance(val, bool):
+            return val
+    return None
+
+
+def _resolve_cli_permissions(cfg: dict, args) -> dict:
+    return resolve_permissions(
         cfg,
         cli_mode=_opt_str(args, "permission_mode", "sub_permission_mode"),
         cli_disallowed=_opt_list(args, "disallowed_tools", "sub_disallowed_tools") or None,
@@ -536,7 +720,27 @@ def cmd_start(args) -> int:
             "allow_dangerously_skip_permissions",
             "sub_allow_dangerously_skip_permissions",
         ),
+        cli_workspace_write=_opt_tribool(args, "workspace_write", "sub_workspace_write"),
+        cli_read_only=_opt_bool(args, "read_only", "sub_read_only"),
+        cli_allowed=_opt_list(args, "allowed_tools", "sub_allowed_tools") or None,
     )
+
+
+def _target_allowed_tools(perms: dict, directory: str) -> list:
+    rules = []
+    if perms["workspace_write"]:
+        rules.extend(workspace_write_rules(directory))
+    rules.extend(perms["allowed_tools"])
+    return _dedupe(rules)
+
+
+def cmd_start(args) -> int:
+    validate_start_args(args.directory, args.name, args.prompt)
+    cfg = load_config()
+    provider_name = _opt_str(args, "provider", "sub_provider", default="default")
+    provider = resolve_provider(cfg, provider_name)
+    perms = _resolve_cli_permissions(cfg, args)
+    settings_path = materialize_provider_settings(provider)
     argv = build_start_argv(
         args.directory,
         args.name,
@@ -544,6 +748,8 @@ def cmd_start(args) -> int:
         permission_mode=perms["permission_mode"],
         disallowed_tools=perms["disallowed_tools"],
         allow_dangerously_skip_permissions=perms["allow_dangerously_skip_permissions"],
+        allowed_tools=_target_allowed_tools(perms, args.directory),
+        settings_path=settings_path,
     )
     return _run(argv, os.path.expanduser(args.directory), provider)
 
@@ -565,16 +771,8 @@ def cmd_resume(args) -> int:
     cfg = load_config()
     provider_name = _opt_str(args, "provider", "sub_provider", default="default")
     provider = resolve_provider(cfg, provider_name)
-    perms = resolve_permissions(
-        cfg,
-        cli_mode=_opt_str(args, "permission_mode", "sub_permission_mode"),
-        cli_disallowed=_opt_list(args, "disallowed_tools", "sub_disallowed_tools") or None,
-        cli_allow_skip=_opt_bool(
-            args,
-            "allow_dangerously_skip_permissions",
-            "sub_allow_dangerously_skip_permissions",
-        ),
-    )
+    perms = _resolve_cli_permissions(cfg, args)
+    settings_path = materialize_provider_settings(provider)
     argv = build_resume_argv(
         args.session_id,
         args.prompt,
@@ -582,6 +780,8 @@ def cmd_resume(args) -> int:
         disallowed_tools=perms["disallowed_tools"],
         allow_dangerously_skip_permissions=perms["allow_dangerously_skip_permissions"],
         background=vars(args).get("bg") is True,
+        allowed_tools=_target_allowed_tools(perms, args.directory),
+        settings_path=settings_path,
     )
     return _run(argv, os.path.expanduser(args.directory), provider)
 
@@ -603,21 +803,33 @@ def cmd_check(args) -> int:
     cfg = load_config()
     name = _opt_str(args, "provider", "sub_provider", default="default")
     provider = resolve_provider(cfg, name)
-    perms = resolve_permissions(
-        cfg,
-        cli_mode=_opt_str(args, "permission_mode", "sub_permission_mode"),
-        cli_disallowed=_opt_list(args, "disallowed_tools", "sub_disallowed_tools") or None,
-        cli_allow_skip=_opt_bool(
-            args,
-            "allow_dangerously_skip_permissions",
-            "sub_allow_dangerously_skip_permissions",
-        ),
-    )
+    perms = _resolve_cli_permissions(cfg, args)
+    ws_label = "write（目标目录内 Write/Edit）" if perms["workspace_write"] else "read-only"
+    if perms["permission_mode"] == "bypassPermissions":
+        ws_label = "bypassPermissions（全工具放行，受护栏约束）"
+    settings_label = None
+    if provider.get("settings_file"):
+        path = os.path.abspath(os.path.expanduser(provider["settings_file"]))
+        if not os.path.isfile(path):
+            raise DispatchError(f"provider settings_file 不存在：{path}")
+        settings_label = path
+    elif provider.get("override_settings") or provider.get("settings"):
+        settings_label = os.path.join(
+            claude_home(), "dispatch", "generated",
+            f"{_safe_provider_slug(name)}.settings.json（启动时生成覆盖）",
+        )
     print(f"provider   : {name}")
     print(f"base_url   : {provider['base_url']}")
+    if provider.get("allow_loopback"):
+        print("loopback   : allowed（常驻本机桥接服务）")
     print(f"model      : {provider['model'] or '(继承默认)'}")
     print(f"auth_token : {'已配置（%d 字符）' % len(provider['auth_token'])}")
+    if settings_label:
+        print(f"settings   : {settings_label}")
     print(f"permission : {perms['permission_mode']}")
+    print(f"workspace  : {ws_label}")
+    if perms["allowed_tools"]:
+        print(f"allowed    : {len(perms['allowed_tools'])} 条 extra allowed_tools")
     print(f"guardrails : {len(perms['disallowed_tools'])} 条 disallowed_tools")
     print(f"binary     : {resolve_binary()}")
     return 0
@@ -641,6 +853,35 @@ def _add_shared_options(parser, *, subcommand: bool = False) -> None:
         default=sup,
         choices=list(PERMISSION_MODES),
         help="后台会话的权限模式（未配置时默认 dontAsk；bypassPermissions 会强制挂载 --disallowedTools 硬护栏）",
+    )
+    ws_group = parser.add_mutually_exclusive_group()
+    ws_group.add_argument(
+        "--workspace-write",
+        dest=f"{prefix}workspace_write",
+        action="store_true",
+        default=sup,
+        help="在 dontAsk 下为目标工作目录放行路径限定的 Write/Edit（同属 prompting 档，无跨会话弹窗）",
+    )
+    ws_group.add_argument(
+        "--no-workspace-write",
+        dest=f"{prefix}workspace_write",
+        action="store_false",
+        default=sup,
+        help="关闭目标工作目录的 Write/Edit 放行",
+    )
+    parser.add_argument(
+        "--read-only",
+        dest=f"{prefix}read_only",
+        action="store_true",
+        default=sup,
+        help="纯只读派发（强制 dontAsk 且不放行目标目录 Write/Edit）",
+    )
+    parser.add_argument(
+        "--allowed-tool",
+        dest=f"{prefix}allowed_tools",
+        action="append",
+        default=sup,
+        help="追加一条允许工具/命令规则（可重复传参，透传给 --allowedTools）",
     )
     parser.add_argument(
         "--disallowed-tool",

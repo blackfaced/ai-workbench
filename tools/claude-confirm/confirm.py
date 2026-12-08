@@ -14,18 +14,82 @@ import tempfile
 import time
 
 
-def test_invocation(args):
-    if args and re.fullmatch(r'PYTHONPATH=[A-Za-z0-9_./:-]+', args[0]):
+UNSAFE_ENV_KEYS = {
+    'PATH', 'HOME', 'SHELL', 'IFS', 'ENV', 'BASH_ENV', 'TMPDIR', 'CDPATH',
+    'PYTHONSTARTUP', 'PYTHONHOME', 'PYTHONEXECUTABLE', 'PYTHONUSERBASE',
+    'PYTHONINSPECT', 'PYTHONWARNINGS',
+    'NODE_OPTIONS', 'NODE_PATH', 'PERL5OPT', 'PERL5LIB', 'RUBYOPT', 'RUBYLIB',
+    'EDITOR', 'VISUAL', 'PAGER', 'GIT_PAGER', 'GIT_EDITOR', 'GIT_SSH',
+    'GIT_SSH_COMMAND', 'GIT_EXEC_PATH', 'GIT_DIR', 'GIT_WORK_TREE',
+    'GIT_INDEX_FILE', 'GIT_TEMPLATE_DIR', 'KUBECONFIG', 'DOCKER_HOST',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+    'RIPGREP_CONFIG_PATH',
+}
+UNSAFE_ENV_PREFIXES = (
+    'LD_', 'DYLD_', 'GIT_CONFIG', 'ANTHROPIC_', 'OPENAI_', 'AWS_', 'GOOGLE_', 'CLAUDE_',
+)
+
+
+def safe_test_env(token):
+    if '=' not in token:
+        return False
+    key, value = token.split('=', 1)
+    if not re.fullmatch(r'[A-Z][A-Z0-9_]*', key):
+        return False
+    if key in UNSAFE_ENV_KEYS or key.startswith(UNSAFE_ENV_PREFIXES):
+        return False
+    return re.fullmatch(r'(?:\$PWD(?:/[A-Za-z0-9_./:@%+=,-]*)?|[A-Za-z0-9_./:@%+=,-]*)', value) is not None
+
+
+def strip_env_and_timeout(args):
+    """Strip safe non-loader env assignments and an optional numeric timeout wrapper."""
+    while args and safe_test_env(args[0]):
         args = args[1:]
+    if args and os.path.basename(args[0]) in {'timeout', 'gtimeout'} and re.fullmatch(r'[A-Za-z0-9_./-]+', args[0]):
+        rest = args[1:]
+        i = 0
+        while i < len(rest) and rest[i].startswith('-'):
+            if rest[i] in {'--preserve-status', '--foreground', '-v', '--verbose'}:
+                i += 1
+            elif rest[i] in {'-k', '-s', '--kill-after', '--signal'} and i + 1 < len(rest):
+                i += 2
+            elif re.fullmatch(r'--(?:kill-after|signal)=[A-Za-z0-9_.]+', rest[i]):
+                i += 1
+            else:
+                return []
+        if i + 1 >= len(rest) or not re.fullmatch(r'\d+(?:\.\d+)?[smhd]?', rest[i]):
+            return []
+        args = rest[i + 1:]
     if args[:2] == ['uv', 'run']:
         args = args[2:]
         while args and args[0] in {'--offline', '--no-sync', '--frozen', '--no-env-file'}:
             args = args[1:]
+    return args
+
+
+def test_invocation(args):
+    args = strip_env_and_timeout(args)
     if not args or not re.fullmatch(r'[A-Za-z0-9_./ -]+', args[0]):
         return False
     program = os.path.basename(args[0])
-    if program == 'pytest':
+    if program in {'pytest', 'vitest', 'jest'}:
         return True
+    if program == 'go':
+        return (args[1:2] == ['test']
+                and not any(a == '-exec' or a.startswith('-exec=') for a in args[2:]))
+    if program == 'cargo':
+        return args[1:2] == ['test']
+    if program in {'npm', 'pnpm', 'yarn'}:
+        if args[1:2] == ['test']:
+            return True
+        return program in {'npm', 'pnpm'} and args[1:3] == ['run', 'test']
+    if program in {'mvn', 'mvnw'}:
+        goals = [a for a in args[1:] if not a.startswith('-')]
+        return (bool(goals) and all(g in {'test', 'test-compile', 'compile'} for g in goals)
+                and not any(a.startswith('-Dexec.') for a in args[1:]))
+    if program in {'gradle', 'gradlew'}:
+        tasks = [a for a in args[1:] if not a.startswith('-')]
+        return bool(tasks) and all(t in {'test', 'check', 'compileJava', 'compileTestJava'} for t in tasks)
     if not re.fullmatch(r'python(?:\d+(?:\.\d+)*)?', program):
         return False
     operands = args[1:]
@@ -38,7 +102,83 @@ def test_invocation(args):
     return (bool(operands) and not operands[0].startswith('-')
             and re.fullmatch(r'test_[^/]*\.py', os.path.basename(operands[0])) is not None)
 
-SHELL_PART = re.compile(r"""'[^']*'|"[^"\\$`]*"|&&|[a-zA-Z0-9@%_+=:,./~*?\[\] \t-]+""")
+
+def static_check_command(args):
+    """Recognize read-only syntax checks, linters, typecheckers and version/package queries."""
+    args = strip_env_and_timeout(args)
+    if not args or not re.fullmatch(r'[A-Za-z0-9_./ -]+', args[0]):
+        return False
+    program = os.path.basename(args[0])
+    rest = args[1:]
+
+    def _ruff_check(subargs):
+        if subargs in (['--version'], ['-V'], ['--help'], ['-h']):
+            return True
+        if subargs[:1] == ['check']:
+            if subargs[1:] in (['--help'], ['-h']):
+                return True
+            forbidden = {'--fix', '--fix-only', '--unsafe-fixes', '--add-noqa',
+                         '--output-file', '-o', '--watch', '-w'}
+            return not any(a.split('=', 1)[0] in forbidden for a in subargs[1:])
+        if subargs[:1] == ['format']:
+            flags = {a.split('=', 1)[0] for a in subargs[1:]}
+            return (bool(flags & {'--check', '--diff'})
+                    and not (flags & {'--output-file', '-o'}))
+        return False
+
+    def _pip_read(subargs):
+        if subargs[:1] == ['show']:
+            return len(subargs) >= 2 and not any(a.startswith('-') and a not in {'-f', '--files', '-v', '--verbose', '-q', '--quiet'} for a in subargs[1:])
+        if subargs[:1] == ['list']:
+            return not any(a.startswith('-') and a.split('=', 1)[0] not in {'-o', '--outdated', '-u', '--uptodate', '-e', '--editable', '-l', '--local', '--user', '--format', '-v', '--verbose', '-q', '--quiet', '--not-required'} for a in subargs[1:])
+        return False
+
+    if program == 'ruff':
+        return _ruff_check(rest)
+    if program in {'pip', 'pip3'}:
+        return _pip_read(rest)
+    if program in {'flake8', 'pyright'}:
+        return not any(a.split('=', 1)[0] in {'--output-file', '-o'} for a in rest)
+    if program == 'mypy':
+        return not any(a.split('=', 1)[0].endswith('-report') or a.split('=', 1)[0] == '--junit-xml' for a in rest)
+    if program == 'tsc':
+        flags = {a.split('=', 1)[0] for a in rest}
+        return '--noEmit' in flags and not (flags & {'--outFile', '--outDir', '--declaration', '--emitDeclarationOnly'})
+    if program == 'go':
+        if rest == ['version']:
+            return True
+        return rest[:1] == ['vet'] and not any(a == '-vettool' or a.startswith('-vettool=') for a in rest[1:])
+    if program == 'cargo':
+        if rest in (['--version'], ['-V']):
+            return True
+        if rest[:1] in (['check'], ['clippy']):
+            return not any(a.split('=', 1)[0] == '--fix' for a in rest[1:])
+        return False
+    if program in {'node', 'nodejs', 'java', 'javac', 'mvn', 'rustc', 'pytest', 'uv'}:
+        return rest in (['-v'], ['-V'], ['--version'], ['-version'])
+    if re.fullmatch(r'python(?:\d+(?:\.\d+)*)?', program):
+        if rest in (['-V'], ['--version']):
+            return True
+        operands = rest
+        while operands and operands[0] in {'-B', '-u', '-I', '-O', '-OO'}:
+            operands = operands[1:]
+        if operands[:1] != ['-m'] or len(operands) < 2:
+            return False
+        mod, mod_args = operands[1], operands[2:]
+        if mod == 'py_compile':
+            return bool(mod_args) and not any(a.startswith('-') and a != '-q' for a in mod_args)
+        if mod == 'ruff':
+            return _ruff_check(mod_args)
+        if mod == 'pip':
+            return _pip_read(mod_args)
+        if mod == 'flake8':
+            return not any(a.split('=', 1)[0] in {'--output-file', '-o'} for a in mod_args)
+        if mod == 'mypy':
+            return not any(a.split('=', 1)[0].endswith('-report') or a.split('=', 1)[0] == '--junit-xml' for a in mod_args)
+    return False
+
+
+SHELL_PART = re.compile(r"""'[^']*'|"[^"\\$`]*"|&&|\$PWD(?![A-Za-z0-9_])|[a-zA-Z0-9@%_+=:,./~*?\[\] \t-]+|[^\x00-\x7f\s]+""")
 
 def is_test_command(command):
     if not isinstance(command, str) or re.search(r'[\r\n\x00]', command):
@@ -70,11 +210,14 @@ ASK_PROGRAMS = {
     'unlink', 'uv', 'watch', 'wget', 'xargs', 'yarn', 'zsh',
 }
 
-WORD = re.compile(r'''(?:'[^']*'|"(?:[^"\\$`]|\\[^\r\n$`])*"|\\[()!]|[A-Za-z0-9_@%+=:,./~^!*?\[\]-])+''')
+WORD = re.compile(r'''(?:'[^']*'|"(?:[^"\\$`]|\\[^\r\n$`])*"|\\[()!]|\$PWD(?![A-Za-z0-9_])|[A-Za-z0-9_@%+=:,./~^!*?\[\]-]|[^\x00-\x7f\s])+''')
 READ_REDIRECTIONS = ('2>&1', '2>/dev/null')
-READ_PROGRAMS = {'cat', 'cd', 'cut', 'echo', 'egrep', 'fgrep', 'find', 'grep', 'head',
-                 'jq', 'ls', 'nl', 'printf', 'pwd', 'rg', 'sed', 'sort', 'tail', 'tr',
-                 'true', 'uniq', 'wc'}
+READ_PROGRAMS = {'basename', 'cat', 'cd', 'cksum', 'cmp', 'comm', 'cut', 'date',
+                 'df', 'diff', 'dirname', 'du', 'echo', 'egrep', 'fgrep', 'file',
+                 'find', 'grep', 'head', 'hostname', 'id', 'jq', 'ls', 'md5',
+                 'md5sum', 'nl', 'printf', 'pwd', 'readlink', 'realpath', 'rg',
+                 'sed', 'sha256sum', 'shasum', 'sort', 'stat', 'tail', 'tr',
+                 'true', 'uname', 'uniq', 'wc', 'which', 'whoami'}
 
 def program_name(value):
     if '/' not in value:
@@ -238,7 +381,8 @@ def read_options(args, flags='', long_flags=(), values=None):
 
 GIT_INSPECTIONS = {'status', 'diff', 'log', 'show', 'ls-files', 'ls-tree',
                    'rev-parse', 'rev-list', 'show-ref', 'merge-base', 'describe', 'shortlog',
-                   'grep', 'diff-tree', 'blame', 'cat-file', 'branch', 'tag', 'remote', 'worktree'}
+                   'grep', 'diff-tree', 'blame', 'cat-file', 'branch', 'tag', 'remote', 'worktree',
+                   'check-ignore', 'ls-remote'}
 GIT_READ_FLAGS = ['--no-pager', '--no-optional-locks']
 GIT_GUARDS = GIT_READ_FLAGS + ['-c', 'core.fsmonitor=false',
               '-c', 'log.showSignature=false', '-c', 'format.pretty=medium',
@@ -312,6 +456,11 @@ def git_inspection(args):
             operands = read_options(rest[1:], long_flags={'--all', '--push'})
             return operands is not None and len(operands) == 1
         return read_options(rest, 'v', {'--verbose'}) == []
+    if action == 'check-ignore':
+        return read_options(rest, 'vqnz', {'--verbose', '--quiet', '--non-matching', '--no-index'}) is not None
+    if action == 'ls-remote':
+        return read_options(rest, 'htq', {'--heads', '--tags', '--refs', '--quiet',
+            '--exit-code', '--symref', '--get-url'}, {'--sort': anything}) is not None
     if action == 'cat-file':
         return read_options(rest, 'pets', {'--batch', '--batch-check', '--buffer', '--unordered', '--allow-unknown-type'},
             {'--batch': anything, '--batch-check': anything}) is not None
@@ -489,6 +638,46 @@ def read_file_command(args):
         if not rest or not re.fullmatch(r'\s*(?:\d+|\$)(?:,(?:\d+|\$))?p\s*', rest[0]):
             return False
         return read_options(rest[1:]) is not None
+    if name == 'which':
+        return read_options(rest, 'as') is not None
+    if name == 'command':
+        return len(rest) >= 2 and rest[0] in {'-v', '-V'} and all(not a.startswith('-') for a in rest[1:])
+    if name == 'env':
+        return rest == []
+    if name in {'whoami', 'hostname'}:
+        return read_options(rest, 'fs' if name == 'hostname' else '') == []
+    if name == 'uname':
+        return read_options(rest, 'amnrsvp') == []
+    if name == 'id':
+        operands = read_options(rest, 'ugGnrp')
+        return operands is not None and len(operands) <= 1
+    if name == 'date':
+        # Read-only date formatting; never allow setting the system clock (-s/--set).
+        if any(a.split('=', 1)[0] in {'-s', '--set'} for a in rest):
+            return False
+        return read_options(rest, 'uRjI', {'--utc', '--universal', '--iso-8601', '--rfc-email'},
+                            {'-r': anything, '-f': anything, '-d': anything, '--date': anything,
+                             '--reference': anything, '--iso-8601': anything}) is not None
+    if name in {'shasum', 'sha256sum', 'md5', 'md5sum', 'cksum'}:
+        flags = {'shasum': 'btcqswU0', 'sha256sum': 'btcw', 'md5': 'pqr', 'md5sum': 'btcw', 'cksum': ''}[name]
+        long_flags = {'--binary', '--text', '--check', '--status', '--quiet', '--strict', '--warn'}
+        values = {'-a': anything, '--algorithm': anything} if name == 'shasum' else {}
+        return read_options(rest, flags, long_flags, values) is not None
+    if name in {'realpath', 'readlink', 'dirname', 'basename', 'file', 'stat', 'du', 'df', 'comm', 'diff', 'cmp'}:
+        spec = {
+            'realpath': ('eqmsz', {'--canonicalize-existing', '--canonicalize-missing', '--no-symlinks', '--quiet'}, {'--relative-to': anything, '--relative-base': anything}),
+            'readlink': ('fnemqs', {'--canonicalize', '--canonicalize-existing', '--canonicalize-missing', '--no-newline', '--quiet'}, {}),
+            'dirname': ('z', {'--zero'}, {}),
+            'basename': ('az', {'--multiple', '--zero'}, {'-s': anything, '--suffix': anything}),
+            'file': ('bhiILsz', {'--brief', '--mime', '--mime-type', '--mime-encoding', '--dereference'}, {}),
+            'stat': ('Lrtxs', {'--dereference', '--terse'}, {'-f': anything, '-c': anything, '--format': anything, '--printf': anything}),
+            'du': ('achkmsxL', {'--all', '--summarize', '--human-readable', '--total', '--one-file-system'}, {'-d': count, '--max-depth': count}),
+            'df': ('ahikmPT', {'--all', '--human-readable', '--inodes', '--portability', '--print-type'}, {}),
+            'comm': ('123i', {'--check-order', '--nocheck-order', '--total'}, {}),
+            'diff': ('uUrcqNbBwiEZp', {'--unified', '--recursive', '--brief', '--ignore-all-space', '--ignore-space-change', '--ignore-blank-lines', '--no-dereference', '--side-by-side'}, {'-U': count, '--unified': count, '-x': anything, '--exclude': anything}),
+            'cmp': ('ls', {'--silent', '--quiet', '--verbose'}, {}),
+        }[name]
+        return read_options(rest, spec[0], spec[1], spec[2]) is not None
     if name == 'git':
         return git_inspection(args)
     if name == 'kubectl':
@@ -639,7 +828,8 @@ def read_pipeline(command, rules, scripts=(), *, in_worktree=False):
     if first and program_name(first[0]) == 'helm' and not helm_inspection(first[1:]):
         return False, None
     if not first or not (read_query(first, rules) or read_file_command(first)
-            or json_filter(first) or test_invocation(first) or trusted_script(stages[0][0], scripts)
+            or json_filter(first) or test_invocation(first) or static_check_command(first)
+            or trusted_script(stages[0][0], scripts)
             or routine_command(shlex.join(first))):
         return False, None
     if any(not (json_filter(args[locale_prefix(args):]) or read_file_command(args[locale_prefix(args):]))
@@ -658,7 +848,8 @@ def read_pipeline(command, rules, scripts=(), *, in_worktree=False):
         action_index = git_action(args) if name == 'git' else 0
         action = args[action_index] if name == 'git' else ''
         if (re.fullmatch(r'python(?:3(?:\.\d+)?)?', name) and args[1:2] != ['-I']
-                and not test_invocation(args) and not routine_command(shlex.join(args))):
+                and not test_invocation(args) and not static_check_command(args)
+                and not routine_command(shlex.join(args))):
             addition = ' -I'
         elif name == 'rg' and args[1:2] != ['--no-config']:
             if os.environ.get('RIPGREP_CONFIG_PATH'):
@@ -696,8 +887,15 @@ PURE_BUILTINS = {'print', 'len', 'str', 'int', 'float', 'bool', 'list', 'dict',
                  'sum', 'min', 'max', 'abs', 'round', 'isinstance', 'open'}
 
 DATA_METHODS = {'get', 'items', 'keys', 'values', 'lower', 'upper', 'strip',
-                'lstrip', 'rstrip', 'startswith', 'endswith', 'split', 'join',
-                'replace', 'count', 'index', 'read', 'readline', 'readlines'}
+                'lstrip', 'rstrip', 'startswith', 'endswith', 'split', 'splitlines',
+                'join', 'replace', 'count', 'index', 'read', 'readline', 'readlines',
+                'group', 'groups', 'groupdict', 'span', 'start', 'end', 'append'}
+
+RE_FUNCTIONS = {'re.search', 're.match', 're.fullmatch', 're.findall',
+                're.finditer', 're.sub', 're.split', 're.compile', 're.escape'}
+RE_ATTRS = {'search', 'match', 'fullmatch', 'findall', 'finditer', 'sub',
+            'split', 'compile', 'escape', 'IGNORECASE', 'I', 'MULTILINE', 'M',
+            'DOTALL', 'S', 'ASCII', 'A'}
 
 AST_TYPES = (ast.Module, ast.Import, ast.alias, ast.Assign, ast.Expr, ast.Call,
              ast.Name, ast.Load, ast.Store, ast.Attribute, ast.Constant,
@@ -725,18 +923,18 @@ def python_filter(source):
     for node in ast.walk(tree):
         if not isinstance(node, AST_TYPES):
             return False
-        if isinstance(node, ast.Import) and any(a.name not in {'json', 'sys', 'os'} or a.asname for a in node.names):
+        if isinstance(node, ast.Import) and any(a.name not in {'json', 'sys', 'os', 're'} or a.asname for a in node.names):
             return False
         if isinstance(node, ast.Name):
             if node.id.startswith('_'):
                 return False
-            if isinstance(node.ctx, ast.Store) and node.id in PURE_BUILTINS | {'json', 'sys', 'os'}:
+            if isinstance(node.ctx, ast.Store) and node.id in PURE_BUILTINS | {'json', 'sys', 'os', 're'}:
                 return False
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store):
             return False
-        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store) and dotted(node.value).split('.')[0] in {'json', 'sys', 'os'}:
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store) and dotted(node.value).split('.')[0] in {'json', 'sys', 'os', 're'}:
             return False
-        if isinstance(node, ast.Attribute) and node.attr not in DATA_METHODS | {'load', 'loads', 'dumps', 'stdin', 'environ'}:
+        if isinstance(node, ast.Attribute) and node.attr not in DATA_METHODS | RE_ATTRS | {'load', 'loads', 'dumps', 'stdin', 'environ'}:
             return False
         if not isinstance(node, ast.Call):
             continue
@@ -760,6 +958,9 @@ def python_filter(source):
                 return False
         elif name == 'sys.stdin.read':
             if node.args or keywords:
+                return False
+        elif name in RE_FUNCTIONS:
+            if keywords - {'flags', 'count', 'maxsplit'}:
                 return False
         elif isinstance(node.func, ast.Name):
             if name not in PURE_BUILTINS or (name == 'print' and keywords - {'sep', 'end'}):
@@ -1117,6 +1318,28 @@ def routine_command(command):
         return False
 
 
+SSH_SAFE_OPTIONS = {
+    'batchmode': r'(?:yes|no)',
+    'connecttimeout': r'[1-9][0-9]*',
+    'stricthostkeychecking': r'(?:yes|no|accept-new)',
+    'serveraliveinterval': r'[0-9]+',
+    'serveralivecountmax': r'[1-9][0-9]*',
+    'connectionattempts': r'[1-9][0-9]*',
+    'numberofpasswordprompts': r'[0-9]+',
+    'loglevel': r'(?:QUIET|FATAL|ERROR|INFO|VERBOSE)',
+    'forwardagent': r'no',
+    'forwardx11': r'no',
+}
+
+
+def safe_ssh_option(spec):
+    if '=' not in spec:
+        return False
+    key, value = spec.split('=', 1)
+    pattern = SSH_SAFE_OPTIONS.get(key.lower())
+    return pattern is not None and re.fullmatch(pattern, value, re.IGNORECASE if key.lower() == 'loglevel' else 0) is not None
+
+
 def ssh_command(command, rules, scripts):
     """Apply the same decisions to a direct SSH remote shell command."""
     try:
@@ -1124,8 +1347,6 @@ def ssh_command(command, rules, scripts):
         if len(parts) != 1 or parts[0][1]:
             return None
         stages = pipeline(parts[0][0])
-        if len(stages) != 1 or stages[0][1]:
-            return None
         args = stages[0][0]
         if not args or program_name(args[0]) != 'ssh':
             return None
@@ -1133,6 +1354,14 @@ def ssh_command(command, rules, scripts):
         while i < len(args) and args[i].startswith('-'):
             if args[i] in {'-p', '-l', '-i'} and i + 1 < len(args):
                 i += 2
+            elif args[i] == '-o' and i + 1 < len(args):
+                if not safe_ssh_option(args[i + 1]):
+                    return 'ask', None
+                i += 2
+            elif args[i].startswith('-o') and len(args[i]) > 2:
+                if not safe_ssh_option(args[i][2:]):
+                    return 'ask', None
+                i += 1
             elif args[i] in {'-T', '-t', '-q', '-n', '-4', '-6'}:
                 i += 1
             else:
@@ -1147,7 +1376,23 @@ def ssh_command(command, rules, scripts):
         decision, updated = decide(remote, rules, scripts, allow_ssh=False)
         if decision != 'allow':
             return 'ask', None
+        pipe_parts = shell_parts(parts[0][0], ('|',))
+        first_raw = pipe_parts[0][0].rstrip()
+        redir = next((r for r in READ_REDIRECTIONS if first_raw.endswith(r)), '')
         rewritten = shlex.join(prefix) + ' ' + shlex.quote(updated or remote)
+        if redir:
+            rewritten += ' ' + redir
+        if len(stages) > 1:
+            if any(not args[locale_prefix(args):] for args, _ in stages[1:]):
+                return 'ask', None
+            if any(not (json_filter(args[locale_prefix(args):]) or read_file_command(args[locale_prefix(args):]))
+                   for args, _ in stages[1:]):
+                return 'ask', None
+            tail_raw = ''.join(p + sep for p, sep in pipe_parts[1:])
+            tail_ok, tail_rewritten = read_pipeline(tail_raw, rules, scripts)
+            if not tail_ok:
+                return 'ask', None
+            rewritten += ' | ' + (tail_rewritten or tail_raw).lstrip()
         return 'allow', rewritten
     except (ValueError, IndexError):
         return None

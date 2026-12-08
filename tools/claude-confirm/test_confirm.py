@@ -1087,5 +1087,143 @@ class GitInspectionTests(unittest.TestCase):
             self.assertEqual((root / '.git/index').read_bytes(), before_index)
 
 
+class ExpandedAllowlistTests(unittest.TestCase):
+    def test_safe_env_timeout_and_additional_test_runners(self):
+        allowed = [
+            'APP_CONFIG=tests/app.yaml python -m pytest tests/test_a.py -q 2>&1 | tail -20',
+            'APP_CONFIG=$PWD/tests/app.yaml timeout 120 .venv/bin/pytest -q tests/test_a.py',
+            'cd /tmp/example && CI=1 TZ=UTC timeout 60s python3 -m unittest discover -s tests',
+            'go test ./... 2>&1 | tail -30',
+            'cargo test --workspace',
+            'npm test',
+            'pnpm run test',
+            'yarn test',
+            './mvnw test -Dtest=ExampleTest',
+            './gradlew test',
+            'vitest run src/example.test.ts',
+        ]
+        for command in allowed:
+            with self.subTest(command=command):
+                self.assertEqual(decide(command)[0], 'allow')
+
+        blocked = [
+            'LD_PRELOAD=/tmp/lib.so pytest',
+            'PATH=/tmp/evil:$PATH pytest',
+            'GIT_SSH_COMMAND=evil pytest',
+            'HTTP_PROXY=http://evil pytest',
+            'ANTHROPIC_BASE_URL=http://evil pytest',
+            'APP_CONFIG=$HOME/x pytest',
+            'APP_CONFIG=$(date) pytest',
+            'timeout 10 git push',
+            'timeout 10 rm -rf build',
+            'go test -exec sh ./...',
+            'mvn deploy',
+            'npm run build',
+        ]
+        for command in blocked:
+            with self.subTest(command=command):
+                self.assertNotEqual(decide(command)[0], 'allow')
+
+    def test_read_only_static_checks_and_versions(self):
+        allowed = [
+            'python3 -m py_compile src/a.py tests/test_a.py',
+            'python -m ruff check src/ tests/ 2>&1 | tail -20',
+            '.venv/bin/ruff check --no-fix --output-format=concise src/a.py',
+            'python -m ruff format --check src/a.py',
+            'ruff --version',
+            'python3 -V',
+            'python3 -m pip show pytest',
+            'pip list --format=json',
+            'mypy src/',
+            'pyright src/',
+            'flake8 src/',
+            'go vet ./...',
+            'go version',
+            'cargo clippy --all-targets',
+            'tsc --noEmit',
+        ]
+        for command in allowed:
+            with self.subTest(command=command):
+                status, rewritten = decide(command)
+                self.assertEqual(status, 'allow')
+                if 'py_compile' in command or 'ruff' in command or 'pip' in command:
+                    self.assertNotIn(' -I', rewritten or '')
+
+        blocked = [
+            'ruff check --fix src/a.py',
+            'ruff check --unsafe-fixes src/a.py',
+            'ruff format src/a.py',
+            'ruff check --output-file /tmp/out src/a.py',
+            'python3 -m pip install evil',
+            'go vet -vettool=/tmp/evil ./...',
+            'cargo clippy --fix',
+            'tsc --outDir dist',
+            'mypy --junit-xml /tmp/out.xml src/',
+        ]
+        for command in blocked:
+            with self.subTest(command=command):
+                self.assertNotEqual(decide(command)[0], 'allow')
+
+    def test_additional_read_utilities_unicode_paths_and_git_reads(self):
+        allowed = [
+            'which python3 ruff',
+            'command -v pytest ruff',
+            'shasum -a 256 README.md',
+            'sha256sum README.md',
+            'stat -f "%z %N" README.md',
+            'file README.md',
+            'realpath .',
+            'dirname /tmp/a/b && basename /tmp/a/b',
+            'uname -a && hostname && whoami && id -u',
+            'date -u +%Y-%m-%d',
+            'du -sh . && df -h .',
+            'diff -u a.txt b.txt',
+            'comm -12 a.txt b.txt',
+            'env | grep -i "^LC_"',
+            'ls -l ~/Downloads/示例模板.md && wc -l ~/Downloads/示例模板.md',
+            'git check-ignore -v build/out.txt',
+            'git ls-remote --heads origin',
+            "python3 -c 'import re, sys; print(re.findall(r\"[0-9]+\", sys.stdin.read()))'",
+        ]
+        for command in allowed:
+            with self.subTest(command=command):
+                self.assertEqual(decide(command)[0], 'allow')
+
+        blocked = [
+            'command git push',
+            'command sh -c "echo hi"',
+            'env FOO=1 ls',
+            'date -s "2026-01-01"',
+            'git ls-remote --upload-pack=/tmp/evil origin',
+        ]
+        for command in blocked:
+            with self.subTest(command=command):
+                self.assertNotEqual(decide(command)[0], 'allow')
+
+    def test_ssh_safe_options_and_read_only_pipeline_tail(self):
+        allowed = [
+            "ssh -o ConnectTimeout=8 -o BatchMode=yes devbox 'git status --short'",
+            "ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new user@devbox 'hostname; whoami; ls -la' 2>&1 | head -40",
+            "ssh -oConnectTimeout=5 devbox 'ls -la' | python3 -c 'import sys; print(len(sys.stdin.readlines()))'",
+        ]
+        for command in allowed:
+            with self.subTest(command=command):
+                status, rewritten = decide(command)
+                self.assertEqual(status, 'allow')
+                if 'python3 -c' in command:
+                    self.assertIn('python3 -I -c', rewritten or '')
+
+        blocked = [
+            "ssh -o ProxyCommand=evil devbox 'git status'",
+            "ssh -o LocalCommand=evil devbox 'git status'",
+            "ssh -o RemoteCommand=evil devbox 'git status'",
+            "ssh -o ConnectTimeout=8 devbox 'rm -rf /tmp/x'",
+            "ssh -o ConnectTimeout=8 devbox 'echo ok' | bash script.sh",
+        ]
+        for command in blocked:
+            with self.subTest(command=command):
+                self.assertNotEqual(decide(command)[0], 'allow')
+
+
 if __name__ == '__main__':
     unittest.main()

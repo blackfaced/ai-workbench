@@ -114,6 +114,72 @@ class TestConfigLoading(ConfigTestCase):
         path = self.home.write_config(base_url="https://gateway.example/api")
         p = cd.resolve_provider(cd.load_config(path))
         self.assertEqual(p["base_url"], "https://gateway.example/api")
+        self.assertFalse(p["allow_loopback"])
+
+    def test_permanent_local_bridge_allowed_with_explicit_opt_in(self):
+        path = os.path.join(self._td.name, "bridge.json")
+        with open(path, "w") as f:
+            json.dump({"providers": {"default": {
+                "base_url": "http://127.0.0.1:18080",
+                "allow_loopback": True,
+                "auth_token": "local-bridge-token",
+                "model": "example-model",
+                "env": {"CLAUDE_STREAM_IDLE_TIMEOUT_MS": "930000"},
+                "override_settings": True,
+                "settings": {"modelSettings": {"example-model": {"effortLevel": "high"}}},
+            }}}, f)
+        p = cd.resolve_provider(cd.load_config(path))
+        self.assertTrue(p["allow_loopback"])
+        self.assertEqual(p["env"]["CLAUDE_STREAM_IDLE_TIMEOUT_MS"], "930000")
+        gen_dir = os.path.join(self._td.name, "generated")
+        settings_path = cd.materialize_provider_settings(p, state_dir=gen_dir)
+        self.assertTrue(os.path.isfile(settings_path))
+        self.assertEqual(os.stat(settings_path).st_mode & 0o777, 0o600)
+        with open(settings_path) as f:
+            data = json.load(f)
+        self.assertEqual(data["model"], "example-model")
+        self.assertEqual(data["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:18080")
+        self.assertEqual(data["env"]["ANTHROPIC_AUTH_TOKEN"], "local-bridge-token")
+        self.assertEqual(data["env"]["ANTHROPIC_MODEL"], "example-model")
+        self.assertEqual(data["env"]["CLAUDE_STREAM_IDLE_TIMEOUT_MS"], "930000")
+        self.assertEqual(data["modelSettings"]["example-model"]["effortLevel"], "high")
+        argv = cd.build_start_argv(self._td.name, "w1", "go", binary="/bin/claude",
+                                   settings_path=settings_path)
+        self.assertEqual(argv[:4], ["/bin/claude", "--bg", "--settings", settings_path])
+        self.assertNotIn("local-bridge-token", " ".join(argv))
+
+    def test_env_sourced_token_not_written_to_generated_settings(self):
+        path = os.path.join(self._td.name, "envbridge.json")
+        with open(path, "w") as f:
+            json.dump({"providers": {"default": {
+                "base_url": "https://gateway.example/api",
+                "auth_token_env": "CC_TEST_SECRET_ENV",
+                "model": "example-model",
+                "override_settings": True,
+            }}}, f)
+        with mock.patch.dict(os.environ, {"CC_TEST_SECRET_ENV": "ephemeral-secret"}):
+            p = cd.resolve_provider(cd.load_config(path))
+        settings_path = cd.materialize_provider_settings(p, state_dir=os.path.join(self._td.name, "gen"))
+        with open(settings_path) as f:
+            data = json.load(f)
+        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", data["env"])
+        self.assertNotIn("ephemeral-secret", json.dumps(data))
+
+    def test_provider_settings_conflicts_and_invalid_types_rejected(self):
+        with self.assertRaises(cd.DispatchError):
+            cd.resolve_provider({"providers": {"default": {
+                "base_url": "http://127.0.0.1:18080", "allow_loopback": "yes", "auth_token": "t",
+            }}})
+        with self.assertRaises(cd.DispatchError):
+            cd.resolve_provider({"providers": {"default": {
+                "base_url": PLACEHOLDER_BASE, "auth_token": "t",
+                "settings_file": "/tmp/a.json", "settings": {"model": "m"},
+            }}})
+        with self.assertRaises(cd.DispatchError):
+            cd.resolve_provider({"providers": {"default": {
+                "base_url": PLACEHOLDER_BASE, "auth_token": "t",
+                "env": {"BAD": "line1\nline2"},
+            }}})
 
     def test_missing_token_is_reported(self):
         path = self.home.write_config(token="")
@@ -338,8 +404,68 @@ class TestPermissionPolicy(ConfigTestCase):
     def test_defaults_to_dont_ask_without_config_fields(self):
         perms = cd.resolve_permissions({"providers": {}})
         self.assertEqual(perms["permission_mode"], "dontAsk")
+        self.assertFalse(perms["workspace_write"])
+        self.assertEqual(perms["allowed_tools"], [])
         self.assertEqual(perms["disallowed_tools"], [])
         self.assertFalse(perms["allow_dangerously_skip_permissions"])
+
+    def test_workspace_write_keeps_dont_ask_and_enables_guardrails(self):
+        cfg = {
+            "workspace_write": True,
+            "extra_disallowed_tools": ["mcp__demo__delete_item"],
+        }
+        perms = cd.resolve_permissions(cfg)
+        self.assertEqual(perms["permission_mode"], "dontAsk")
+        self.assertTrue(perms["workspace_write"])
+        self.assertIn("Bash(git push *)", perms["disallowed_tools"])
+        self.assertIn("mcp__demo__delete_item", perms["disallowed_tools"])
+
+    def test_read_only_overrides_workspace_write_and_bypass_while_keeping_guardrails(self):
+        cfg = {"workspace_write": True, "extra_disallowed_tools": ["mcp__demo__delete_item"]}
+        perms = cd.resolve_permissions(cfg, cli_read_only=True)
+        self.assertEqual(perms["permission_mode"], "dontAsk")
+        self.assertFalse(perms["workspace_write"])
+        self.assertIn("Bash(git push *)", perms["disallowed_tools"])
+        self.assertIn("mcp__demo__delete_item", perms["disallowed_tools"])
+
+        bypass_cfg = {"permission_mode": "bypassPermissions"}
+        perms_ro = cd.resolve_permissions(bypass_cfg, cli_read_only=True)
+        self.assertEqual(perms_ro["permission_mode"], "dontAsk")
+        self.assertFalse(perms_ro["workspace_write"])
+
+    def test_read_only_conflicts_rejected(self):
+        with self.assertRaises(cd.DispatchError):
+            cd.resolve_permissions({}, cli_read_only=True, cli_workspace_write=True)
+        with self.assertRaises(cd.DispatchError):
+            cd.resolve_permissions({}, cli_read_only=True, cli_mode="bypassPermissions")
+
+    def test_workspace_write_rules_scopes_target_dir_and_rejects_root(self):
+        rules = cd.workspace_write_rules(self._td.name)
+        real = os.path.realpath(self._td.name).rstrip("/")
+        self.assertIn(f"Write(/{real}/**)", rules)
+        self.assertIn(f"Edit(/{real}/**)", rules)
+        with self.assertRaises(cd.DispatchError):
+            cd.workspace_write_rules("/")
+
+    def test_allowed_tools_merged_and_omitted_in_bypass(self):
+        cfg = {
+            "allowed_tools": ["Bash(pytest *)"],
+            "extra_allowed_tools": ["Bash(ruff check *)", "Bash(pytest *)"],
+        }
+        perms = cd.resolve_permissions(cfg, cli_allowed=["Bash(go test *)"])
+        self.assertEqual(
+            perms["allowed_tools"],
+            ["Bash(pytest *)", "Bash(ruff check *)", "Bash(go test *)"],
+        )
+        bypass = cd.resolve_permissions(cfg, cli_mode="bypassPermissions",
+                                        cli_allowed=["Bash(go test *)"])
+        self.assertEqual(bypass["allowed_tools"], [])
+
+    def test_invalid_workspace_write_and_guardrails_types_rejected(self):
+        with self.assertRaises(cd.DispatchError):
+            cd.resolve_permissions({"workspace_write": "yes"})
+        with self.assertRaises(cd.DispatchError):
+            cd.resolve_permissions({"guardrails": "yes"})
 
     def test_config_bypass_injects_default_and_extra_guardrails(self):
         cfg = {
@@ -426,6 +552,69 @@ class TestCliFlagPlacement(ConfigTestCase):
         self.assertEqual(argv[:4], ["/bin/claude", "--bg", "--resume", "sid-bg"])
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
         self.assertEqual(argv[-2:], ["--", "continue"])
+
+    def test_start_workspace_write_and_read_only_cli_flags(self):
+        cfg_path = os.path.join(self._td.name, "ws.json")
+        with open(cfg_path, "w") as f:
+            json.dump({
+                "workspace_write": True,
+                "providers": {"default": {
+                    "base_url": PLACEHOLDER_BASE,
+                    "auth_token": "tok-placeholder",
+                    "model": "model-placeholder",
+                }},
+            }, f)
+        captured = []
+
+        def fake_run(argv, cwd, provider):
+            captured.append(argv)
+            return 0
+
+        with mock.patch.dict(os.environ, {"CC_DISPATCH_CONFIG": cfg_path}), \
+             mock.patch.object(cd, "resolve_binary", return_value="/bin/claude"), \
+             mock.patch.object(cd, "_run", side_effect=fake_run):
+            self.assertEqual(cd.main(["start", self._td.name, "w-code", "implement"]), 0)
+            self.assertEqual(cd.main(["start", "--read-only", self._td.name, "w-ro", "review"]), 0)
+        real = os.path.realpath(self._td.name).rstrip("/")
+        code_argv, ro_argv = captured
+        self.assertEqual(code_argv[code_argv.index("--permission-mode") + 1], "dontAsk")
+        self.assertIn("--allowedTools", code_argv)
+        self.assertIn(f"Write(/{real}/**)", code_argv)
+        self.assertIn(f"Edit(/{real}/**)", code_argv)
+        self.assertIn("--disallowedTools", code_argv)
+        self.assertIn("Bash(git push *)", code_argv)
+        self.assertEqual(code_argv[-2:], ["w-code", "implement"])
+
+        self.assertEqual(ro_argv[ro_argv.index("--permission-mode") + 1], "dontAsk")
+        self.assertNotIn("--allowedTools", ro_argv)
+        self.assertIn("--disallowedTools", ro_argv)
+        self.assertIn("Bash(git push *)", ro_argv)
+        self.assertEqual(ro_argv[-2:], ["w-ro", "review"])
+
+    def test_resume_bg_workspace_write_terminates_allowed_tools_before_prompt(self):
+        cfg_path = self.home.write_config()
+        self.home.write_transcript("sid-ws", self._td.name)
+        captured = {}
+
+        def fake_run(argv, cwd, provider):
+            captured["argv"] = argv
+            return 0
+
+        with mock.patch.dict(os.environ, {"CC_DISPATCH_CONFIG": cfg_path}), \
+             mock.patch.object(cd, "projects_root", return_value=self.home.projects), \
+             mock.patch.object(cd, "is_session_running", return_value=False), \
+             mock.patch.object(cd, "resolve_binary", return_value="/bin/claude"), \
+             mock.patch.object(cd, "_run", side_effect=fake_run):
+            rc = cd.main(["resume", "--bg", "--workspace-write",
+                          "sid-ws", self._td.name, "now implement"])
+        self.assertEqual(rc, 0)
+        argv = captured["argv"]
+        real = os.path.realpath(self._td.name).rstrip("/")
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+        self.assertIn(f"Write(/{real}/**)", argv)
+        self.assertIn(f"Edit(/{real}/**)", argv)
+        self.assertIn("Bash(git push *)", argv)
+        self.assertEqual(argv[-2:], ["--", "now implement"])
 
 
 if __name__ == "__main__":
