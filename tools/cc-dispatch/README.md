@@ -92,6 +92,9 @@ mkdir -p ~/.claude/dispatch
 cc-dispatch check
 cc-dispatch check --probe
 
+# 核对既有会话的权限档和接收端目录
+cc-dispatch preflight /path/to/worktree --from <sender-id> --to <receiver-id>
+
 # 新建后台会话并立刻开始
 cc-dispatch start <目录> <名字> <任务>
 
@@ -114,6 +117,17 @@ cc-dispatch resume --bg --workspace-write <session-id> <目录> <任务>
 
 `start` 返回短 id，会话随即出现在 `claude agents` 里。之后用客户端原生列表核验
 peer 地址与实际 cwd，再用跨会话消息工具继续对话；同名条目用返回标识消歧。
+
+### 检查会话与消息
+
+`preflight` 只读取本机 Claude Code 的会话记录。会话 ID 支持完整 UUID 或唯一的
+8 位前缀。命令显示双方最近落盘的权限模式和工作目录，并核对接收端 cwd 是否等于
+指定的 worktree 目录。会话登记目录不同时也会列出。权限档无法从记录确定时显示未知。
+
+查询消息时，追加 `--message-id <msg_id>`，使用发送端 `SendMessage` 返回的
+完整消息 ID。已入箱表示收到入箱回执，已读仍待确认。后续回执可更新为待审批、
+已过期、已批准投递或已拒绝。请从指定接收端对应的发送回执取 ID，命令按发送端与
+消息 ID 查询。
 
 ## 权限模式与硬护栏
 

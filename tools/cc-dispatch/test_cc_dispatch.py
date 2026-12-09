@@ -14,10 +14,13 @@
     python3 tools/cc-dispatch/test_cc_dispatch.py
 """
 
+import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
 from unittest import mock
 
 import cc_dispatch as cd
@@ -731,6 +734,89 @@ class TestCliFlagPlacement(ConfigTestCase):
         self.assertIn(f"Edit(/{real}/**)", argv)
         self.assertIn("Bash(git push *)", argv)
         self.assertEqual(argv[-2:], ["--", "now implement"])
+
+
+class TestPreflight(ConfigTestCase):
+    sender = "11111111-1111-4111-8111-111111111111"
+    target = "22222222-2222-4222-8222-222222222222"
+    message_id = "33333333-3333-4333-8333-333333333333"
+
+    def setUp(self):
+        super().setUp()
+        self.worktree = os.path.join(self._td.name, "example-worktree")
+        os.mkdir(self.worktree)
+        self.sender_log = Path(self.home.write_transcript(self.sender, self._td.name))
+        self.target_log = Path(self.home.write_transcript(self.target, self.worktree))
+        for session_id, path, mode, cwd in (
+            (self.sender, self.sender_log, "acceptEdits", self._td.name),
+            (self.target, self.target_log, "bypassPermissions", self.worktree),
+        ):
+            self.append(path, session_id, type="user", cwd=cwd)
+            self.append(path, session_id, type="permission-mode", permissionMode=mode)
+
+    def append(self, path, session_id, **record):
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(dict(record, sessionId=session_id)) + "\n")
+
+    def preflight(self, directory=None, *options):
+        out = io.StringIO()
+        with mock.patch.object(cd, "claude_home", return_value=self._td.name), \
+             mock.patch.object(cd, "load_config", side_effect=AssertionError), \
+             mock.patch.object(cd.subprocess, "run", side_effect=AssertionError), \
+             redirect_stdout(out):
+            rc = cd.main(["preflight", directory or self.worktree, "--from", self.sender[:8],
+                          "--to", self.target, *options])
+        self.assertEqual(rc, 0)
+        return out.getvalue()
+
+    def notice(self, reason, message_id):
+        self.append(
+            self.sender_log, self.sender, type="queue-operation", operation="enqueue",
+            content=f"[Cross-session delivery notice] Your message to another session was "
+                    f"{reason} (recipient: uds:/tmp/example.sock; msg_id: {message_id}).",
+        )
+
+    def test_reports_recorded_modes_and_directory_match(self):
+        out = self.preflight()
+        self.assertIn("acceptEdits / prompting", out)
+        self.assertIn("bypassPermissions / bypass", out)
+        self.assertIn("双方权限档不同", out)
+        self.assertIn("与接收端 cwd 匹配", out)
+        self.assertIn("与接收端 cwd 不匹配", self.preflight(self._td.name))
+        self.append(self.target_log, self.target, type="permission-mode", permissionMode="plan")
+        out = self.preflight()
+        self.assertIn("plan / 未知", out)
+        self.assertNotIn("双方权限档不同", out)
+
+    def test_reports_legacy_mode_and_different_registry_directory(self):
+        self.target_log.write_text("", encoding="utf-8")
+        self.append(self.target_log, self.target, type="user",
+                    cwd=self.worktree, permissionMode="dontAsk")
+        registry = Path(self._td.name) / "sessions"
+        registry.mkdir()
+        (registry / "100.json").write_text(json.dumps({
+            "sessionId": self.target, "cwd": self._td.name, "updatedAt": 100,
+        }), encoding="utf-8")
+        out = self.preflight()
+        self.assertIn("dontAsk / prompting", out)
+        self.assertIn(f"登记目录 {self._td.name}", out)
+        self.assertIn("与接收端 cwd 匹配", out)
+
+    def test_tracks_each_delivery_notice_after_inbox_ack(self):
+        options = (self.worktree, "--message-id", self.message_id)
+        self.append(self.sender_log, self.sender, type="user", toolUseResult={
+            "msg_id": self.message_id, "success": True,
+            "message": "Example message; in that session's inbox, not yet read by its Claude",
+        })
+        self.assertIn("已入箱（尚无已读回执）", self.preflight(*options))
+        self.notice("held by that session", self.message_id)
+        self.notice("not approved before expiry", self.target)
+        self.assertIn("待审批", self.preflight(*options))
+        self.notice("not approved before expiry", self.message_id)
+        self.assertIn("已过期", self.preflight(*options))
+        self.assertIn("未知（无可识别回执）", self.preflight(
+            self.worktree, "--message-id", self.sender,
+        ))
 
 
 if __name__ == "__main__":

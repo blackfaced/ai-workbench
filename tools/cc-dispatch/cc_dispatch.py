@@ -41,8 +41,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
+from pathlib import Path
 
 # 必须剥掉的环境变量。
 #
@@ -640,6 +642,159 @@ def assert_resume_dir(session_id: str, target_dir: str,
         )
 
 
+# ------------------------------------------------------------------ 只读派发检查
+
+UUID_PATTERN = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+PERMISSION_CLASSES = {
+    "default": "prompting", "acceptEdits": "prompting",
+    "dontAsk": "prompting", "auto": "prompting",
+    "bypassPermissions": "bypass",
+}
+DELIVERY_NOTICES = {
+    "held by that session": "待审批",
+    "not approved before expiry": "已过期",
+    "approved and released to that session": "已批准投递",
+    "refused by that session": "已拒绝",
+}
+
+
+def preflight_transcript(session_id: str) -> Path:
+    if not re.fullmatch(rf"(?:[0-9a-f]{{8}}|{UUID_PATTERN})", session_id):
+        raise DispatchError("会话 ID 应为完整 UUID 或 8 位前缀")
+    matches = [
+        path for path in Path(projects_root()).glob(f"*/{session_id}*.jsonl")
+        if re.fullmatch(UUID_PATTERN, path.stem) and path.is_file()
+    ]
+    if len(matches) != 1:
+        problem = "匹配到多个 transcript" if matches else "找不到 transcript"
+        raise DispatchError(f"会话 {session_id} {problem}，无法核验")
+    return matches[0]
+
+
+def registered_session_directories(session_ids: set[str]) -> dict[str, str]:
+    latest = {}
+    for path in (Path(claude_home()) / "sessions").glob("*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        session_id, cwd = record.get("sessionId"), record.get("cwd")
+        if (
+            isinstance(session_id, str) and session_id in session_ids
+            and isinstance(cwd, str) and os.path.isabs(cwd)
+        ):
+            updated = record.get("updatedAt")
+            if not isinstance(updated, (int, float)):
+                updated = 0
+            if session_id not in latest or updated > latest[session_id][0]:
+                latest[session_id] = (updated, cwd)
+    return {session_id: cwd for session_id, (_, cwd) in latest.items()}
+
+
+def delivery_notice_status(record: dict, message_id: str) -> str | None:
+    if record.get("type") != "queue-operation" or record.get("operation") != "enqueue":
+        return None
+    content = record.get("content")
+    if not isinstance(content, str):
+        return None
+    header = re.match(
+        r"\[Cross-session delivery notice\] Your message to another session was "
+        r"([^()]+) \(recipient: [^\n]+?; msg_id: (" + UUID_PATTERN + r")\)\.",
+        content,
+    )
+    if header and header[2] == message_id:
+        return DELIVERY_NOTICES.get(header[1])
+    return None
+
+
+def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict:
+    mode = user_mode = cwd = notice = None
+    in_inbox = False
+    try:
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if '"permissionMode"' not in line and '"cwd"' not in line and (
+                    message_id is None or message_id not in line
+                ):
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # A running session can still be appending this record.
+                if not isinstance(record, dict) or record.get("sessionId") != path.stem:
+                    continue
+                if record.get("isSidechain"):
+                    continue
+                record_mode = record.get("permissionMode")
+                if isinstance(record_mode, str):
+                    if record.get("type") == "permission-mode":
+                        mode = record_mode
+                    elif record.get("type") == "user":
+                        user_mode = record_mode
+                directory = record.get("cwd")
+                if isinstance(directory, str) and os.path.isabs(directory):
+                    cwd = directory
+                if message_id is None or message_id not in line:
+                    continue
+                result = record.get("toolUseResult")
+                message = result.get("message") if isinstance(result, dict) else None
+                if (
+                    record.get("type") == "user"
+                    and isinstance(message, str)
+                    and result.get("msg_id") == message_id
+                    and result.get("success") is True
+                    and "in that session's inbox, not yet read by its Claude" in message
+                ):
+                    in_inbox = True
+                notice = delivery_notice_status(record, message_id) or notice
+    except OSError as exc:
+        raise DispatchError(f"无法读取会话 {path.stem} 的 transcript") from exc
+
+    mode = mode or user_mode
+    # Plan can belong to either class depending on the running client's capabilities.
+    permission_class = PERMISSION_CLASSES.get(mode, "未知")
+    mode_label = mode if permission_class != "未知" or mode == "plan" else "未知"
+    delivery = notice or ("已入箱（尚无已读回执）" if in_inbox else "未知（无可识别回执）")
+    return {"cwd": cwd, "mode": mode_label, "class": permission_class, "delivery": delivery}
+
+
+def cmd_preflight(args) -> int:
+    if args.message_id and not re.fullmatch(UUID_PATTERN, args.message_id):
+        raise DispatchError("消息 ID 应为 SendMessage 返回的完整 UUID")
+    sender = preflight_transcript(args.sender)
+    target = preflight_transcript(args.target)
+    sender_state = read_preflight_transcript(sender, args.message_id)
+    target_state = read_preflight_transcript(target)
+    registered = registered_session_directories({sender.stem, target.stem})
+
+    print("权限档及目录来自最近落盘的会话记录")
+    for label, path, state in (
+        ("发送端", sender, sender_state),
+        ("接收端", target, target_state),
+    ):
+        print(f"{label} {path.stem}  {state['mode']} / {state['class']}")
+        print(f"  cwd {state['cwd'] or '未知'}")
+        registered_dir = registered.get(path.stem)
+        if registered_dir and _norm(registered_dir) != _norm(state["cwd"] or "/"):
+            print(f"  登记目录 {registered_dir}")
+    worktree = _norm(args.directory)
+    if target_state["cwd"] is None:
+        match = "接收端目录未知"
+    elif _norm(target_state["cwd"]) != worktree:
+        match = "与接收端 cwd 不匹配"
+    else:
+        match = "与接收端 cwd 匹配"
+    print(f"目标 worktree {worktree or '/'}  {match}")
+    sender_class, target_class = sender_state["class"], target_state["class"]
+    if sender_class != target_class and "未知" not in (sender_class, target_class):
+        print("双方权限档不同，按 Claude Code 默认入站规则可能需要确认")
+    if args.message_id:
+        print(f"发送端回执 {args.message_id}  {sender_state['delivery']}")
+    return 0
+
+
 # ------------------------------------------------------------------ 参数校验
 
 def validate_start_args(directory: str, name: str, prompt: str) -> None:
@@ -1086,6 +1241,13 @@ def main(argv=None) -> int:
         help="按 model_priority 实测候选模型响应速度（发送极小探活请求）",
     )
     ck.set_defaults(func=cmd_check)
+
+    pf = sub.add_parser("preflight", help="只读检查会话权限档、目标 worktree 和消息回执")
+    pf.add_argument("directory", help="预期的目标 worktree 目录")
+    pf.add_argument("--from", dest="sender", required=True, help="发送端会话 ID")
+    pf.add_argument("--to", dest="target", required=True, help="接收端会话 ID")
+    pf.add_argument("--message-id", help="可选，查询发送端 SendMessage 回执的完整 msg_id")
+    pf.set_defaults(func=cmd_preflight)
 
     args = p.parse_args(argv)
     try:
