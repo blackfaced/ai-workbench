@@ -376,7 +376,7 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
                                                      project_trust_sha256=trust_sha, rule_pin=rule_pin)
             prior = reusable_receipt(target / '.ai-workbench/project-context' / receipt_name,
                                      prior_fingerprint, native_cwd or target)
-            if (prior is not None and not skill_links and
+            if (prior is not None and not team_copy and not skill_links and
                     set(prior['checks']['codex'].get('private_skills', {})) == set(entry.get('private_skills', {}))):
                 # A user-level disable or name collision can change discovery
                 # without changing the checkout or its native configuration.
