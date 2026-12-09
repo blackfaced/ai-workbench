@@ -25,7 +25,7 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def git(source, *args):
+def git(source, *args, input_bytes=None):
     env = dict(os.environ, GIT_NO_LAZY_FETCH='1', GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0',
                GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL='')
     # Only local object-reading commands. Missing promisor objects must not fetch.
@@ -33,10 +33,76 @@ def git(source, *args):
                 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG_COUNT'):
         env.pop(key, None)
     result = subprocess.run(['git', '-C', str(source), *args], env=env,
-                            capture_output=True)
+                            input=input_bytes, capture_output=True)
     if result.returncode:
         raise RuntimeError('fixed source object unavailable locally')
     return result.stdout
+
+
+def parse_ls_tree(raw, allowed=FILES):
+    if not raw:
+        return {}
+    if not raw.endswith(b'\0'):
+        raise RuntimeError('malformed git ls-tree output')
+    allowed_set = set(allowed)
+    entries = {}
+    for row in raw[:-1].split(b'\0'):
+        parts = row.split(b'\t', 1)
+        if len(parts) != 2:
+            raise RuntimeError('malformed git ls-tree output')
+        try:
+            meta = parts[0].decode('ascii').split(' ')
+            name = parts[1].decode('utf-8')
+        except UnicodeDecodeError:
+            raise RuntimeError('malformed git ls-tree output') from None
+        if (len(meta) != 3 or not re.fullmatch(r'[0-9a-f]{40}', meta[2])
+                or name in entries or name not in allowed_set):
+            raise RuntimeError('malformed git ls-tree output')
+        entries[name] = (meta[0], meta[1], meta[2])
+    return entries
+
+
+def parse_batch_blobs(raw, expected_objects):
+    blobs = {}
+    pos = 0
+    total = len(raw)
+    for expected in expected_objects:
+        nl = raw.find(b'\n', pos)
+        if nl == -1:
+            raise RuntimeError('malformed git cat-file --batch header')
+        try:
+            header = raw[pos:nl].decode('ascii')
+        except UnicodeDecodeError:
+            raise RuntimeError('malformed git cat-file --batch header') from None
+        pos = nl + 1
+        parts = header.split(' ')
+        if len(parts) == 2 and parts[0] == expected and parts[1] == 'missing':
+            raise RuntimeError('fixed source object unavailable locally')
+        if len(parts) != 3:
+            raise RuntimeError('malformed git cat-file --batch header')
+        oid, kind, size_text = parts
+        if oid != expected or kind != 'blob' or not re.fullmatch(r'[0-9]+', size_text):
+            raise RuntimeError('malformed git cat-file --batch header')
+        size = int(size_text)
+        end = pos + size
+        if end + 1 > total:
+            raise RuntimeError('truncated git cat-file --batch object')
+        if raw[end:end + 1] != b'\n':
+            raise RuntimeError('malformed git cat-file --batch object delimiter')
+        blobs[expected] = raw[pos:end]
+        pos = end + 1
+    if pos != total:
+        raise RuntimeError('unexpected trailing bytes in git cat-file --batch output')
+    return blobs
+
+
+def read_blobs(source, objects):
+    unique = list(dict.fromkeys(objects))
+    if not unique:
+        return {}
+    stdin = ''.join(obj + '\n' for obj in unique).encode('ascii')
+    raw = git(source, 'cat-file', '--batch', input_bytes=stdin)
+    return parse_batch_blobs(raw, unique)
 
 
 def payload(source, commit):
@@ -46,16 +112,22 @@ def payload(source, commit):
         raise RuntimeError('source must be an existing local Git directory')
     if git(source, 'cat-file', '-t', commit).strip() != b'commit':
         raise RuntimeError('source object must be a commit')
-    data, records = {}, {}
+    entries = parse_ls_tree(git(source, 'ls-tree', '-z', commit, '--', *FILES))
+    wanted = []
     for name in FILES:
-        row = git(source, 'ls-tree', commit, '--', name).decode().strip()
-        if not row:
+        entry = entries.get(name)
+        if entry is None:
             raise RuntimeError('required source file missing: ' + name)
-        mode, kind, obj = row.split('\t')[0].split()
+        mode, kind, obj = entry
         if kind != 'blob' or mode not in ('100644', '100755'):
             raise RuntimeError('source file must be regular: ' + name)
-        data[name] = git(source, 'cat-file', 'blob', obj)
-        records[name] = {'sha256': sha(data[name]), 'mode': int(mode[-3:], 8)}
+        wanted.append((name, mode, obj))
+    blobs = read_blobs(source, [obj for _, _, obj in wanted])
+    data, records = {}, {}
+    for name, mode, obj in wanted:
+        content = blobs[obj]
+        data[name] = content
+        records[name] = {'sha256': sha(content), 'mode': int(mode[-3:], 8)}
     if b'Apache License' not in data['LICENSE'] or b'Version 2.0' not in data['LICENSE']:
         raise RuntimeError('expected Apache-2.0 license missing')
     manifest = {'owner': OWNER, 'source_commit': commit, 'license': 'Apache-2.0',
