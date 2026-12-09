@@ -1,5 +1,7 @@
+import contextlib
 import importlib.util
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,15 +12,73 @@ import tempfile
 import unittest
 from unittest import mock
 
+sys.dont_write_bytecode = True
+
 HOOK = Path(__file__).with_name('confirm.py')
+SPEC = importlib.util.spec_from_file_location('readonly_queries', HOOK)
+policy = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(policy)
+
+_STRIPPED_ENV_KEYS = ('AIWB_CLAUDE_CONFIRM_TIMING', 'RIPGREP_CONFIG_PATH')
+_SAVED_MODULE_ENV = {}
+
+
+def setUpModule():
+    _SAVED_MODULE_ENV.clear()
+    for key in _STRIPPED_ENV_KEYS:
+        if key in os.environ:
+            _SAVED_MODULE_ENV[key] = os.environ.pop(key)
+
+
+def tearDownModule():
+    for key in _STRIPPED_ENV_KEYS:
+        if key in _SAVED_MODULE_ENV:
+            os.environ[key] = _SAVED_MODULE_ENV[key]
+        else:
+            os.environ.pop(key, None)
+    _SAVED_MODULE_ENV.clear()
+
+
+def _isolated_hook_env(directory, extra=None):
+    home = Path(directory)
+    env = dict(
+        os.environ,
+        HOME=str(home),
+        XDG_CONFIG_HOME=str(home / '.config'),
+        XDG_DATA_HOME=str(home / '.local/share'),
+        XDG_STATE_HOME=str(home / '.local/state'),
+        GIT_CONFIG_GLOBAL=str(home / '.gitconfig'),
+        PYTHONDONTWRITEBYTECODE='1',
+    )
+    for key in _STRIPPED_ENV_KEYS:
+        env.pop(key, None)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def invoke_in_process(command, mode='acceptEdits', tool='Bash', cwd='/tmp', rules=None, scripts=()):
+    event = {'tool_name': tool, 'tool_input': {'command': command, 'timeout': 1000},
+             'permission_mode': mode, 'cwd': str(cwd), 'hook_event_name': 'PreToolUse'}
+    stdout = io.StringIO()
+    effective_rules = RULES if rules is None else rules
+    env_patch = {'AIWB_CLAUDE_CONFIRM_TIMING': '0'}
+    with mock.patch.dict(os.environ, env_patch, clear=False), \
+         mock.patch.object(policy.sys, 'argv', [str(HOOK)]), \
+         mock.patch.object(policy.sys, 'stdin', io.StringIO(json.dumps(event))), \
+         mock.patch.object(policy, 'query_policy', return_value=effective_rules), \
+         mock.patch.object(policy, 'script_policy', return_value=list(scripts)), \
+         contextlib.redirect_stdout(stdout):
+        rc = policy.main()
+    if rc != 0:
+        raise AssertionError(f'confirm.main() exited with {rc}')
+    raw = stdout.getvalue()
+    return json.loads(raw)['hookSpecificOutput'] if raw else {}
+
 
 def decision(command, tool='Bash'):
-    event = {'tool_name': tool, 'tool_input': {'command': command}}
-    with tempfile.TemporaryDirectory() as directory:
-        run = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(event),
-                             text=True, capture_output=True, check=True,
-                             env=dict(os.environ, HOME=directory))
-    return json.loads(run.stdout)['hookSpecificOutput']['permissionDecision'] if run.stdout else None
+    result = invoke_in_process(command, tool=tool, rules=[])
+    return result.get('permissionDecision')
 
 class HookTests(unittest.TestCase):
     def test_branch_and_worktree_creation(self):
@@ -221,15 +281,24 @@ class TimingTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         state = Path(directory.name) / 'state'
         self.log = state / 'ai-workbench' / 'claude-confirm-timing.jsonl'
-        self.env = dict(os.environ, HOME=directory.name, XDG_STATE_HOME=str(state))
+        self.env = dict(
+            os.environ,
+            HOME=directory.name,
+            XDG_CONFIG_HOME=str(Path(directory.name) / '.config'),
+            XDG_DATA_HOME=str(Path(directory.name) / '.local/share'),
+            XDG_STATE_HOME=str(state),
+            GIT_CONFIG_GLOBAL=str(Path(directory.name) / '.gitconfig'),
+            PYTHONDONTWRITEBYTECODE='1',
+        )
         self.env.pop('AIWB_CLAUDE_CONFIRM_TIMING', None)
+        self.env.pop('RIPGREP_CONFIG_PATH', None)
 
     def invoke_hook(self, command, enabled=None, args=()):
         env = self.env.copy()
         if enabled is not None:
             env['AIWB_CLAUDE_CONFIRM_TIMING'] = enabled
         event = {'tool_name': 'Bash', 'tool_input': {'command': command}}
-        return subprocess.run([sys.executable, str(HOOK), *args], input=json.dumps(event),
+        return subprocess.run([sys.executable, '-B', str(HOOK), *args], input=json.dumps(event),
                               env=env, text=True, capture_output=True, timeout=5, check=True).stdout
 
     def test_timing_requires_explicit_opt_in(self):
@@ -269,12 +338,6 @@ class TimingTests(unittest.TestCase):
         self.assertFalse(self.log.parent.exists())
 
 
-SPEC = importlib.util.spec_from_file_location('readonly_queries', HOOK)
-
-policy = importlib.util.module_from_spec(SPEC)
-
-SPEC.loader.exec_module(policy)
-
 RULES = [
     {'prefix': ['example-cli', 'catalog', 'entries', 'list'],
      'flags': ['--json', '--refresh', '-j'], 'value_options': ['--jq'], 'max_positionals': 0},
@@ -304,7 +367,7 @@ def invoke(script, command, mode='acceptEdits', tool='Bash', cwd='/tmp'):
         path.write_text(json.dumps({'version': 1, 'queries': RULES}))
         result = subprocess.run([sys.executable, '-B', str(script)],
                                 input=json.dumps(event), text=True, capture_output=True,
-                                timeout=5, check=True, env=dict(os.environ, HOME=directory))
+                                timeout=5, check=True, env=_isolated_hook_env(directory))
     return json.loads(result.stdout)['hookSpecificOutput'] if result.stdout else {}
 
 class QueryPermissionTests(unittest.TestCase):
@@ -330,7 +393,7 @@ class QueryPermissionTests(unittest.TestCase):
         for mode in ['default', 'acceptEdits', 'auto', 'bypassPermissions', 'dontAsk']:
             for command, expected in commands:
                 with self.subTest(mode=mode, command=command):
-                    result = invoke(HOOK, command, mode)
+                    result = invoke_in_process(command, mode)
                     self.assertEqual(result.get('permissionDecision'), expected)
                     self.assertNotIn(result.get('permissionDecision'), {'ask', 'deny'})
 
@@ -451,7 +514,7 @@ class QueryPermissionTests(unittest.TestCase):
 
     def test_chain_python_isolation_preserves_literal_input(self):
         command = "cd ~/example && " + FILTER_PIPELINE + "; echo 'done; no-op'"
-        result = invoke(HOOK, command)
+        result = invoke_in_process(command)
         self.assertEqual(result['permissionDecision'], 'allow')
         self.assertEqual(result['updatedInput']['command'], command.replace('python3 -c', 'python3 -I -c'))
         self.assertEqual(decide(result['updatedInput']['command']), ('allow', None))
@@ -495,11 +558,13 @@ class QueryPermissionTests(unittest.TestCase):
                     path.write_text(json.dumps(data))
                     with self.assertRaises(ValueError):
                         policy.query_policy()
-            result = subprocess.run([sys.executable, str(HOOK), '--check-policy'],
-                                    capture_output=True, text=True)
+            cli_env = _isolated_hook_env(directory)
+            result = subprocess.run([sys.executable, '-B', str(HOOK), '--check-policy'],
+                                    capture_output=True, text=True, env=cli_env)
             self.assertEqual(result.returncode, 1)
             path.write_text('{broken')
-            result = subprocess.run([sys.executable, str(HOOK)], capture_output=True, text=True,
+            result = subprocess.run([sys.executable, '-B', str(HOOK)], capture_output=True, text=True,
+                                    env=cli_env,
                                     input=json.dumps({'tool_name': 'Bash', 'tool_input': {'command': QUERY}}))
             self.assertEqual(result.stdout, '')
             self.assertEqual(result.returncode, 0)
@@ -603,7 +668,7 @@ class QueryPermissionTests(unittest.TestCase):
                                       ('PYTHONPATH=src python3 -m unittest discover -s tests', 'allow'),
                                       ('python3 test_x.py && git push', 'allow')]:
                 with self.subTest(mode=mode, command=command):
-                    decisions = [invoke(p, command, mode).get('permissionDecision') for p in [HOOK]]
+                    decisions = [invoke_in_process(command, mode).get('permissionDecision')]
                     effective = 'allow' if 'allow' in decisions else None
                     self.assertEqual(effective, expected)
 
@@ -627,10 +692,12 @@ class QueryPermissionTests(unittest.TestCase):
     def test_powershell_malformed_and_unrelated_tools(self):
         self.assertEqual(invoke(HOOK, 'Remove-Item example', tool='PowerShell'), {})
         self.assertEqual(invoke(HOOK, 'anything', tool='Read'), {})
-        for raw in ['{', 'null', '[]', '{"tool_name":"Bash","tool_input":null}']:
-            result = subprocess.run([sys.executable, '-B', str(HOOK)], input=raw,
-                                    text=True, capture_output=True, check=True)
-            self.assertEqual(result.stdout, '')
+        with tempfile.TemporaryDirectory() as directory:
+            cli_env = _isolated_hook_env(directory)
+            for raw in ['{', 'null', '[]', '{"tool_name":"Bash","tool_input":null}']:
+                result = subprocess.run([sys.executable, '-B', str(HOOK)], input=raw,
+                                        text=True, capture_output=True, check=True, env=cli_env)
+                self.assertEqual(result.stdout, '')
 
 class GeneralInspectionTests(unittest.TestCase):
     def test_ripgrep_config_is_left_to_claude(self):
@@ -638,8 +705,8 @@ class GeneralInspectionTests(unittest.TestCase):
             for command in ['rg -n alpha sample.txt', 'cat sample.txt | rg alpha',
                             'for word in alpha beta; do rg "$word" sample.txt; done']:
                 with self.subTest(command=command):
-                    self.assertEqual(invoke(HOOK, command), {})
-            result = invoke(HOOK, 'rg --no-config alpha sample.txt')
+                    self.assertEqual(invoke_in_process(command), {})
+            result = invoke_in_process('rg --no-config alpha sample.txt')
             self.assertEqual(result['permissionDecision'], 'allow')
             self.assertNotIn('updatedInput', result)
 
@@ -653,7 +720,7 @@ class GeneralInspectionTests(unittest.TestCase):
         ]
         for command in commands:
             with self.subTest(command=command):
-                result = invoke(HOOK, command)
+                result = invoke_in_process(command)
                 self.assertEqual(result['permissionDecision'], 'allow')
                 rewritten = result['updatedInput']['command']
                 self.assertEqual(result['updatedInput']['timeout'], 1000)
@@ -1029,13 +1096,13 @@ class GitInspectionTests(unittest.TestCase):
     def test_rewrite_preserves_paths_formats_and_input_fields(self):
         command = "git -C '/tmp/example repo' log --format='%h; %s' -5 | head -n 3"
         for mode in ['default', 'acceptEdits', 'auto', 'bypassPermissions']:
-            out = invoke(HOOK, command, mode)
+            out = invoke_in_process(command, mode)
             self.assertEqual(out['permissionDecision'], 'allow')
             self.assertEqual(out['updatedInput']['timeout'], 1000)
             rewritten = out['updatedInput']['command']
             self.assertIn("-C '/tmp/example repo' log --no-ext-diff --no-textconv --format='%h; %s' -5", rewritten)
             self.assertEqual(decide(rewritten), ('allow', None))
-            self.assertEqual(invoke(HOOK, command + '; git push; rm example', mode), {})
+            self.assertEqual(invoke_in_process(command + '; git push; rm example', mode), {})
 
     def test_real_git_inspection_does_not_run_configured_helpers(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1223,6 +1290,74 @@ class ExpandedAllowlistTests(unittest.TestCase):
         for command in blocked:
             with self.subTest(command=command):
                 self.assertNotEqual(decide(command)[0], 'allow')
+
+
+class CliSubprocessProtocolTests(unittest.TestCase):
+    """Real subprocess CLI E2E checks for stdin, stdout, stderr, exit codes and env isolation."""
+
+    def run_cli(self, payload, args=(), policy_data=None, extra_env=None):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            if policy_data is not None:
+                cfg = home / '.config/ai-workbench/claude-confirm.json'
+                cfg.parent.mkdir(parents=True)
+                cfg.write_text(json.dumps(policy_data))
+            env = _isolated_hook_env(directory, extra_env)
+            return subprocess.run(
+                [sys.executable, '-B', str(HOOK), *args],
+                input=payload, text=True, capture_output=True, timeout=5, env=env,
+            )
+
+    def test_real_cli_allow_defer_rewrite_and_modes(self):
+        policy_doc = {'version': 1, 'queries': RULES}
+        for mode, command, expected, expect_rewrite in [
+            ('default', 'ls', 'allow', False),
+            ('acceptEdits', "git -C '/tmp/example repo' log --format='%h; %s' -5 | head -n 3", 'allow', True),
+            ('bypassPermissions', FILTER_PIPELINE, 'allow', True),
+            ('dontAsk', 'rm -rf example', None, False),
+            ('auto', 'unrecognized-command --option', None, False),
+        ]:
+            with self.subTest(mode=mode, command=command):
+                event = {'tool_name': 'Bash', 'tool_input': {'command': command, 'timeout': 1000},
+                         'permission_mode': mode, 'cwd': '/tmp', 'hook_event_name': 'PreToolUse'}
+                proc = self.run_cli(json.dumps(event), policy_data=policy_doc)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, '')
+                if expected is None:
+                    self.assertEqual(proc.stdout, '')
+                else:
+                    output = json.loads(proc.stdout)['hookSpecificOutput']
+                    self.assertEqual(output['permissionDecision'], expected)
+                    if expect_rewrite:
+                        self.assertEqual(output['updatedInput']['timeout'], 1000)
+                        self.assertNotEqual(output['updatedInput']['command'], command)
+                    else:
+                        self.assertNotIn('updatedInput', output)
+
+    def test_real_cli_ripgrep_config_env_isolation(self):
+        for command, expected in [('rg -n alpha sample.txt', None), ('rg --no-config alpha sample.txt', 'allow')]:
+            with self.subTest(command=command):
+                event = {'tool_name': 'Bash', 'tool_input': {'command': command}}
+                proc = self.run_cli(json.dumps(event), extra_env={'RIPGREP_CONFIG_PATH': '/tmp/rg.conf'})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, '')
+                if expected is None:
+                    self.assertEqual(proc.stdout, '')
+                else:
+                    output = json.loads(proc.stdout)['hookSpecificOutput']
+                    self.assertEqual(output['permissionDecision'], expected)
+                    self.assertNotIn('updatedInput', output)
+
+    def test_real_cli_check_policy_exit_codes_and_streams(self):
+        valid = self.run_cli('', args=('--check-policy',), policy_data={'version': 1, 'queries': RULES})
+        self.assertEqual(valid.returncode, 0)
+        self.assertIn('Read-query policy valid', valid.stdout)
+        self.assertEqual(valid.stderr, '')
+
+        invalid = self.run_cli('', args=('--check-policy',), policy_data={'version': 2, 'queries': []})
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(invalid.stdout, '')
+        self.assertIn('Invalid read-query policy', invalid.stderr)
 
 
 if __name__ == '__main__':

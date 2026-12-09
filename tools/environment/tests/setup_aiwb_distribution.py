@@ -6,26 +6,37 @@ copies. Native client loading requires the separate project pilot; these checks
 do not replace that evidence. Standard library only, Python 3.9 compatible.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+
+sys.dont_write_bytecode = True
 
 from regression import ENV_DIR, Sandbox, base_profile
 
 
 REPO = Path(ENV_DIR).parent.parent
 SOURCE = REPO / "skills/setup-aiwb"
+_LOCAL = threading.local()
 
 
 def require(ok, message):
     if not ok:
         raise AssertionError(message)
-    print("PASS " + message)
+    line = "PASS " + message
+    buf = getattr(_LOCAL, "lines", None)
+    if buf is not None:
+        buf.append(line)
+    else:
+        print(line)
 
 
 def component(profile):
@@ -199,16 +210,73 @@ def upstream_baseline_contract():
                 profile + " distributes the standalone verifier")
 
 
+def _workers(limit):
+    raw = os.environ.get("AIWB_TEST_JOBS")
+    if raw:
+        try:
+            return max(1, min(int(raw), limit))
+        except ValueError:
+            pass
+    return max(1, min(os.cpu_count() or 1, limit))
+
+
+def _run_matt_baseline(root):
+    home = root / "matt-baseline-home"
+    home.mkdir(parents=True, exist_ok=True)
+    env = dict(
+        os.environ,
+        HOME=str(home),
+        XDG_CONFIG_HOME=str(home / ".config"),
+        XDG_DATA_HOME=str(home / ".local/share"),
+        XDG_STATE_HOME=str(home / ".local/state"),
+        GIT_CONFIG_GLOBAL=str(home / ".gitconfig"),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", str(Path(__file__).with_name("test_matt_baseline.py"))],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    buf = getattr(_LOCAL, "lines", None)
+    if proc.stdout:
+        if buf is not None:
+            buf.append(proc.stdout.rstrip("\n"))
+        else:
+            print(proc.stdout, end="")
+    if proc.returncode:
+        raise AssertionError("test_matt_baseline.py failed (rc=%d):\n%s" % (proc.returncode, proc.stdout))
+
+
+def _capture(fn, *args):
+    _LOCAL.lines = []
+    try:
+        fn(*args)
+        return _LOCAL.lines
+    finally:
+        _LOCAL.lines = None
+
+
 def main():
     upstream_baseline_contract()
-    subprocess.run([sys.executable, str(Path(__file__).with_name("test_matt_baseline.py"))],
-                   check=True)
     with tempfile.TemporaryDirectory(prefix="aiwb-setup-distribution-") as directory:
         root = Path(directory)
-        for profile in ("work-mac", "work-linux", "home-mac"):
-            fresh_install(root, profile)
-        upgrade(root)
-        missing_resource_control(root)
+        tasks = [
+            (_run_matt_baseline, (root,)),
+            (fresh_install, (root, "work-mac")),
+            (fresh_install, (root, "work-linux")),
+            (fresh_install, (root, "home-mac")),
+            (upgrade, (root,)),
+            (missing_resource_control, (root,)),
+        ]
+        workers = _workers(len(tasks))
+        if workers <= 1:
+            for fn, args in tasks:
+                fn(*args)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_capture, fn, *args) for fn, args in tasks]
+                for future in futures:
+                    for line in future.result():
+                        print(line)
     return 0
 
 
