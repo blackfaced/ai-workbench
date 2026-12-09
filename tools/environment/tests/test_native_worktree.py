@@ -2,11 +2,13 @@
 """Native-style Git creation: pre-config gate, no model and isolated HOME."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import unittest
+from unittest import mock
 import test_botmux_context as fixtures
 TOOLS=fixtures.TOOLS
 
@@ -251,6 +253,135 @@ print(json.dumps([{'role': 'developer', 'content': project + '\\n' + team},
         r=self.run_gate('--check-cwd',str(self.wt));self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(before,p.read_bytes())
         foreign=self.root/'foreign';self.git(self.repo,'worktree','add','-q','--detach',str(foreign));f=foreign/'.codex/config.toml';f.parent.mkdir();f.write_text('project_doc_max_bytes=1024\n')
         r=self.run_gate('--check-cwd',str(foreign));self.assertEqual(r.returncode,78);self.assertEqual(f.read_text(),'project_doc_max_bytes=1024\n')
+
+    def instrument_git_shim(self):
+        registry = json.loads(self.registry.read_text())
+        shim = Path(registry['native_worktree']['shim'])
+        log_path = self.root / 'shim-invocations.jsonl'
+        if log_path.exists():
+            log_path.unlink()
+        shim.write_text(
+            '#!' + sys.executable + '\n'
+            'import json, os, runpy, sys\n'
+            'with open(' + repr(str(log_path)) + ', "a", encoding="utf-8") as handle:\n'
+            '    handle.write(json.dumps({"argv": sys.argv[1:], "preparing": os.environ.get("AIWB_NATIVE_WORKTREE_PREPARING")}) + "\\n")\n'
+            'sys.path.insert(0, ' + repr(str(TOOLS)) + ')\n'
+            'sys.argv = ["native_worktree.py", "--registry", ' + repr(str(self.registry)) + ', "--git", "--", *sys.argv[1:]]\n'
+            'runpy.run_path(' + repr(str(TOOLS / 'native_worktree.py')) + ', run_name="__main__")\n'
+        )
+        shim.chmod(0o755)
+        registry['native_worktree']['shim_sha256'] = hashlib.sha256(shim.read_bytes()).hexdigest()
+        self.registry.write_text(json.dumps(registry))
+        return shim, log_path
+
+    def test_worktree_materialization_does_not_recurse_through_git_shim(self):
+        shim, log_path = self.instrument_git_shim()
+        shim_link = self.root / 'shim-link'
+        shim_link.symlink_to(shim.parent)
+        extra_path = os.pathsep.join([str(shim_link), str(shim.parent) + '/', str(shim.parent)])
+        native_text = self.native.read_text(encoding='utf-8')
+        marker = "if '--worktree' in sys.argv:\n"
+        self.native.write_text(
+            native_text.replace(
+                marker,
+                marker + ' os.environ["PATH"]=' + repr(extra_path) + '+os.pathsep+os.environ["PATH"]\n',
+                1,
+            ),
+            encoding='utf-8',
+        )
+        result = self.direct('--worktree', 'exec', 'prompt')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertEqual(payload['status'], 'PASS')
+        self.assertTrue(payload['first_start_private_loaded'])
+        token = json.loads(next((self.root / 'pending').glob('*.json')).read_text())
+        self.assertEqual(token['status'], 'PASS')
+        self.assertEqual(token['target'], str(self.target))
+
+        invocations = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(
+            [entry['argv'] for entry in invocations],
+            [
+                ['worktree', 'add', '--detach', '--no-checkout', str(self.target), 'HEAD'],
+                ['-C', str(self.target), '--work-tree=.', 'reset', '--hard', '--no-recurse-submodules', 'HEAD'],
+            ],
+        )
+        self.assertTrue(all(entry['preparing'] is None for entry in invocations))
+
+    def test_git_shim_derecursion_preserves_blocking_identity_and_path_edge_cases(self):
+        shim, log_path = self.instrument_git_shim()
+
+        # 1. Tampering with shim/git without updating shim_sha256 still blocks startup.
+        original = shim.read_text(encoding='utf-8')
+        shim.write_text(original + '# tampered\n', encoding='utf-8')
+        tampered = self.direct('--worktree', 'exec', 'prompt')
+        self.assertEqual(tampered.returncode, 78, tampered.stderr)
+        self.assertIn('registered source drift', tampered.stderr)
+        self.assertFalse((self.root / 'pending').exists() and list((self.root / 'pending').glob('*.json')))
+        shim.write_text(original, encoding='utf-8')
+
+        # 2. Identity drift during materialization blocks, writes BLOCKED token/failure,
+        #    withholds PASS/receipt, and does not recurse through shim/git.
+        pending_dir = self.root / 'pending'
+        pending_dir.mkdir(exist_ok=True, mode=0o700)
+        token_path = pending_dir / 'drift-token.json'
+        token_path.write_text(json.dumps({
+            'status': 'MATERIALIZING',
+            'source': str(self.repo),
+            'common_dir': str(self.root / 'unrelated-common-dir'),
+            'client': 'codex',
+            'target': str(self.wt),
+            'pid': os.getpid(),
+            'rules_revision': None,
+        }))
+        env = dict(
+            self.env,
+            AIWB_NATIVE_WORKTREE_TOKEN=str(token_path),
+            PATH=str(shim.parent) + os.pathsep + self.env['PATH'],
+        )
+        drift = subprocess.run(
+            [str(shim), '-C', str(self.wt), '--work-tree=.', 'reset', '--hard', 'HEAD'],
+            cwd=self.repo, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(drift.returncode, 78, drift.stderr)
+        self.assertIn('native checkout identity drift', drift.stderr)
+        self.assertEqual(json.loads(token_path.read_text())['status'], 'BLOCKED')
+        self.assertFalse((self.wt / '.ai-workbench/project-context/native-worktree-startup.json').exists())
+        failures = list((self.root / 'failures').glob('*.json'))
+        self.assertTrue(failures)
+        self.assertEqual(json.loads(failures[0].read_text())['status'], 'BLOCKED')
+        invocations = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(len(invocations), 1)
+
+        # 3. Path stripping edge cases: duplicates, symlinks, trailing slashes, empty/unset PATH.
+        if str(TOOLS) not in sys.path:
+            sys.path.insert(0, str(TOOLS))
+        import native_worktree
+        shim_link = self.root / 'shim-edge-link'
+        shim_link.symlink_to(shim.parent)
+        raw = os.pathsep.join([
+            str(shim.parent),
+            str(shim.parent) + '/',
+            '/usr/bin',
+            str(shim_link),
+            str(shim_link) + '/',
+            '/bin',
+            str(shim.parent),
+        ])
+        self.assertEqual(native_worktree._strip_shim_from_path(shim.parent, raw), os.pathsep.join(['/usr/bin', '/bin']))
+        self.assertEqual(native_worktree._strip_shim_from_path(shim.parent, ''), '')
+        self.assertIsNone(native_worktree._strip_shim_from_path(shim.parent, None))
+
+        registry = {'native_worktree': {'shim': str(shim)}}
+        with mock.patch.dict(os.environ, {}, clear=True):
+            native_worktree._disarm_shim_path(registry)
+            self.assertNotIn('PATH', os.environ)
+        with mock.patch.dict(os.environ, {'PATH': ''}, clear=True):
+            native_worktree._disarm_shim_path(registry)
+            self.assertEqual(os.environ['PATH'], '')
+        with mock.patch.dict(os.environ, {'PATH': os.pathsep.join([str(shim.parent), str(shim_link) + '/'])}, clear=True):
+            native_worktree._disarm_shim_path(registry)
+            self.assertNotIn('PATH', os.environ)
 
 
 if __name__=='__main__':unittest.main()
