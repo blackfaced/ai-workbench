@@ -125,6 +125,7 @@ cc-dispatch resume --bg --workspace-write <session-id> <目录> <任务>
 6–8 位前缀。命令显示双方最近落盘的权限模式和工作目录，并核对接收端 cwd 是否等于
 指定的 worktree 目录。会话登记目录不同时也会列出。权限档无法从记录确定时显示未知。
 在 Claude Code 的 Bash 工具里，发送端默认取当前会话 ID。终端可用 `--from` 指定发送端。
+用 `--to` 指定接收端的实际会话 ID，也可用 `--to-name` 按唯一的本机登记名称查找。
 
 查询消息时，追加 `--message-id <msg_id>`，使用发送端 `SendMessage` 返回的
 完整消息 ID。已入箱表示收到入箱回执，已读仍待确认。后续回执可更新为待审批、
@@ -190,16 +191,15 @@ cc-dispatch resume --bg --workspace-write <session-id> <目录> <任务>
   已核验 live peer 地址与 cwd 后，后续消息可走原生工具。用户选择其他 harness 或指定
   Claude 原生通信 / 原生 resume 时沿用所选流程，缺少本工具不阻挡显式选择；
   同仓 subagent 和简单只读工作不需派发。授权边界见 [Skill](../../skills/cc-dispatch/SKILL.md#授权边界)。
-- **运行中的 worker 不能 resume**。先 `claude stop <id>`，或 `claude attach <id>`
-  进入它的终端继续。
+- **运行中的 worker 不能 resume**。用 `claude attach <id>` 进入现有终端，或等它退出后续跑。
 - **未信任目录不能起 worker**。`claude --bg` 会直接拒绝；`resume` 走 `-p` 模式，
   跳过信任弹窗可以跑。
 - **会话名不能含 `/` 或空白**。名字是跨会话消息的寻址键，带分隔符会难以定位。
 - **`resume` 也校验目录存在**。目录不存在时报"目录不存在"，不会把 cwd 错误误报成
   找不到可执行文件。
-- **worker 无响应时**先看 `claude logs <id>`。出现 `Connection refused` 说明环境
-  被污染——不要手工 `claude --bg`，用本工具。若看到权限确认弹窗且状态是 `waiting`，
-  说明用了过强的权限要求，杀掉后用 `--permission-mode` 调整。
+- **worker 无响应时**先看 `claude logs <id>`。出现 `Connection refused` 时，用本工具
+  派发可避免继承失效的转发配置。若状态是 `waiting`，先确认等待的是工具审批还是消息送达。
+  工具审批交给目标会话中的用户处理，消息送达按[回执](#检查会话与消息)处理。
 
 ## 测试
 

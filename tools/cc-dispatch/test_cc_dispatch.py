@@ -380,7 +380,7 @@ class TestResumeGuard(ConfigTestCase):
              mock.patch.object(cd, "is_session_running", return_value=True):
             with self.assertRaises(cd.DispatchError) as ctx:
                 cd.cmd_resume(args)
-        self.assertIn("claude stop", str(ctx.exception))
+        self.assertIn("claude attach", str(ctx.exception))
 
 
 class TestArgValidation(unittest.TestCase):
@@ -802,16 +802,28 @@ class TestPreflight(ConfigTestCase):
         self.assertIn(f"登记目录 {self._td.name}", out)
         self.assertIn("与接收端 cwd 匹配", out)
 
-    def test_preflight_uses_current_session_and_native_short_target(self):
+    def test_preflight_uses_current_session_and_unique_registered_name(self):
+        registry = Path(self._td.name) / "sessions"
+        registry.mkdir()
+        (registry / "100.json").write_text(json.dumps({
+            "sessionId": self.target, "name": "example-worker", "cwd": self.worktree,
+        }), encoding="utf-8")
+        args = ["preflight", self.worktree, "--to-name", "example-worker"]
         out = io.StringIO()
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": self.sender}), \
              mock.patch.object(cd, "claude_home", return_value=self._td.name), \
              mock.patch.object(cd.subprocess, "run", side_effect=AssertionError), \
              redirect_stdout(out):
-            rc = cd.main(["preflight", self.worktree, "--to", self.target[:6]])
-        self.assertEqual(rc, 0)
+            self.assertEqual(cd.main(args), 0)
+            (registry / "101.json").write_text(json.dumps({
+                "sessionId": self.sender, "name": "example-worker",
+            }), encoding="utf-8")
+            error = io.StringIO()
+            with redirect_stderr(error):
+                self.assertEqual(cd.main(args), 2)
         self.assertIn(f"发送端 {self.sender}", out.getvalue())
         self.assertIn(f"接收端 {self.target}", out.getvalue())
+        self.assertIn("名称对应多个会话", error.getvalue())
 
     def test_default_resume_reports_drift_before_launch_and_keeps_permissions(self):
         cfg_path = self.home.write_config()

@@ -99,14 +99,14 @@ cc-dispatch check   # 配置是否可用，不启动会话
 ## 复用已有会话
 
 1. 用原生 `ListAgents` 核验 live peer 的地址，同名条目用返回的标识消歧。
-2. 发消息前运行 `cc-dispatch preflight <目标 worktree> --to <接收端会话 ID>`。
-   接收端用完整会话 ID 或原生列表中的唯一短 ID。发送端默认取 `CLAUDE_CODE_SESSION_ID`，
-   缺失时用 `--from <发送端会话 ID>`。
+2. 发消息前运行 `cc-dispatch preflight <目标 worktree> --to <接收端会话 ID>`。原生列表
+   仅提供消息寻址标识时，用 `--to-name <唯一的本机登记名称>` 核验。发送端默认取
+   `CLAUDE_CODE_SESSION_ID`，缺失时用 `--from <发送端会话 ID>`。
    对照原生列表和检查结果，确认目标是同一会话和 worktree。目录不匹配或无法核验时先报告，
    等目标核实后再派发。权限档不匹配时先提示消息可能待人确认，沿用原有授权。
-3. 用原生 `SendMessage` 发送并记录 `msg_id`。等回复或订阅完成通知前，以同一组参数运行
-   `preflight` 并追加 `--message-id <msg_id>`。后续收到原生投递通知时，按该消息 ID
-   更新等待状态。
+3. 用原生 `SendMessage` 发送并记录 `msg_id`。等回复或订阅完成通知前，用已核验的
+   会话 ID 运行 `preflight` 并追加 `--message-id <msg_id>`。后续收到原生投递通知时，
+   按该消息 ID 更新等待状态。
 
 - **待审批、已过期或已拒绝**：结束这次回复等待并报告状态，保留原回执。待审批时提示用户到
   接收端确认。只有用户明确要求再次发送时才重发。
@@ -120,8 +120,7 @@ cc-dispatch check   # 配置是否可用，不启动会话
 `cwd` 字段，与目标目录不符就拒绝。这道检查拦的是实测事故：把 A 仓的会话在 B 仓目录
 resume，它会在 B 仓静默运行、改错仓的文件，CLI 不报任何错。
 
-**运行中的 worker 不能 resume**。先 `claude stop <id>`，或 `claude attach <id>`
-进入它的终端继续。工具会提示该用哪条。
+**运行中的 worker 不能 resume**。用 `claude attach <id>` 进入它的终端，或等它退出后续跑。
 
 **工具寻址依赖与目标能力分开核验**。已测 `entrypoint=cli` 样本（交互 / 后台）可收发；
 已测 `sdk-ts` 嵌入样本未收到消息，且 transcript 不在本工具读取的

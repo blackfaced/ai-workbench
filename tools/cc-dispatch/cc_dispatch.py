@@ -673,15 +673,33 @@ def preflight_transcript(session_id: str) -> Path:
     return matches[0]
 
 
-def registered_session_directories(session_ids: set[str]) -> dict[str, str]:
-    latest = {}
+def session_registrations():
     for path in (Path(claude_home()) / "sessions").glob("*.json"):
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if not isinstance(record, dict):
-            continue
+        if isinstance(record, dict):
+            yield record
+
+
+def registered_session_id(name: str) -> str:
+    matches = set()
+    for record in session_registrations():
+        session_id = record.get("sessionId")
+        if record.get("name") == name and isinstance(session_id, str) and re.fullmatch(
+            UUID_PATTERN, session_id
+        ):
+            matches.add(session_id)
+    if len(matches) != 1:
+        problem = "名称对应多个会话" if matches else "找不到登记名称"
+        raise DispatchError(f"接收端{problem}，请用 --to 指定已核验的会话 ID")
+    return matches.pop()
+
+
+def registered_session_directories(session_ids: set[str]) -> dict[str, str]:
+    latest = {}
+    for record in session_registrations():
         session_id, cwd = record.get("sessionId"), record.get("cwd")
         if (
             isinstance(session_id, str) and session_id in session_ids
@@ -773,7 +791,8 @@ def cmd_preflight(args) -> int:
     if args.message_id and not re.fullmatch(UUID_PATTERN, args.message_id):
         raise DispatchError("消息 ID 应为 SendMessage 返回的完整 UUID")
     sender = preflight_transcript(sender_id)
-    target = preflight_transcript(args.target)
+    target_id = args.target or registered_session_id(args.target_name)
+    target = preflight_transcript(target_id)
     sender_state = read_preflight_transcript(sender, args.message_id)
     target_state = read_preflight_transcript(target)
     registered = registered_session_directories({sender.stem, target.stem})
@@ -1098,8 +1117,7 @@ def cmd_resume(args) -> int:
     if is_session_running(session_id):
         raise DispatchError(
             f"session {session_id[:8]} 还在后台运行，不能直接 resume。\n"
-            f"先 `claude stop {session_id[:8]}`，或 `claude attach "
-            f"{session_id[:8]}` 进入它的终端继续对话。"
+            f"用 `claude attach {session_id[:8]}` 进入它的终端，或等会话退出后续跑。"
         )
     cfg = load_config()
     provider_name = _opt_str(args, "provider", "sub_provider", default="default")
@@ -1302,7 +1320,9 @@ def main(argv=None) -> int:
     pf = sub.add_parser("preflight", help="只读检查会话权限档、目标 worktree 和消息回执")
     pf.add_argument("directory", help="预期的目标 worktree 目录")
     pf.add_argument("--from", dest="sender", help="发送端会话 ID，默认取 Claude 当前会话")
-    pf.add_argument("--to", dest="target", required=True, help="接收端会话 ID")
+    peer = pf.add_mutually_exclusive_group(required=True)
+    peer.add_argument("--to", dest="target", help="接收端会话 UUID 或唯一前缀")
+    peer.add_argument("--to-name", dest="target_name", help="接收端唯一的本机会话登记名称")
     pf.add_argument("--message-id", help="可选，查询发送端 SendMessage 回执的完整 msg_id")
     pf.set_defaults(func=cmd_preflight)
 
