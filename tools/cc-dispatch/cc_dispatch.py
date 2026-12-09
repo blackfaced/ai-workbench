@@ -645,6 +645,7 @@ def assert_resume_dir(session_id: str, target_dir: str,
 # ------------------------------------------------------------------ 只读派发检查
 
 UUID_PATTERN = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+SESSION_PREFIX_PATTERN = r"[0-9a-f]{6,8}"
 PERMISSION_CLASSES = {
     "default": "prompting", "acceptEdits": "prompting",
     "dontAsk": "prompting", "auto": "prompting",
@@ -656,11 +657,12 @@ DELIVERY_NOTICES = {
     "approved and released to that session": "已批准投递",
     "refused by that session": "已拒绝",
 }
+BLOCKED_DELIVERIES = {"待审批", "已过期", "已拒绝"}
 
 
 def preflight_transcript(session_id: str) -> Path:
-    if not re.fullmatch(rf"(?:[0-9a-f]{{8}}|{UUID_PATTERN})", session_id):
-        raise DispatchError("会话 ID 应为完整 UUID 或 8 位前缀")
+    if not re.fullmatch(rf"(?:{SESSION_PREFIX_PATTERN}|{UUID_PATTERN})", session_id):
+        raise DispatchError("会话 ID 应为完整 UUID 或 6–8 位前缀")
     matches = [
         path for path in Path(projects_root()).glob(f"*/{session_id}*.jsonl")
         if re.fullmatch(UUID_PATTERN, path.stem) and path.is_file()
@@ -760,10 +762,17 @@ def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict
     return {"cwd": cwd, "mode": mode_label, "class": permission_class, "delivery": delivery}
 
 
+def permission_classes_differ(first: str, second: str) -> bool:
+    return first != second and "未知" not in (first, second)
+
+
 def cmd_preflight(args) -> int:
+    sender_id = args.sender or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not sender_id:
+        raise DispatchError("缺少发送端会话 ID，请传 --from")
     if args.message_id and not re.fullmatch(UUID_PATTERN, args.message_id):
         raise DispatchError("消息 ID 应为 SendMessage 返回的完整 UUID")
-    sender = preflight_transcript(args.sender)
+    sender = preflight_transcript(sender_id)
     target = preflight_transcript(args.target)
     sender_state = read_preflight_transcript(sender, args.message_id)
     target_state = read_preflight_transcript(target)
@@ -788,11 +797,55 @@ def cmd_preflight(args) -> int:
         match = "与接收端 cwd 匹配"
     print(f"目标 worktree {worktree or '/'}  {match}")
     sender_class, target_class = sender_state["class"], target_state["class"]
-    if sender_class != target_class and "未知" not in (sender_class, target_class):
+    if permission_classes_differ(sender_class, target_class):
         print("双方权限档不同，按 Claude Code 默认入站规则可能需要确认")
     if args.message_id:
-        print(f"发送端回执 {args.message_id}  {sender_state['delivery']}")
+        delivery = sender_state["delivery"]
+        print(f"发送端回执 {args.message_id}  {delivery}")
+        if delivery in BLOCKED_DELIVERIES:
+            print("停止等待回复，保留回执，不自动重发")
     return 0
+
+
+def report_resume_preflight(session_id: str, directory: str, mode: str) -> None:
+    """Report recorded and requested permission classes before launching a resume."""
+    try:
+        target = preflight_transcript(session_id)
+        state = read_preflight_transcript(target)
+    except DispatchError:
+        print("续跑预检：旧会话权限档未知", file=sys.stderr)
+        return
+
+    cwd = state["cwd"]
+    if cwd and _norm(cwd) != _norm(directory):
+        print(f"续跑预检：最近记录的 cwd {cwd} 与目标 worktree {directory} 不匹配",
+              file=sys.stderr)
+    elif cwd is None:
+        print("续跑预检：最近记录的 cwd 未知", file=sys.stderr)
+
+    target_class = PERMISSION_CLASSES.get(mode, "未知")
+    recorded_mode, recorded_class = state["mode"], state["class"]
+    if permission_classes_differ(recorded_class, target_class):
+        print(f"续跑预检：旧会话 {recorded_mode} / {recorded_class} 与本次 "
+              f"{mode} / {target_class} 权限档不同", file=sys.stderr)
+    elif "未知" in (recorded_class, target_class):
+        print(f"续跑预检：旧会话 {recorded_mode} / {recorded_class}，"
+              f"本次 {mode} / {target_class}", file=sys.stderr)
+
+    sender_id = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not sender_id:
+        return
+    try:
+        sender = read_preflight_transcript(preflight_transcript(sender_id))
+    except DispatchError:
+        print("续跑预检：发送端权限档未知", file=sys.stderr)
+        return
+    if permission_classes_differ(sender["class"], target_class):
+        print(f"续跑预检：发送端 {sender['mode']} / {sender['class']} 与本次 "
+              f"{mode} / {target_class} 权限档不同，后续消息可能需要确认",
+              file=sys.stderr)
+    elif sender["class"] == "未知":
+        print("续跑预检：发送端权限档未知", file=sys.stderr)
 
 
 # ------------------------------------------------------------------ 参数校验
@@ -1032,32 +1085,36 @@ def cmd_start(args) -> int:
 
 
 def cmd_resume(args) -> int:
-    if not args.session_id:
+    session_id = args.session_id
+    if not session_id:
         raise DispatchError("缺少 session id")
     if not args.prompt.strip():
         raise DispatchError("缺少任务内容")
     if not os.path.isdir(os.path.expanduser(args.directory)):
         raise DispatchError(f"目录不存在：{args.directory}")
-    assert_resume_dir(args.session_id, args.directory)
-    if is_session_running(args.session_id):
+    if re.fullmatch(SESSION_PREFIX_PATTERN, session_id):
+        session_id = preflight_transcript(session_id).stem
+    assert_resume_dir(session_id, args.directory)
+    if is_session_running(session_id):
         raise DispatchError(
-            f"session {args.session_id[:8]} 还在后台运行，不能直接 resume。\n"
-            f"先 `claude stop {args.session_id[:8]}`，或 `claude attach "
-            f"{args.session_id[:8]}` 进入它的终端继续对话。"
+            f"session {session_id[:8]} 还在后台运行，不能直接 resume。\n"
+            f"先 `claude stop {session_id[:8]}`，或 `claude attach "
+            f"{session_id[:8]}` 进入它的终端继续对话。"
         )
     cfg = load_config()
     provider_name = _opt_str(args, "provider", "sub_provider", default="default")
     provider = resolve_provider(cfg, provider_name)
+    perms = _resolve_cli_permissions(cfg, args)
+    report_resume_preflight(session_id, args.directory, perms["permission_mode"])
     provider, probe_results = select_provider_model(
         provider, cli_model=_opt_str(args, "model", "sub_model")
     )
     summary = _format_probe_summary(provider.get("model", ""), probe_results)
     if summary:
         print(summary, file=sys.stderr)
-    perms = _resolve_cli_permissions(cfg, args)
     settings_path = materialize_provider_settings(provider)
     argv = build_resume_argv(
-        args.session_id,
+        session_id,
         args.prompt,
         permission_mode=perms["permission_mode"],
         disallowed_tools=perms["disallowed_tools"],
@@ -1244,7 +1301,7 @@ def main(argv=None) -> int:
 
     pf = sub.add_parser("preflight", help="只读检查会话权限档、目标 worktree 和消息回执")
     pf.add_argument("directory", help="预期的目标 worktree 目录")
-    pf.add_argument("--from", dest="sender", required=True, help="发送端会话 ID")
+    pf.add_argument("--from", dest="sender", help="发送端会话 ID，默认取 Claude 当前会话")
     pf.add_argument("--to", dest="target", required=True, help="接收端会话 ID")
     pf.add_argument("--message-id", help="可选，查询发送端 SendMessage 回执的完整 msg_id")
     pf.set_defaults(func=cmd_preflight)

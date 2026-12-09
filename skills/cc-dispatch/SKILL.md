@@ -1,6 +1,6 @@
 ---
 name: cc-dispatch
-description: Claude Code 跨目录/跨仓会话的默认创建、恢复与查看入口；用户选择 Claude 或未指定其他 harness 时使用。已核验 live peer 的后续消息走原生工具；同仓 subagent 和简单只读任务留在当前会话。
+description: Claude Code 跨目录/跨仓会话的默认创建、恢复与查看入口。复用已有会话前检查权限档和 worktree，按原生消息回执处理等待。同仓 subagent 和简单只读任务留在当前会话。
 ---
 
 # cc-dispatch
@@ -13,7 +13,7 @@ description: Claude Code 跨目录/跨仓会话的默认创建、恢复与查看
 
 - 用户显式选择优先于默认：选择 Codex、Trae 等 harness，或指定 Claude 原生通信 / 原生 resume 时，沿用所选流程，核验其目标身份与实际能力。
 - 未显式选择其他流程且 Claude 跨目录/跨仓需要新建或恢复会话时，默认用本工具；先确认目标目录与任务范围。
-- 已核验 live peer 的地址和实际 cwd 后，后续对话可用原生 `ListAgents` / `SendMessage`。
+- 已有 live peer 的后续对话先走[复用已有会话](#复用已有会话)，消息仍走原生工具。
 - 同仓 subagent 用当前客户端的 subagent 能力；简单只读任务直接完成。跨仓本身不要求派发。
 - 默认流程需要本工具而入口不存在时，报告安装缺口；固定版本安装见 [工具 README](../../tools/cc-dispatch/README.md#固定版本本机安装)。缺少本工具不阻挡用户显式选择的原生流程；安装和权限变更仍需用户直接批准。
 
@@ -83,6 +83,7 @@ cc-dispatch resume --bg <session-id> <目录> <任务>   # 以常驻后台会话
 ```
 
 单轮短任务用默认 `-p`；需要把已停止的 worker 重新拉回后台继续多轮协作时加 `--bg`。
+命令会在启动前核对会话归属，提示最近记录的 cwd 或权限档差异。
 
 完成判据：`-p` 输出里有模型的实际回答（非报错）；`--bg` 时 `list` 出现该会话且 `cwd` 正确。
 
@@ -95,10 +96,23 @@ cc-dispatch check   # 配置是否可用，不启动会话
 
 状态 `done` 的 worker 仍可被消息唤醒；`working` 的不能 `resume`。
 
-## 多轮
+## 复用已有会话
 
-worker 起来后，用原生列表核验地址和实际 cwd，再向绑定的 live peer 发消息，不必再走脚本。
-派发时的任务算第一轮，之后每轮保持上下文；同名条目用返回的标识消歧。
+1. 用原生 `ListAgents` 核验 live peer 的地址，同名条目用返回的标识消歧。
+2. 发消息前运行 `cc-dispatch preflight <目标 worktree> --to <接收端会话 ID>`。
+   接收端用完整会话 ID 或原生列表中的唯一短 ID。发送端默认取 `CLAUDE_CODE_SESSION_ID`，
+   缺失时用 `--from <发送端会话 ID>`。
+   对照原生列表和检查结果，确认目标是同一会话和 worktree。目录不匹配或无法核验时先报告，
+   等目标核实后再派发。权限档不匹配时先提示消息可能待人确认，沿用原有授权。
+3. 用原生 `SendMessage` 发送并记录 `msg_id`。等回复或订阅完成通知前，以同一组参数运行
+   `preflight` 并追加 `--message-id <msg_id>`。后续收到原生投递通知时，按该消息 ID
+   更新等待状态。
+
+- **待审批、已过期或已拒绝**：结束这次回复等待并报告状态，保留原回执。待审批时提示用户到
+  接收端确认。只有用户明确要求再次发送时才重发。
+- **已入箱或已批准投递**：继续等待与该任务对应的回复或一次完成通知。目标的实际答复或验证
+  证据用于判断任务结果。
+- **回执未知**：报告缺口，保留消息 ID。收到可核验回执后再决定是否等待。
 
 ## 边界
 
@@ -114,8 +128,8 @@ resume，它会在 B 仓静默运行、改错仓的文件，CLI 不报任何错�
 `~/.claude/projects/` 下，不能由本工具 resume。样本结果不代表所有 `sdk-ts` 目标。
 `~/.claude/sessions/<pid>.json` 的 `entrypoint` 仅作线索，不作为统一禁用判据。
 
-本工具依赖 CLI transcript 和后台 8 位短 id；已测 `claude agents --json` 交互条目
-没有该 `id`，这是工具寻址限制。原生路由逐目标核验地址、实际 cwd、版本与入站能力，
+本工具依赖 CLI transcript。后台列表含 8 位短 ID，交互会话优先用原生 `ListAgents`
+确定标识。原生路由逐目标核验地址、实际 cwd、版本与入站能力，
 分别记录送达、目标处理和匹配回报；列表可见或发送 ACK 不等于完成。
 
 **未信任目录不能起 worker**。`claude --bg` 直接拒绝；`resume` 走 `-p` 模式跳过信任
@@ -124,13 +138,9 @@ resume，它会在 B 仓静默运行、改错仓的文件，CLI 不报任何错�
 **worker 无响应时**先 `claude logs <id>`：
 
 - `Connection refused` → 环境被污染，不要手工 `claude --bg`，用本工具。
-- 权限确认弹窗且状态 `waiting` → 当前权限模式需要交互确认，`claude stop` 后换
-  `--permission-mode` 重新派发，或用 `resume --bg` 切换模式续跑。
+- 权限确认弹窗且状态 `waiting` → 报告当前会话的确认位置，交给用户在目标会话处理。
 - 状态 `done` 但没有产出 → 动作被 `dontAsk` 或硬护栏拒绝，读它的最终回答确认被拒的是哪一步。
-- 跨会话消息未立刻送达 → 若 router 与 worker 跨权限大类（如 `acceptEdits` 属
-  `prompting` 档而 worker 用 `bypassPermissions` 属 `bypass` 档），Claude Code 会双向
-  暂挂消息待人确认（默认 5 分钟超时过期）；建议优先用 `dontAsk` + `workspace_write`
-  保持同档位。
+- 跨会话消息未立刻送达 → 按[复用已有会话](#复用已有会话)核对该消息的回执。
 
 ## 授权边界
 

@@ -19,7 +19,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -802,18 +802,62 @@ class TestPreflight(ConfigTestCase):
         self.assertIn(f"登记目录 {self._td.name}", out)
         self.assertIn("与接收端 cwd 匹配", out)
 
+    def test_preflight_uses_current_session_and_native_short_target(self):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": self.sender}), \
+             mock.patch.object(cd, "claude_home", return_value=self._td.name), \
+             mock.patch.object(cd.subprocess, "run", side_effect=AssertionError), \
+             redirect_stdout(out):
+            rc = cd.main(["preflight", self.worktree, "--to", self.target[:6]])
+        self.assertEqual(rc, 0)
+        self.assertIn(f"发送端 {self.sender}", out.getvalue())
+        self.assertIn(f"接收端 {self.target}", out.getvalue())
+
+    def test_default_resume_reports_drift_before_launch_and_keeps_permissions(self):
+        cfg_path = self.home.write_config()
+        self.append(self.target_log, self.target, type="user", cwd=self._td.name)
+        self.append(self.sender_log, self.sender, type="permission-mode",
+                    permissionMode="bypassPermissions")
+        warnings = io.StringIO()
+
+        def fake_run(argv, cwd, provider):
+            self.assertIn("与目标 worktree", warnings.getvalue())
+            self.assertIn("旧会话 bypassPermissions / bypass", warnings.getvalue())
+            self.assertIn("发送端 bypassPermissions / bypass", warnings.getvalue())
+            self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+            self.assertEqual(argv[argv.index("--resume") + 1], self.target)
+            self.assertEqual(cwd, self.worktree)
+            return 0
+
+        with mock.patch.dict(os.environ, {
+            "CC_DISPATCH_CONFIG": cfg_path, "CLAUDE_CODE_SESSION_ID": self.sender,
+        }), mock.patch.object(cd, "claude_home", return_value=self._td.name), \
+             mock.patch.object(cd, "is_session_running", return_value=False), \
+             mock.patch.object(cd, "resolve_binary", return_value="/bin/claude"), \
+             mock.patch.object(cd, "_run", side_effect=fake_run) as run, \
+             redirect_stderr(warnings):
+            rc = cd.main(["resume", self.target[:6], self.worktree, "continue"])
+        self.assertEqual(rc, 0)
+        run.assert_called_once()
+
     def test_tracks_each_delivery_notice_after_inbox_ack(self):
         options = (self.worktree, "--message-id", self.message_id)
         self.append(self.sender_log, self.sender, type="user", toolUseResult={
             "msg_id": self.message_id, "success": True,
             "message": "Example message; in that session's inbox, not yet read by its Claude",
         })
-        self.assertIn("已入箱（尚无已读回执）", self.preflight(*options))
+        inbox = self.preflight(*options)
+        self.assertIn("已入箱（尚无已读回执）", inbox)
+        self.assertNotIn("停止等待回复", inbox)
         self.notice("held by that session", self.message_id)
         self.notice("not approved before expiry", self.target)
-        self.assertIn("待审批", self.preflight(*options))
+        held = self.preflight(*options)
+        self.assertIn("待审批", held)
+        self.assertIn("停止等待回复，保留回执，不自动重发", held)
         self.notice("not approved before expiry", self.message_id)
-        self.assertIn("已过期", self.preflight(*options))
+        expired = self.preflight(*options)
+        self.assertIn("已过期", expired)
+        self.assertIn("停止等待回复，保留回执，不自动重发", expired)
         self.assertIn("未知（无可识别回执）", self.preflight(
             self.worktree, "--message-id", self.sender,
         ))
