@@ -326,6 +326,220 @@ print(json.dumps([
         self.assertIn('project_instructions',r.stderr)
 
 
+class BotmuxShellReuse(unittest.TestCase):
+    setUp = Startup.setUp
+    git = Startup.git
+    run_gate = Startup.run_gate
+    pane_script = Startup.pane_script
+    pane_args = Startup.pane_args
+
+    def record_installer_runs(self):
+        log = self.root / 'installer.log'
+        self.installer.write_text(
+            '#!' + sys.executable + '\n'
+            'import runpy, sys\n'
+            'from pathlib import Path\n'
+            f'with Path({str(log)!r}).open("a", encoding="utf-8") as fh:\n'
+            '    fh.write(" ".join(sys.argv[1:]) + "\\n")\n'
+            f'sys.path.insert(0, {str(TOOLS)!r})\n'
+            f'runpy.run_path({str(TOOLS / "project_context.py")!r}, run_name="__main__")\n'
+        )
+        self.installer.chmod(0o755)
+        registry = json.loads(self.registry.read_text())
+        registry['installer']['sha256'] = hashlib.sha256(self.installer.read_bytes()).hexdigest()
+        self.registry.write_text(json.dumps(registry))
+        return log
+
+    def shell_launch(self, command):
+        return self.run_gate('--shell', '/bin/bash', '--', '-i', '-c', command, '_', str(self.wt), 'unused')
+
+    def test_shell_reuses_receipt_and_check_cwd_always_reverifies(self):
+        log = self.record_installer_runs()
+        receipt = self.wt / '.ai-workbench/project-context/botmux-startup.json'
+
+        first = self.shell_launch('printf first > "$1/out"')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual((self.wt / 'out').read_text(), 'first')
+        first_data = json.loads(receipt.read_text())
+        self.assertEqual(first_data['status'], 'PASS')
+        stamp = receipt.stat().st_mtime_ns
+        calls = log.read_text().splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(any('--apply' in line for line in calls))
+        self.assertTrue(any('--check' in line for line in calls))
+
+        second = self.shell_launch('printf second > "$1/out"')
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual((self.wt / 'out').read_text(), 'second')
+        self.assertEqual(receipt.stat().st_mtime_ns, stamp)
+        self.assertEqual(json.loads(receipt.read_text())['verified_at'], first_data['verified_at'])
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+
+        pane = self.pane_script(
+            "set -- '" + str(self.wt) + "' '/bin/sh' '-c' 'printf pane > out; exit 0'\n"
+            'cd -- "$1" && shift && exec /usr/bin/env "$@"\n'
+        )
+        third = self.run_gate(*self.pane_args(pane))
+        self.assertEqual(third.returncode, 0, third.stderr)
+        self.assertEqual((self.wt / 'out').read_text(), 'pane')
+        self.assertEqual(receipt.stat().st_mtime_ns, stamp)
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+
+        diag = self.run_gate('--check-cwd', str(self.wt))
+        self.assertEqual(diag.returncode, 0, diag.stderr)
+        diag_data = json.loads(diag.stdout)
+        self.assertEqual(diag_data['status'], 'PASS')
+        self.assertNotEqual(diag_data['verified_at'], first_data['verified_at'])
+        self.assertEqual(len(log.read_text().splitlines()), 4)
+
+    def test_shell_drift_invalidates_reuse_and_reprepares_or_blocks(self):
+        log = self.record_installer_runs()
+        receipt = self.wt / '.ai-workbench/project-context/botmux-startup.json'
+
+        initial = self.shell_launch('printf ok > "$1/out"')
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        first_data = json.loads(receipt.read_text())
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+
+        # HEAD revision drift invalidates reuse and re-prepares.
+        self.git(self.wt, 'commit', '--allow-empty', '-qm', 'head drift')
+        after_head = self.shell_launch('printf head > "$1/out"')
+        self.assertEqual(after_head.returncode, 0, after_head.stderr)
+        self.assertEqual((self.wt / 'out').read_text(), 'head')
+        head_data = json.loads(receipt.read_text())
+        self.assertNotEqual(head_data['target_head'], first_data['target_head'])
+        self.assertEqual(len(log.read_text().splitlines()), 4)
+
+        # Companion file drift blocks before shell exec.
+        orig_doc = self.doc.read_bytes()
+        self.doc.write_text('drifted companion')
+        try:
+            blocked = self.shell_launch('touch "$1/SHOULD_NOT_EXIST"')
+            self.assertEqual(blocked.returncode, 78, blocked.stderr)
+            self.assertFalse((self.wt / 'SHOULD_NOT_EXIST').exists())
+            self.assertEqual(len(log.read_text().splitlines()), 4)
+        finally:
+            self.doc.write_bytes(orig_doc)
+
+        # Declaration drift blocks before shell exec.
+        orig_decl = self.decl.read_bytes()
+        self.decl.write_text(json.dumps({'version': 1, 'instructions': 'DRIFTED', 'additiveEntry': {'clients': ['codex', 'trae']}}))
+        try:
+            blocked = self.shell_launch('touch "$1/SHOULD_NOT_EXIST"')
+            self.assertEqual(blocked.returncode, 78, blocked.stderr)
+            self.assertFalse((self.wt / 'SHOULD_NOT_EXIST').exists())
+        finally:
+            self.decl.write_bytes(orig_decl)
+
+        # Trust state drift invalidates reuse and blocks before shell exec.
+        codex_global = self.home / '.codex/config.toml'
+        orig_trust = codex_global.read_text()
+        table = f'[projects.{json.dumps(str(self.wt))}]\n'
+        self.assertIn(table + 'trust_level = "trusted"', orig_trust)
+        codex_global.write_text(orig_trust.replace(table + 'trust_level = "trusted"', table + 'trust_level = "untrusted"'))
+        try:
+            blocked = self.shell_launch('touch "$1/SHOULD_NOT_EXIST"')
+            self.assertEqual(blocked.returncode, 78, blocked.stderr)
+            self.assertFalse((self.wt / 'SHOULD_NOT_EXIST').exists())
+            self.assertGreater(len(log.read_text().splitlines()), 4)
+        finally:
+            codex_global.write_text(orig_trust)
+
+        # Private guidance deletion invalidates reuse and re-provisions AGENTS.md.
+        self.git(self.repo, 'rm', '--cached', 'AGENTS.md')
+        self.git(self.repo, 'commit', '-qm', 'private guidance')
+        self.git(self.repo, 'worktree', 'remove', '--force', str(self.wt))
+        self.git(self.repo, 'worktree', 'add', '-q', '--detach', str(self.wt), 'HEAD')
+        excludes = self.repo / '.git/info/exclude'
+        excludes.write_text(excludes.read_text() + '/AGENTS.md\n')
+        registry = json.loads(self.registry.read_text())
+        next(iter(registry['projects'].values()))['private_team_guidance'] = True
+        self.registry.write_text(json.dumps(registry))
+        self.assertFalse((self.wt / 'AGENTS.md').exists())
+
+        provisioned = self.shell_launch('printf prov > "$1/out"')
+        self.assertEqual(provisioned.returncode, 0, provisioned.stderr)
+        self.assertEqual((self.wt / 'AGENTS.md').read_bytes(), (self.repo / 'AGENTS.md').read_bytes())
+        before_delete_calls = len(log.read_text().splitlines())
+
+        (self.wt / 'AGENTS.md').unlink()
+        reprovisioned = self.shell_launch('printf reprov > "$1/out"')
+        self.assertEqual(reprovisioned.returncode, 0, reprovisioned.stderr)
+        self.assertEqual((self.wt / 'AGENTS.md').read_bytes(), (self.repo / 'AGENTS.md').read_bytes())
+        self.assertEqual(len(log.read_text().splitlines()), before_delete_calls + 2)
+
+    def test_shell_reuse_runs_live_private_skill_discovery_and_blocks_disabled(self):
+        log = self.record_installer_runs()
+        discovery_log = self.root / 'app-server.log'
+        disable_flag = self.root / 'disable-skill'
+        name = 'example-check'
+        package = self.root / 'packages' / name
+        package.mkdir(parents=True)
+        (package / 'SKILL.md').write_text('---\nname: example-check\ndescription: Check fixture.\n---\n')
+        (package / 'guide.md').write_text('Companion material')
+
+        with (self.repo / '.git/info/exclude').open('a', encoding='utf-8') as excludes:
+            excludes.write('/.agents/skills/\n/.claude/skills/\n')
+
+        client = self.root / 'fixture-codex'
+        client.write_text(
+            '#!' + sys.executable + '\n'
+            'import json, os, sys\n'
+            'from pathlib import Path\n'
+            'if sys.argv[1:] == ["app-server"]:\n'
+            f'    with Path({str(discovery_log)!r}).open("a", encoding="utf-8") as fh:\n'
+            '        fh.write("probe\\n")\n'
+            '    for line in sys.stdin:\n'
+            '        request = json.loads(line)\n'
+            '        if request["method"] == "skills/list":\n'
+            '            root, = request["params"]["cwds"]\n'
+            '            path = Path(root) / ".agents/skills/example-check/SKILL.md"\n'
+            f'            enabled = not Path({str(disable_flag)!r}).exists()\n'
+            '            skills = [{"name": "example-check", "path": str(path), "enabled": enabled}] if path.is_file() else []\n'
+            '            print(json.dumps({"id": request["id"], "result": {"data": [{"cwd": root, "skills": skills}]}}), flush=True)\n'
+            '            break\n'
+            'else:\n'
+            f'    native = {str(self.native)!r}\n'
+            '    os.execv(native, [native, *sys.argv[1:]])\n'
+        )
+        client.chmod(0o700)
+
+        registry = json.loads(self.registry.read_text())
+        entry = next(iter(registry['projects'].values()))
+        entry['private_skills'] = {
+            name: {
+                'source': str(package),
+                'files': {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in package.iterdir()},
+            }
+        }
+        registry['clients']['codex'] = str(client)
+        self.registry.write_text(json.dumps(registry))
+
+        receipt = self.wt / '.ai-workbench/project-context/botmux-startup.json'
+        first = self.shell_launch('printf s1 > "$1/out"')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+        self.assertEqual(len(discovery_log.read_text().splitlines()), 1)
+        stamp = receipt.stat().st_mtime_ns
+
+        # Repeat --shell reuses the receipt without re-running project_context.py,
+        # while still executing live app-server private skill discovery.
+        second = self.shell_launch('printf s2 > "$1/out"')
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual((self.wt / 'out').read_text(), 's2')
+        self.assertEqual(receipt.stat().st_mtime_ns, stamp)
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+        self.assertEqual(len(discovery_log.read_text().splitlines()), 2)
+
+        # User-level disable (without changing checkout/config/binary) must block.
+        disable_flag.write_text('disabled')
+        blocked = self.shell_launch('touch "$1/SHOULD_NOT_EXIST"')
+        self.assertEqual(blocked.returncode, 78, blocked.stderr)
+        self.assertIn('absent or ambiguous', blocked.stderr)
+        self.assertFalse((self.wt / 'SHOULD_NOT_EXIST').exists())
+        self.assertEqual(len(discovery_log.read_text().splitlines()), 3)
+
+
 class FixtureIsolation(unittest.TestCase):
     def test_standalone_startup_tests_ignore_caller_gitconfig(self):
         with tempfile.TemporaryDirectory(prefix='aiwb-caller-git-') as caller_home:
