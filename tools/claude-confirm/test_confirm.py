@@ -1225,5 +1225,130 @@ class ExpandedAllowlistTests(unittest.TestCase):
                 self.assertNotEqual(decide(command)[0], 'allow')
 
 
+class HotpathTests(unittest.TestCase):
+    def _run_main(self, event, *, argv=None):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        argv = ['confirm.py'] if argv is None else argv
+        with mock.patch.object(sys, 'argv', argv), \
+             mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(event))), \
+             contextlib.redirect_stdout(buf):
+            rc = policy.main()
+        return rc, buf.getvalue()
+
+    def test_policy_file_loaded_at_most_once_per_invocation(self):
+        import builtins
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {'HOME': directory}):
+            root = Path(directory)
+            script = root / 'planner.py'
+            script.write_text('print("{}")\n')
+            cfg = root / '.config/ai-workbench/claude-confirm.json'
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text(json.dumps({
+                'version': 1,
+                'queries': RULES,
+                'scripts': [{'path': str(script),
+                             'sha256': hashlib.sha256(script.read_bytes()).hexdigest(),
+                             'actions': ['plan']}],
+            }))
+            real_open = builtins.open
+            cfg_str = str(cfg)
+
+            def count_opens(event, *, argv=None):
+                opens = 0
+                def tracking_open(file, *args, **kwargs):
+                    nonlocal opens
+                    if os.fspath(file) == cfg_str:
+                        opens += 1
+                    return real_open(file, *args, **kwargs)
+                with mock.patch.object(builtins, 'open', side_effect=tracking_open):
+                    rc, out = self._run_main(event, argv=argv)
+                return rc, out, opens
+
+            for label, event, expected_opens, expect_allow in [
+                ('git status', {'tool_name': 'Bash', 'tool_input': {'command': 'git status --short'}, 'cwd': directory}, 1, True),
+                ('query rule', {'tool_name': 'Bash', 'tool_input': {'command': QUERY}, 'cwd': directory}, 1, True),
+                ('defer', {'tool_name': 'Bash', 'tool_input': {'command': 'unrecognized-command'}, 'cwd': directory}, 1, False),
+                ('non-bash tool', {'tool_name': 'Read', 'tool_input': {'file_path': '/tmp/x'}}, 0, False),
+            ]:
+                with self.subTest(label=label):
+                    rc, out, opens = count_opens(event)
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(opens, expected_opens)
+                    if expect_allow:
+                        self.assertEqual(json.loads(out)['hookSpecificOutput']['permissionDecision'], 'allow')
+                    else:
+                        self.assertEqual(out, '')
+
+            rc, out, opens = count_opens({}, argv=['confirm.py', '--check-policy'])
+            self.assertEqual(rc, 0)
+            self.assertIn('Read-query policy valid', out)
+            self.assertEqual(opens, 1)
+
+    def test_linked_worktree_evaluated_lazily_only_for_guarded_git(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {'HOME': directory}):
+            root = Path(directory)
+            repo = root / 'source'
+            repo.mkdir()
+            tree = root / 'linked'
+            env = dict(os.environ, HOME=directory, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
+            def git(*args):
+                return subprocess.run(['git', *args], cwd=repo, env=env,
+                                      capture_output=True, text=True, check=True)
+            git('init', '-q')
+            git('config', 'user.name', 'Example User')
+            git('config', 'user.email', 'test@example.invalid')
+            git('config', 'core.hooksPath', os.devnull)
+            git('config', 'commit.gpgSign', 'false')
+            git('commit', '--allow-empty', '-qm', 'Example')
+            git('worktree', 'add', '--quiet', '--detach', str(tree))
+            subdir = tree / 'nested'
+            subdir.mkdir()
+
+            for command in ('echo hi', 'ls -la', "python3 -c 'print(1)'",
+                            'unrecognized-command', 'git rev-parse --show-toplevel', 'git push'):
+                with self.subTest(non_guarded=command):
+                    with mock.patch.object(policy, 'linked_worktree', wraps=policy.linked_worktree) as spy:
+                        self._run_main({'tool_name': 'Bash', 'tool_input': {'command': command}, 'cwd': str(subdir)})
+                        self.assertEqual(spy.call_count, 0)
+
+            for command in ('git status --short', 'git status --short && git diff --stat',
+                            'for rev in HEAD; do git show "$rev"; done'):
+                with self.subTest(guarded=command):
+                    with mock.patch.object(policy, 'linked_worktree', wraps=policy.linked_worktree) as spy:
+                        rc, out = self._run_main({'tool_name': 'Bash', 'tool_input': {'command': command}, 'cwd': str(subdir)})
+                        self.assertEqual(rc, 0)
+                        self.assertEqual(out, '')
+                        self.assertEqual(spy.call_count, 1)
+                    with mock.patch.object(policy, 'linked_worktree', wraps=policy.linked_worktree) as spy:
+                        rc, out = self._run_main({'tool_name': 'Bash', 'tool_input': {'command': command}, 'cwd': str(repo)})
+                        self.assertEqual(rc, 0)
+                        result = json.loads(out)['hookSpecificOutput']
+                        self.assertEqual(result['permissionDecision'], 'allow')
+                        self.assertIn('-c core.fsmonitor=false', result['updatedInput']['command'])
+                        self.assertEqual(spy.call_count, 1)
+
+    def test_heavy_stdlib_modules_stay_lazy_on_startup(self):
+        probe = (
+            "import contextlib, importlib.util, io, json, sys\n"
+            "spec = importlib.util.spec_from_file_location('confirm_probe', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "for cmd in ('echo hi', 'git status --short', 'unrecognized-command'):\n"
+            "    sys.stdin = io.StringIO(json.dumps({'tool_name': 'Bash', 'tool_input': {'command': cmd}, 'cwd': '/tmp'}))\n"
+            "    sys.argv = ['confirm.py']\n"
+            "    with contextlib.redirect_stdout(io.StringIO()):\n"
+            "        mod.main()\n"
+            "loaded = sorted(m for m in ('ast', 'fnmatch', 'hashlib', 'pathlib', 'tempfile') if m in sys.modules)\n"
+            "print(json.dumps(loaded))\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            res = subprocess.run([sys.executable, '-B', '-I', '-c', probe, str(HOOK)],
+                                 capture_output=True, text=True, check=True,
+                                 env=dict(os.environ, HOME=directory))
+        self.assertEqual(json.loads(res.stdout), [])
+
+
 if __name__ == '__main__':
     unittest.main()

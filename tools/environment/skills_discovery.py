@@ -53,7 +53,7 @@ def read_answer(proc, want_id, deadline):
                 return message
 
 
-def reap(proc):
+def reap(proc, timeout=2):
     """收干净子进程：管道全关、先 terminate 再 kill，最后 wait 掉僵尸。"""
     for stream in (proc.stdin, proc.stdout):
         try:
@@ -62,13 +62,20 @@ def reap(proc):
         except (IOError, OSError):
             pass
     if proc.poll() is None:
-        proc.terminate()
-        deadline = time.time() + 2
-        while proc.poll() is None and time.time() < deadline:
-            time.sleep(0.05)
-        if proc.poll() is None:
-            proc.kill()
-    proc.wait()
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            proc.wait()
+    else:
+        proc.wait()
 
 
 def main(argv):

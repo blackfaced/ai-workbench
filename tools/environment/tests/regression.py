@@ -601,6 +601,59 @@ def case_discovery_errors_and_timeout(root):
               leftover.stderr.decode("utf-8", "replace").strip(),
           ))
 
+    import signal
+    sd_copy = os.path.join(root, "skills_discovery_under_test.py")
+    shutil.copy2(discovery, sd_copy)
+    spec = importlib.util.spec_from_file_location("skills_discovery_under_test", sd_copy)
+    sd = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sd)
+
+    # Fast-exiting child: reap() must use wait(timeout=...) without 50ms sleep polling.
+    fast_durations = []
+    wait_timeouts = []
+    for _ in range(3):
+        child = subprocess.Popen(
+            [sys.executable, "-B", "-c",
+             "import sys; sys.stdout.write('ok\\n'); sys.stdout.flush(); sys.stdin.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        assert child.stdout.readline() == b"ok\n"
+        orig_wait = child.wait
+        def spy_wait(timeout=None, _orig=orig_wait):
+            wait_timeouts.append(timeout)
+            return _orig(timeout=timeout)
+        child.wait = spy_wait
+        t0 = time.monotonic()
+        sd.reap(child)
+        fast_durations.append(time.monotonic() - t0)
+        assert child.poll() is not None
+    fast_durations.sort()
+    fast_median_ms = fast_durations[1] * 1000.0
+    check("reap() 快速退出子进程走 wait(timeout=...) 且无 50ms 轮询等待（中位 %.1fms）" % fast_median_ms,
+          fast_median_ms < 40.0 and any(t is not None for t in wait_timeouts),
+          "samples_ms=%s wait_timeouts=%s" % ([round(d * 1000.0, 2) for d in fast_durations], wait_timeouts))
+
+    # Stubborn child ignoring SIGTERM: reap() must escalate to SIGKILL and leave zero orphans.
+    stubborn = subprocess.Popen(
+        [sys.executable, "-B", "-c",
+         "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+         "sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(30)"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    assert stubborn.stdout.readline() == b"ready\n"
+    stubborn_pid = stubborn.pid
+    t0 = time.monotonic()
+    sd.reap(stubborn, timeout=0.1)
+    stubborn_elapsed = time.monotonic() - t0
+    alive = True
+    try:
+        os.kill(stubborn_pid, 0)
+    except ProcessLookupError:
+        alive = False
+    check("reap() 对忽略 SIGTERM 的子进程升级 SIGKILL 并收干净无孤儿（%.2fs, rc=%s）"
+          % (stubborn_elapsed, stubborn.returncode),
+          not alive and stubborn.poll() is not None and stubborn.returncode == -signal.SIGKILL and stubborn_elapsed < 1.5)
+
 
 def case_profile_selection(root):
     print("\n[用例 7] 家用与工作 Mac：无法判定时不默认写工作机配置")
