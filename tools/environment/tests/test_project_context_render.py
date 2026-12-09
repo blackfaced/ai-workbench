@@ -13,17 +13,22 @@ Standard library only, Python 3.9 compatible. Run from this directory::
     python3 test_project_context_render.py
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+
+sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENV_DIR = os.path.dirname(HERE)
 TOOL = os.path.join(ENV_DIR, "project_context.py")
 TEST_HOME = tempfile.TemporaryDirectory(prefix="project-context-home-")
+_LOCAL = threading.local()
 
 try:
     import tomllib
@@ -31,10 +36,18 @@ except ImportError:  # pragma: no cover
     tomllib = None
 
 
+def _emit(line):
+    buf = getattr(_LOCAL, "lines", None)
+    if buf is not None:
+        buf.append(line)
+    else:
+        print(line)
+
+
 def require(ok, message):
     if not ok:
         raise AssertionError(message)
-    print("PASS " + message)
+    _emit("PASS " + message)
 
 
 def read(path):
@@ -62,7 +75,8 @@ def isolated_env(home):
 
 def run(args, env=None, manage_trust=False):
     if env is None:
-        env = isolated_env(TEST_HOME.name)
+        home = getattr(_LOCAL, "home", None) or TEST_HOME.name
+        env = isolated_env(home)
     full = list(args)
     if "--repo" in full and "--declaration" not in full:
         repo = full[full.index("--repo")+1]
@@ -72,7 +86,7 @@ def run(args, env=None, manage_trust=False):
     if not manage_trust:
         full.append("--no-manage-trust")
     proc = subprocess.Popen(
-        [sys.executable, TOOL] + full,
+        [sys.executable, "-B", TOOL] + full,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         universal_newlines=True, env=env)
     out, _ = proc.communicate(timeout=120)
@@ -130,7 +144,7 @@ def valid_toml(path):
 
 
 def test_profiles():
-    print("\n-- three profiles --")
+    _emit("\n-- three profiles --")
     repo = make_repo()
     for profile, mid in (("owned-full", "owned-work-rules"),
                          ("legacy-only", "legacy-commit-id")):
@@ -170,7 +184,7 @@ def test_legacy_only_instructions_contain_full_rule_pin():
 
 
 def test_preservation_and_idempotency():
-    print("\n-- outside-block preservation + idempotency --")
+    _emit("\n-- outside-block preservation + idempotency --")
     repo = make_repo()
     before = read(codex(repo))
     rc, out = run(["--repo", repo, "--profile", "owned-full", "--apply"])
@@ -193,7 +207,7 @@ def test_preservation_and_idempotency():
 
 
 def test_foreign_edit_rejected():
-    print("\n-- foreign-edit rejection --")
+    _emit("\n-- foreign-edit rejection --")
     repo = make_repo()
     run(["--repo", repo, "--profile", "owned-full", "--apply"])
     cpath = codex(repo)
@@ -209,7 +223,7 @@ def test_foreign_edit_rejected():
 
 
 def test_restore_and_post_restore_protection():
-    print("\n-- restore + post-restore edit protection --")
+    _emit("\n-- restore + post-restore edit protection --")
     repo = make_repo()
     rc, out = run(["--repo", repo, "--profile", "owned-full", "--apply"])
     cpath = codex(repo)
@@ -231,7 +245,7 @@ def test_restore_and_post_restore_protection():
 
 
 def test_worktree_enumerated():
-    print("\n-- enumerated worktree list --")
+    _emit("\n-- enumerated worktree list --")
     repo = make_repo()
     wt = os.path.join(tempfile.mkdtemp(prefix="pc-wt-"), "wt")
     write(os.path.join(wt, ".codex", "config.toml"), 'base = true\n')
@@ -249,7 +263,7 @@ def test_worktree_enumerated():
 
 
 def test_symlink_refusal():
-    print("\n-- symlink refusal --")
+    _emit("\n-- symlink refusal --")
     root = tempfile.mkdtemp(prefix="pc-sym-")
     repo = os.path.join(root, "repo")
     write(os.path.join(repo, ".codex", "config.toml"), 'x=1\n')
@@ -265,7 +279,7 @@ def test_symlink_refusal():
 
 
 def test_path_traversal_refusal():
-    print("\n-- path containment --")
+    _emit("\n-- path containment --")
     repo = make_repo()
     # craft a target that escapes via a rel path, exercising _resolve_in_repo
     sys.path.insert(0, ENV_DIR)
@@ -279,7 +293,7 @@ def test_path_traversal_refusal():
 
 
 def test_acl_refusal():
-    print("\n-- ACL / read-only refusal --")
+    _emit("\n-- ACL / read-only refusal --")
     repo = make_repo()
     cpath = codex(repo)
     os.chmod(cpath, 0o444)
@@ -291,14 +305,14 @@ def test_acl_refusal():
 
 
 def test_claude_refused():
-    print("\n-- Claude explicitly unsupported --")
+    _emit("\n-- Claude explicitly unsupported --")
     repo = make_repo()
     rc, out = run(["--repo", repo, "--profile", "owned-full", "--client", "claude"])
     require(rc != 0, "Claude client rejected (rc!=0)")
 
 
 def test_f1_crlf_preserved():
-    print("\n-- F1: CRLF / outside-byte newline preserved --")
+    _emit("\n-- F1: CRLF / outside-byte newline preserved --")
     repo = make_repo()
     p = codex(repo)
     crlf = 'model = "o4"\r\n\r\n[projects."/o"]\r\ntrust_level = "trusted"\r\n'
@@ -314,7 +328,7 @@ def test_f1_crlf_preserved():
 
 
 def test_f2_non_utf8_failclosed():
-    print("\n-- F2: non-UTF8 preflight fail-closed, no write/trace --")
+    _emit("\n-- F2: non-UTF8 preflight fail-closed, no write/trace --")
     repo = make_repo()
     p = codex(repo)
     junk = b"model = 'x'\n\xff\xfe binary \x00\n"
@@ -328,7 +342,7 @@ def test_f2_non_utf8_failclosed():
 
 
 def test_f3_blank_no_accumulation():
-    print("\n-- F3: inserted blank ledgered, no accumulation across apply/restore --")
+    _emit("\n-- F3: inserted blank ledgered, no accumulation across apply/restore --")
     repo = make_repo()
     p = codex(repo)
     open(p, "w").write('[projects."/o"]\ntrust="trusted"\n')
@@ -353,7 +367,7 @@ def test_f3_blank_no_accumulation():
 
 
 def test_f4_client_intersection():
-    print("\n-- F4: undeclared --client refused, not extended --")
+    _emit("\n-- F4: undeclared --client refused, not extended --")
     repo = make_repo()
     run(["--repo", repo, "--profile", "owned-full", "--apply"])
     require("developer_instructions" in read(codex(repo)), "codex block present")
@@ -363,7 +377,7 @@ def test_f4_client_intersection():
 
 
 def test_f3_remove_blank_cycle_byte_restore():
-    print("\n-- F3: remove reverses inserted blank; apply<->none byte-restores original --")
+    _emit("\n-- F3: remove reverses inserted blank; apply<->none byte-restores original --")
     scenarios = {
         "table-before": ('[projects."/o"]\ntrust="trusted"\n', "\n"),
         "eof": ('model="o4"\n', "\n"),
@@ -394,7 +408,7 @@ def test_f3_remove_blank_cycle_byte_restore():
 
 
 def test_trust_governance():
-    print("\n-- trust: user-level project trust added, idempotent, fields kept --")
+    _emit("\n-- trust: user-level project trust added, idempotent, fields kept --")
     import os
     home = tempfile.mkdtemp(prefix="trust-home-")
     os.makedirs(home + "/.codex")
@@ -436,7 +450,7 @@ def test_trust_governance():
 
 
 def test_trust_realpath_cleanup():
-    print("\n-- trust: realpath only, legacy alias cleanup scoped + restore --")
+    _emit("\n-- trust: realpath only, legacy alias cleanup scoped + restore --")
     import tempfile
     home = tempfile.mkdtemp()
     os.makedirs(home + "/.codex")
@@ -482,24 +496,58 @@ def test_trust_realpath_cleanup():
             "user model field kept after cleanup")
 
 
+def _workers(limit):
+    raw = os.environ.get("AIWB_TEST_JOBS")
+    if raw:
+        try:
+            return max(1, min(int(raw), limit))
+        except ValueError:
+            pass
+    return max(1, min(os.cpu_count() or 1, limit))
+
+
+def _run_isolated(fn):
+    with tempfile.TemporaryDirectory(prefix="project-context-case-") as home:
+        _LOCAL.home = home
+        _LOCAL.lines = []
+        try:
+            fn()
+            return _LOCAL.lines
+        finally:
+            _LOCAL.home = None
+            _LOCAL.lines = None
+
+
 def main():
-    test_profiles()
-    test_legacy_only_instructions_contain_full_rule_pin()
-    test_preservation_and_idempotency()
-    test_foreign_edit_rejected()
-    test_restore_and_post_restore_protection()
-    test_worktree_enumerated()
-    test_symlink_refusal()
     test_path_traversal_refusal()
-    test_acl_refusal()
-    test_claude_refused()
-    test_f1_crlf_preserved()
-    test_f2_non_utf8_failclosed()
-    test_f3_blank_no_accumulation()
-    test_f3_remove_blank_cycle_byte_restore()
-    test_f4_client_intersection()
-    test_trust_governance()
-    test_trust_realpath_cleanup()
+    cases = [
+        test_profiles,
+        test_legacy_only_instructions_contain_full_rule_pin,
+        test_preservation_and_idempotency,
+        test_foreign_edit_rejected,
+        test_restore_and_post_restore_protection,
+        test_worktree_enumerated,
+        test_symlink_refusal,
+        test_acl_refusal,
+        test_claude_refused,
+        test_f1_crlf_preserved,
+        test_f2_non_utf8_failclosed,
+        test_f3_blank_no_accumulation,
+        test_f3_remove_blank_cycle_byte_restore,
+        test_f4_client_intersection,
+        test_trust_governance,
+        test_trust_realpath_cleanup,
+    ]
+    workers = _workers(min(len(cases), 8))
+    if workers <= 1:
+        for fn in cases:
+            fn()
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_run_isolated, fn) for fn in cases]
+            for future in futures:
+                for line in future.result():
+                    print(line)
     print("\nALL PROJECT-CONTEXT RENDER TESTS PASSED")
 
 

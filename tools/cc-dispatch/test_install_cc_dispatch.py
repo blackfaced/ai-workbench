@@ -65,7 +65,7 @@ class InstallationTests(unittest.TestCase):
 
     def cli(self, action=None, pin=None):
         pin = self.pin if pin is None else pin
-        args = [sys.executable, '-I', str(INSTALLER)]
+        args = [sys.executable, '-I', '-B', str(INSTALLER)]
         if action:
             args.append(action)
         return subprocess.run(args + ['--source', str(self.source), '--commit', pin],
@@ -93,7 +93,7 @@ class InstallationTests(unittest.TestCase):
                   'sys.addaudithook(audit)\n'
                   'sys.argv=' + repr([str(INSTALLER), 'apply', '--source', str(source), '--commit', pin]) + '\n'
                   'runpy.run_path(sys.argv[0],run_name="__main__")\n')
-        return subprocess.run([sys.executable, '-I', '-c', driver], cwd=self.cwd,
+        return subprocess.run([sys.executable, '-I', '-B', '-c', driver], cwd=self.cwd,
                               env=self.env, capture_output=True, text=True)
 
     def test_wrapper_edit_after_observation_is_preserved(self):
@@ -367,7 +367,7 @@ class InstallationTests(unittest.TestCase):
                          'exec ' + shlex.quote(real_git) + ' "$@"\n')
         guard.chmod(0o755)
         env = dict(self.env, PATH=str(bin_dir) + os.pathsep + self.env['PATH'])
-        args = [sys.executable, '-I', str(INSTALLER), 'apply', '--source', str(source), '--commit', self.pin]
+        args = [sys.executable, '-I', '-B', str(INSTALLER), 'apply', '--source', str(source), '--commit', self.pin]
         result = subprocess.run(args, cwd=self.cwd, env=env, capture_output=True, text=True)
         self.assertTrue(audit.exists())
         self.assertEqual(result.returncode, 0, result.stderr)

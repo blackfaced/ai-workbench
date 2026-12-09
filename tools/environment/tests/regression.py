@@ -14,6 +14,7 @@
 只用标准库，兼容 Python 3.9。任何一条不通过就以非 0 退出。
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import importlib.util
 import io
@@ -24,9 +25,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
 import warnings
 from unittest import mock
+
+sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENV_DIR = os.path.dirname(HERE)
@@ -48,11 +53,43 @@ FRONTMATTER = ("---\nname: demo-skill\ndescription: 回归用例专用，不会�
 
 FAILS = []
 PASSES = []
+_LOCAL = threading.local()
+
+
+def _emit(line):
+    rec = getattr(_LOCAL, "recorder", None)
+    if rec is not None:
+        rec["lines"].append(line)
+    else:
+        print(line)
 
 
 def check(name, ok, detail=""):
-    (PASSES if ok else FAILS).append(name)
-    print("  %s %s%s" % ("✓" if ok else "✗", name, ("　— " + detail) if detail else ""))
+    rec = getattr(_LOCAL, "recorder", None)
+    line = "  %s %s%s" % ("✓" if ok else "✗", name, ("　— " + detail) if detail else "")
+    if rec is not None:
+        (rec["passes"] if ok else rec["fails"]).append(name)
+        rec["lines"].append(line)
+    else:
+        (PASSES if ok else FAILS).append(name)
+        print(line)
+
+
+def isolated_env(home, extra=None):
+    env = dict(os.environ)
+    env["HOME"] = home
+    env["CODEX_HOME"] = os.path.join(home, ".codex")
+    env["TRAE_HOME"] = os.path.join(home, ".trae")
+    env["XDG_CONFIG_HOME"] = os.path.join(home, ".config")
+    env["XDG_DATA_HOME"] = os.path.join(home, ".local", "share")
+    env["XDG_STATE_HOME"] = os.path.join(home, ".local", "state")
+    env["GIT_CONFIG_GLOBAL"] = os.path.join(home, ".gitconfig")
+    # macOS system Python may otherwise create stdlib bytecode in HOME,
+    # which obscures whether the environment manager itself wrote anything.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if extra:
+        env.update(extra)
+    return env
 
 
 def write(path, text):
@@ -92,19 +129,12 @@ class Sandbox(object):
               json.dumps(data, ensure_ascii=False, indent=2))
 
     def run(self, *argv, env_extra=None):
-        env = dict(os.environ)
-        env["HOME"] = self.home
-        env["XDG_CONFIG_HOME"] = os.path.join(self.home, ".config")
-        env["XDG_DATA_HOME"] = os.path.join(self.home, ".local", "share")
-        env["XDG_STATE_HOME"] = os.path.join(self.home, ".local", "state")
-        # macOS system Python may otherwise create stdlib bytecode in HOME,
-        # which obscures whether the environment manager itself wrote anything.
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env["PATH"] = os.path.join(self.home, "bin") + os.pathsep + env["PATH"]
+        extra = {"PATH": os.path.join(self.home, "bin") + os.pathsep + os.environ.get("PATH", "")}
         if env_extra:
-            env.update(env_extra)
+            extra.update(env_extra)
+        env = isolated_env(self.home, extra)
         proc = subprocess.Popen(
-            [sys.executable, os.path.join(self.env_dir, "env.py")] + list(argv),
+            [sys.executable, "-B", os.path.join(self.env_dir, "env.py")] + list(argv),
             cwd=self.repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             universal_newlines=True)
         out, _ = proc.communicate(timeout=600)
@@ -165,7 +195,7 @@ DEMO_BLOCK = {
 # --------------------------------------------------------------------------
 
 def case_skill_overwrite(root):
-    print("\n[用例 1] Skill 写入前的归属 / 摘要校验")
+    _emit("\n[用例 1] Skill 写入前的归属 / 摘要校验")
     box = Sandbox(os.path.join(root, "one"))
     box.profile(base_profile([DEMO_SKILL]))
     rc, _out = box.run("apply", "--profile", "harness")
@@ -198,7 +228,7 @@ def case_skill_overwrite(root):
 # --------------------------------------------------------------------------
 
 def case_restore(root):
-    print("\n[用例 2] restore：块级回滚 / 首装完整撤销 / 安装后改动保护")
+    _emit("\n[用例 2] restore：块级回滚 / 首装完整撤销 / 安装后改动保护")
     box = Sandbox(os.path.join(root, "one"))
     box.profile(base_profile([DEMO_BLOCK, DEMO_SKILL]))
     rc, _out = box.run("apply", "--profile", "harness")
@@ -246,7 +276,7 @@ def case_restore(root):
 # --------------------------------------------------------------------------
 
 def case_duplicates(root):
-    print("\n[用例 3] 按客户端可发现全集判重名")
+    _emit("\n[用例 3] 按客户端可发现全集判重名")
     box = Sandbox(os.path.join(root, "one"))
     clients = {
         "shared": {"skills_dir": "~/.agents/skills"},
@@ -305,7 +335,7 @@ def fake_tool_cmd(version):
 
 
 def case_tools(root):
-    print("\n[用例 4] 工具缺失要装、版本低要更新")
+    _emit("\n[用例 4] 工具缺失要装、版本低要更新")
     box = Sandbox(os.path.join(root, "one"))
     box.profile(base_profile([tool_component(install_cmd=fake_tool_cmd("1.0.0"))]))
     rc, out = box.run("plan", "--profile", "harness")
@@ -378,7 +408,7 @@ def skill_with_stale(stale, files=None):
 
 
 def case_stale_and_force(root):
-    print("\n[用例 5] 历史副本清理与 --force 接管")
+    _emit("\n[用例 5] 历史副本清理与 --force 接管")
 
     # 5a 历史副本是指向受管副本的符号链接：删链接，绝不能顺着它删到真身
     box = Sandbox(os.path.join(root, "one"))
@@ -463,7 +493,7 @@ def case_stale_and_force(root):
 # --------------------------------------------------------------------------
 
 def case_symlink_adoption(root):
-    print("\n[用例 6a] 接管符号链接：不许顺着它改写别人的文件")
+    _emit("\n[用例 6a] 接管符号链接：不许顺着它改写别人的文件")
     box = Sandbox(os.path.join(root, "one"))
     box.profile(base_profile([DEMO_SKILL]))
     victim = box.path("victim.md")
@@ -487,7 +517,7 @@ def case_symlink_adoption(root):
 
 
 def case_update_rollback_keeps_record(root):
-    print("\n[用例 6b] 更新的回滚要恢复上一版记录，而不是一律销号")
+    _emit("\n[用例 6b] 更新的回滚要恢复上一版记录，而不是一律销号")
     box = Sandbox(os.path.join(root, "two"))
     box.profile(base_profile([DEMO_SKILL, DEMO_BLOCK]))
     box.run("apply", "--profile", "harness")
@@ -555,41 +585,43 @@ def fake_client(root, name, mode, delay=0.0):
     return path
 
 
-def case_discovery_errors_and_timeout(root):
-    print("\n[用例 6c] 原生发现：清单里的解析错误要传出来，超时要真的超时")
+def case_discovery_errors_and_timeout(root, parallel=False):
+    _emit("\n[用例 6c] 原生发现：清单里的解析错误要传出来，超时要真的超时")
     os.makedirs(root, exist_ok=True)
     discovery = os.path.join(ENV_DIR, "skills_discovery.py")
-    env = dict(os.environ, PATH="%s:%s" % (root, os.environ["PATH"]))
+    home = os.path.join(root, "home")
+    os.makedirs(home, exist_ok=True)
+    env = isolated_env(home, {"PATH": "%s:%s" % (root, os.environ["PATH"])})
+    env_fast = dict(env, AIWB_DISCOVERY_TIMEOUT="0.5")
 
     fake_client(root, "cleancli", "clean")
-    proc = subprocess.run([sys.executable, discovery, "cleancli"], env=env,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    check("干净响应正常输出清单",
-          proc.returncode == 0 and b"demo-skill\t" in proc.stdout)
-
     fake_client(root, "brokencli", "broken")
-    proc = subprocess.run([sys.executable, discovery, "brokencli"], env=env,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    check("响应成功但带解析错误时判失败", proc.returncode == 6)
-    check("并把错误原文报出来", "frontmatter 解析失败" in proc.stderr.decode("utf-8", "replace"))
-    check("不吐出半张清单冒充结果", proc.stdout == b"")
-
     fake_client(root, "slowcli", "clean", delay=3.0)
-    env_fast = dict(env, AIWB_DISCOVERY_TIMEOUT="0.5")
-    started = time.time()
-    proc = subprocess.run([sys.executable, discovery, "slowcli"], env=env_fast,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    elapsed = time.time() - started
-    check("0.5s 超时真的在 0.5s 附近返回（实测 %.1fs）" % elapsed,
-          proc.returncode == 4 and elapsed < 2.0)
-
     fake_client(root, "silentcli", "silent")
-    started = time.time()
-    proc = subprocess.run([sys.executable, discovery, "silentcli"], env=env_fast,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    elapsed = time.time() - started
-    check("一直不出声也不会挂死（实测 %.1fs）" % elapsed,
-          proc.returncode == 4 and elapsed < 2.0)
+
+    def run_one(cli_name, run_env):
+        started = time.time()
+        proc = subprocess.run([sys.executable, "-B", discovery, cli_name], env=run_env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return proc, time.time() - started
+
+    calls = [("cleancli", env), ("brokencli", env), ("slowcli", env_fast), ("silentcli", env_fast)]
+    if parallel:
+        with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+            results = list(pool.map(lambda item: run_one(*item), calls))
+    else:
+        results = [run_one(*item) for item in calls]
+
+    (proc_clean, _), (proc_broken, _), (proc_slow, elapsed_slow), (proc_silent, elapsed_silent) = results
+    check("干净响应正常输出清单",
+          proc_clean.returncode == 0 and b"demo-skill\t" in proc_clean.stdout)
+    check("响应成功但带解析错误时判失败", proc_broken.returncode == 6)
+    check("并把错误原文报出来", "frontmatter 解析失败" in proc_broken.stderr.decode("utf-8", "replace"))
+    check("不吐出半张清单冒充结果", proc_broken.stdout == b"")
+    check("0.5s 超时真的在 0.5s 附近返回（实测 %.1fs）" % elapsed_slow,
+          proc_slow.returncode == 4 and elapsed_slow < 2.0)
+    check("一直不出声也不会挂死（实测 %.1fs）" % elapsed_silent,
+          proc_silent.returncode == 4 and elapsed_silent < 2.0)
 
     leftover = subprocess.run(["pgrep", "-f", os.path.join(root, "fake_server.py")],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -654,10 +686,44 @@ def case_profile_selection(root):
     check("只有一个 Mac Profile 时兼容自动选择", code == 0 and "profile=work-mac" in out)
 
 
-def case_implement_batch_distribution(root):
-    print("\n[用例 8] implement-batch 退役，deliver-spec 安装及旧文件恢复边界")
-    repo = os.path.dirname(os.path.dirname(ENV_DIR))
+def _snapshot_home(home):
+    result = {}
+    for folder, dirs, files in os.walk(home):
+        for name in dirs + files:
+            path = os.path.join(folder, name)
+            rel = os.path.relpath(path, home)
+            if os.path.islink(path):
+                result[rel] = ("link", os.readlink(path))
+            elif os.path.isfile(path):
+                with open(path, "rb") as handle:
+                    result[rel] = ("file", handle.read())
+            else:
+                result[rel] = ("dir",)
+    return result
+
+
+def _implement_batch_components(profile_name):
     skill_names = ("deliver-spec", "test-design", "self-test-report", "writing-docs")
+    profile = json.loads(read(os.path.join(ENV_DIR, "profiles", profile_name + ".json")))
+    components = [c for c in profile["components"] if c["id"] in skill_names]
+    expected_ids = (set(skill_names) if profile_name == "home-mac"
+                    else set(skill_names) - {"deliver-spec"})
+    ok = ("implement-batch" not in json.dumps(profile)
+          and {c["id"] for c in components} == expected_ids)
+    # work-* 已把 deliver-spec 交回 Dev Tracker 的按项目激活；本用例仍要验证
+    # deliver-spec 的共装闭包，故从 home-mac 取同一组件构造 harness Profile。
+    if profile_name != "home-mac":
+        home_components = json.loads(
+            read(os.path.join(ENV_DIR, "profiles", "home-mac.json")))["components"]
+        missing = [c for c in home_components
+                   if c["id"] == "deliver-spec" and c["id"] not in {x["id"] for x in components}]
+        components = components + missing
+    return skill_names, components, ok
+
+
+def _case_implement_batch_docs():
+    _emit("\n[用例 8] implement-batch 退役，deliver-spec 安装及旧文件恢复边界")
+    repo = os.path.dirname(os.path.dirname(ENV_DIR))
     retired = read(os.path.join(repo, "skills", "implement-batch", "SKILL.md"))
     check("旧正文只保留文档链接，不自动执行或委托",
           "Retired entry" in retired and "Do not start or automatically delegate" in retired
@@ -671,191 +737,176 @@ def case_implement_batch_distribution(root):
     check("来源登记不再列旧入口安装渠道", record["verified"] is False
           and not record["clients"] and "install_paths" not in record)
 
-    def snapshot(home):
-        result = {}
-        for folder, dirs, files in os.walk(home):
-            for name in dirs + files:
-                path = os.path.join(folder, name)
-                rel = os.path.relpath(path, home)
-                if os.path.islink(path):
-                    result[rel] = ("link", os.readlink(path))
-                elif os.path.isfile(path):
-                    with open(path, "rb") as handle:
-                        result[rel] = ("file", handle.read())
-                else:
-                    result[rel] = ("dir",)
-        return result
 
+def _case_implement_batch_profile_canonical(root, profile_name):
+    repo = os.path.dirname(os.path.dirname(ENV_DIR))
+    skill_names, components, profile_ok = _implement_batch_components(profile_name)
+    check(profile_name + " 不登记旧名或隐式重装引用", profile_ok)
+    box = Sandbox(os.path.join(root, profile_name, "canonical"))
+    upstream = box.path(".agents", "skills", "implement-spec", "SKILL.md")
+    os.makedirs(os.path.dirname(upstream))
+    upstream_body = "---\nname: implement-spec\ndescription: Independent upstream fixture.\n---\nKeep unchanged.\n"
+    write(upstream, upstream_body)
+    writing_upstream = box.path(".agents", "skills", "writing-for-agents", "SKILL.md")
+    os.makedirs(os.path.dirname(writing_upstream))
+    writing_upstream_body = "---\nname: writing-for-agents\ndescription: Isolated upstream fixture.\n---\n"
+    write(writing_upstream, writing_upstream_body)
+    for name in skill_names:
+        shutil.copytree(os.path.join(repo, "skills", name), os.path.join(box.repo, "skills", name))
+    box.profile(base_profile(components))
+    for verb in ("plan", "apply", "check"):
+        for selectors in (("--only", "implement-batch"),
+                          ("--only", "deliver-spec", "--only", "implement-batch")):
+            before = _snapshot_home(box.home)
+            rc, out = box.run(verb, "--profile", "harness", *selectors)
+            check(profile_name + " " + verb + " " + "/".join(selectors) + " 旧名写入前失败",
+                  rc != 0 and "未知 id" in out and "implement-batch" in out
+                  and _snapshot_home(box.home) == before)
+    # Exercise the shell entry too; argument parsing must not bypass rejection.
+    shutil.copy2(os.path.join(ENV_DIR, "bootstrap.sh"), os.path.join(box.env_dir, "bootstrap.sh"))
+    for flag in ([], ["--apply"], ["--check"]):
+        before = _snapshot_home(box.home)
+        proc = subprocess.run(["sh", os.path.join(box.env_dir, "bootstrap.sh"),
+                               "--profile", "harness", "--only", "implement-batch"] + flag,
+                              cwd=box.repo, env=isolated_env(box.home),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        check(profile_name + " bootstrap " + str(flag) + " 旧名失败且零写入",
+              proc.returncode != 0 and "未知 id" in proc.stdout and _snapshot_home(box.home) == before)
+    rc, out = box.run("plan", "--profile", "harness", "--only", "deliver-spec")
+    check(profile_name + " 新入口 plan 只读且列出规范组件",
+          rc == 0 and "deliver-spec" in out
+          and not os.path.exists(box.path(".agents", "skills", "deliver-spec")))
+    rc, out = box.run("apply", "--profile", "harness", "--only", "deliver-spec")
+    check(profile_name + " 新入口安装成功", rc == 0, out if rc else "")
+    installed = box.path(".agents", "skills", "deliver-spec")
+    canonical = os.path.join(installed, "SKILL.md")
+    source = os.path.join(repo, "skills", "deliver-spec")
+    expected = read(os.path.join(source, "SKILL.md"))
+    check(profile_name + " 规范正文完整匹配", os.path.isfile(canonical) and read(canonical) == expected)
+    for companion in ("test-design", "self-test-report", "writing-docs"):
+        check(profile_name + " 定向安装包含 " + companion,
+              os.path.isfile(box.path(".agents", "skills", companion, "SKILL.md")))
+    report_dir = box.path(".agents", "skills", "self-test-report")
+    links = re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", read(os.path.join(report_dir, "SKILL.md")))
+    check(profile_name + " 报告可到达通用写作正文",
+          "../writing-docs/SKILL.md" in links
+          and os.path.isfile(os.path.join(report_dir, "../writing-docs/SKILL.md")))
+    check(profile_name + " 写作来源随正文分发",
+          os.path.isfile(box.path(".agents", "skills", "writing-docs", "references", "sources.md")))
+    for resource in ("botmux.md", "spec-acceptance.md", "run-record.md", "staged-review.md",
+                     "threads.md", "thread-harnesses.md", "codex-desktop-coordination.md"):
+        target = os.path.join(installed, "references", resource)
+        check(profile_name + " 保留完整资源 " + resource,
+              os.path.isfile(target) and read(target) == read(os.path.join(source, "references", resource)))
+    for document in (canonical, os.path.join(installed, "references", "spec-acceptance.md"),
+                     os.path.join(installed, "references", "threads.md"),
+                     os.path.join(installed, "references", "thread-harnesses.md"),
+                     os.path.join(installed, "references", "codex-desktop-coordination.md")):
+        links = re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", read(document))
+        targets = [os.path.normpath(os.path.join(os.path.dirname(document), link))
+                   for link in links if not re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:", link)]
+        check(profile_name + " " + os.path.basename(document) + " 安装引用均可打开",
+              bool(targets) and all(os.path.isfile(target) for target in targets))
+    rc, out = box.run("check", "--profile", "harness", "--only", "deliver-spec")
+    check(profile_name + " 安装校验通过", rc == 0, out if rc else "")
+    backup = box.latest_backup()
+    before = _snapshot_home(box.home)
+    rc, out = box.run("apply", "--profile", "harness")
+    check(profile_name + " 默认共装幂等且不重装旧名", rc == 0 and _snapshot_home(box.home) == before
+          and not os.path.lexists(box.path(".agents", "skills", "implement-batch")))
+    rc, out = box.run("restore", "--backup", backup)
+    check(profile_name + " 新入口首装共装恢复",
+          rc == 0 and all(not os.path.exists(box.path(".agents", "skills", name, "SKILL.md"))
+                          for name in skill_names) and not box.state()["components"])
+    check(profile_name + " 写作上游未被接管或删除", read(writing_upstream) == writing_upstream_body)
+    rc, out = box.run("apply", "--profile", "harness")
+    check(profile_name + " 默认首次共装不安装旧名", rc == 0
+          and not os.path.lexists(box.path(".agents", "skills", "implement-batch")))
+    method = box.path(".agents", "skills", "test-design", "SKILL.md")
+    os.unlink(method)
+    rc, out = box.run("check", "--profile", "harness", "--only", "deliver-spec")
+    check(profile_name + " 设计方法缺失可定位", rc == 1 and "test-design" in out)
+    rc, out = box.run("apply", "--profile", "harness", "--only", "deliver-spec")
+    check(profile_name + " 缺失方法可经新入口修复", rc == 0 and os.path.isfile(method))
+    template = box.path(".agents", "skills", "test-design", "assets", "design-template.md")
+    edited = read(template) + "\n用户修改的设计模板。\n"
+    write(template, edited)
+    rc, _out = box.run("check", "--profile", "harness", "--only", "deliver-spec")
+    check(profile_name + " 共装设计模板漂移被检测", rc == 1)
+    rc, _out = box.run("apply", "--profile", "harness", "--only", "deliver-spec")
+    check(profile_name + " 共装设计模板修改受保护", rc == 1 and read(template) == edited)
+    check(profile_name + " 独立上游 implement-spec 不受安装恢复影响", read(upstream) == upstream_body)
+
+
+def _case_implement_batch_profile_legacy(root, profile_name):
+    repo = os.path.dirname(os.path.dirname(ENV_DIR))
+    skill_names, components, _profile_ok = _implement_batch_components(profile_name)
+    writing_upstream_body = "---\nname: writing-for-agents\ndescription: Isolated upstream fixture.\n---\n"
+    # Frozen pre-retirement managed shape: current profiles must never select it.
+    box = Sandbox(os.path.join(root, profile_name, "legacy-state"))
+    writing_upstream = box.path(".agents", "skills", "writing-for-agents", "SKILL.md")
+    os.makedirs(os.path.dirname(writing_upstream))
+    write(writing_upstream, writing_upstream_body)
+    for name in skill_names:
+        shutil.copytree(os.path.join(repo, "skills", name), os.path.join(box.repo, "skills", name))
+    legacy = dict(DEMO_SKILL, id="implement-batch", name="implement-batch",
+                  body="skills/legacy-body.md", source="repo:skills/implement-batch")
+    legacy["clients"] = {"shared": {"dir": "~/.agents/skills",
+                                     "frontmatter": "skills/legacy-frontmatter.md",
+                                     "files": {"references/botmux.md": "skills/legacy-resource.md"}}}
+    write(os.path.join(box.repo, "skills/legacy-resource.md"), "Frozen historical appendix.\n")
+    write(os.path.join(box.repo, legacy["body"]), "Frozen legacy body.\n")
+    write(os.path.join(box.repo, "skills/legacy-frontmatter.md"),
+          "---\nname: implement-batch\ndescription: Frozen historical fixture.\n---\n")
+    box.profile(base_profile([legacy]))
+    rc, _out = box.run("apply", "--profile", "harness")
+    old_entry = box.path(".agents", "skills", "implement-batch", "SKILL.md")
+    old_backup = box.latest_backup()
+    old_state = box.state()["components"].copy()
+    old_rendered = read(old_entry)
+    check(profile_name + " 历史 fixture 经真实 CLI 建立受管状态", rc == 0)
+    mine = old_rendered + "\n用户修改，退役不能覆盖。\n"
+    write(old_entry, mine)
+    appendix = box.path(".agents", "skills", "implement-batch", "references", "botmux.md")
+    old_appendix = read(appendix)
+    mine_appendix = old_appendix + "\n用户附录修改。\n"
+    write(appendix, mine_appendix)
+    box.profile(base_profile(components))
+    before = _snapshot_home(box.home)
+    rc, out = box.run("apply", "--profile", "harness", "--only", "implement-batch")
+    check(profile_name + " 有旧受管记录也不能重新选择旧名",
+          rc != 0 and "未知 id" in out and _snapshot_home(box.home) == before)
+    rc, out = box.run("apply", "--profile", "harness", "--only", "deliver-spec")
+    new_backup = box.latest_backup()
+    check(profile_name + " 新入口保留旧文件编辑和归属记录", rc == 0 and read(old_entry) == mine
+          and read(appendix) == mine_appendix
+          and all(box.state()["components"].get(key) == value for key, value in old_state.items()))
+    rc, _out = box.run("restore", "--backup", new_backup)
+    check(profile_name + " 恢复新入口不误删旧文件或记录", rc == 0 and read(old_entry) == mine
+          and read(appendix) == mine_appendix and box.state()["components"] == old_state)
+    rc, out = box.run("restore", "--backup", old_backup)
+    check(profile_name + " 历史备份恢复保护安装后用户修改", rc == 0 and "跳过" in out
+          and read(old_entry) == mine and read(appendix) == mine_appendix
+          and box.state()["components"] == old_state)
+    write(old_entry, old_rendered)
+    write(appendix, old_appendix)
+    rc, _out = box.run("restore", "--backup", old_backup)
+    check(profile_name + " 历史首装备份仍可按原归属撤销", rc == 0
+          and not os.path.exists(old_entry) and not box.state()["components"])
+    rc, _out = box.run("apply", "--profile", "harness")
+    check(profile_name + " 旧备份撤销后默认安装仍不复活旧名", rc == 0
+          and not os.path.exists(old_entry))
+
+
+def case_implement_batch_distribution(root):
+    _case_implement_batch_docs()
     for profile_name in ("work-mac", "work-linux", "home-mac"):
-        profile = json.loads(read(os.path.join(ENV_DIR, "profiles", profile_name + ".json")))
-        components = [c for c in profile["components"] if c["id"] in skill_names]
-        expected_ids = (set(skill_names) if profile_name == "home-mac"
-                        else set(skill_names) - {"deliver-spec"})
-        check(profile_name + " 不登记旧名或隐式重装引用",
-              "implement-batch" not in json.dumps(profile)
-              and {c["id"] for c in components} == expected_ids)
-        # work-* 已把 deliver-spec 交回 Dev Tracker 的按项目激活；本用例仍要验证
-        # deliver-spec 的共装闭包，故从 home-mac 取同一组件构造 harness Profile。
-        if profile_name != "home-mac":
-            home_components = json.loads(
-                read(os.path.join(ENV_DIR, "profiles", "home-mac.json")))["components"]
-            missing = [c for c in home_components
-                       if c["id"] == "deliver-spec" and c["id"] not in {x["id"] for x in components}]
-            components = components + missing
-        box = Sandbox(os.path.join(root, profile_name, "canonical"))
-        upstream = box.path(".agents", "skills", "implement-spec", "SKILL.md")
-        os.makedirs(os.path.dirname(upstream))
-        upstream_body = "---\nname: implement-spec\ndescription: Independent upstream fixture.\n---\nKeep unchanged.\n"
-        write(upstream, upstream_body)
-        writing_upstream = box.path(".agents", "skills", "writing-for-agents", "SKILL.md")
-        os.makedirs(os.path.dirname(writing_upstream))
-        writing_upstream_body = "---\nname: writing-for-agents\ndescription: Isolated upstream fixture.\n---\n"
-        write(writing_upstream, writing_upstream_body)
-        for name in skill_names:
-            shutil.copytree(os.path.join(repo, "skills", name), os.path.join(box.repo, "skills", name))
-        box.profile(base_profile(components))
-        for verb in ("plan", "apply", "check"):
-            for selectors in (("--only", "implement-batch"),
-                              ("--only", "deliver-spec", "--only", "implement-batch")):
-                before = snapshot(box.home)
-                rc, out = box.run(verb, "--profile", "harness", *selectors)
-                check(profile_name + " " + verb + " " + "/".join(selectors) + " 旧名写入前失败",
-                      rc != 0 and "未知 id" in out and "implement-batch" in out
-                      and snapshot(box.home) == before)
-        # Exercise the shell entry too; argument parsing must not bypass rejection.
-        shutil.copy2(os.path.join(ENV_DIR, "bootstrap.sh"), os.path.join(box.env_dir, "bootstrap.sh"))
-        for flag in ([], ["--apply"], ["--check"]):
-            before = snapshot(box.home)
-            proc = subprocess.run(["sh", os.path.join(box.env_dir, "bootstrap.sh"),
-                                   "--profile", "harness", "--only", "implement-batch"] + flag,
-                                  cwd=box.repo, env=dict(os.environ, HOME=box.home,
-                                                         PYTHONDONTWRITEBYTECODE="1"),
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-            check(profile_name + " bootstrap " + str(flag) + " 旧名失败且零写入",
-                  proc.returncode != 0 and "未知 id" in proc.stdout and snapshot(box.home) == before)
-        rc, out = box.run("plan", "--profile", "harness", "--only", "deliver-spec")
-        check(profile_name + " 新入口 plan 只读且列出规范组件",
-              rc == 0 and "deliver-spec" in out
-              and not os.path.exists(box.path(".agents", "skills", "deliver-spec")))
-        rc, out = box.run("apply", "--profile", "harness", "--only", "deliver-spec")
-        check(profile_name + " 新入口安装成功", rc == 0, out if rc else "")
-        installed = box.path(".agents", "skills", "deliver-spec")
-        canonical = os.path.join(installed, "SKILL.md")
-        source = os.path.join(repo, "skills", "deliver-spec")
-        expected = read(os.path.join(source, "SKILL.md"))
-        check(profile_name + " 规范正文完整匹配", os.path.isfile(canonical) and read(canonical) == expected)
-        for companion in ("test-design", "self-test-report", "writing-docs"):
-            check(profile_name + " 定向安装包含 " + companion,
-                  os.path.isfile(box.path(".agents", "skills", companion, "SKILL.md")))
-        report_dir = box.path(".agents", "skills", "self-test-report")
-        links = re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", read(os.path.join(report_dir, "SKILL.md")))
-        check(profile_name + " 报告可到达通用写作正文",
-              "../writing-docs/SKILL.md" in links
-              and os.path.isfile(os.path.join(report_dir, "../writing-docs/SKILL.md")))
-        check(profile_name + " 写作来源随正文分发",
-              os.path.isfile(box.path(".agents", "skills", "writing-docs", "references", "sources.md")))
-        for resource in ("botmux.md", "spec-acceptance.md", "run-record.md", "staged-review.md",
-                         "threads.md", "thread-harnesses.md", "codex-desktop-coordination.md"):
-            target = os.path.join(installed, "references", resource)
-            check(profile_name + " 保留完整资源 " + resource,
-                  os.path.isfile(target) and read(target) == read(os.path.join(source, "references", resource)))
-        for document in (canonical, os.path.join(installed, "references", "spec-acceptance.md"),
-                         os.path.join(installed, "references", "threads.md"),
-                         os.path.join(installed, "references", "thread-harnesses.md"),
-                         os.path.join(installed, "references", "codex-desktop-coordination.md")):
-            links = re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", read(document))
-            targets = [os.path.normpath(os.path.join(os.path.dirname(document), link))
-                       for link in links if not re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:", link)]
-            check(profile_name + " " + os.path.basename(document) + " 安装引用均可打开",
-                  bool(targets) and all(os.path.isfile(target) for target in targets))
-        rc, out = box.run("check", "--profile", "harness", "--only", "deliver-spec")
-        check(profile_name + " 安装校验通过", rc == 0, out if rc else "")
-        backup = box.latest_backup()
-        before = snapshot(box.home)
-        rc, out = box.run("apply", "--profile", "harness")
-        check(profile_name + " 默认共装幂等且不重装旧名", rc == 0 and snapshot(box.home) == before
-              and not os.path.lexists(box.path(".agents", "skills", "implement-batch")))
-        rc, out = box.run("restore", "--backup", backup)
-        check(profile_name + " 新入口首装共装恢复",
-              rc == 0 and all(not os.path.exists(box.path(".agents", "skills", name, "SKILL.md"))
-                              for name in skill_names) and not box.state()["components"])
-        check(profile_name + " 写作上游未被接管或删除", read(writing_upstream) == writing_upstream_body)
-        rc, out = box.run("apply", "--profile", "harness")
-        check(profile_name + " 默认首次共装不安装旧名", rc == 0
-              and not os.path.lexists(box.path(".agents", "skills", "implement-batch")))
-        method = box.path(".agents", "skills", "test-design", "SKILL.md")
-        os.unlink(method)
-        rc, out = box.run("check", "--profile", "harness", "--only", "deliver-spec")
-        check(profile_name + " 设计方法缺失可定位", rc == 1 and "test-design" in out)
-        rc, out = box.run("apply", "--profile", "harness", "--only", "deliver-spec")
-        check(profile_name + " 缺失方法可经新入口修复", rc == 0 and os.path.isfile(method))
-        template = box.path(".agents", "skills", "test-design", "assets", "design-template.md")
-        edited = read(template) + "\n用户修改的设计模板。\n"
-        write(template, edited)
-        rc, _out = box.run("check", "--profile", "harness", "--only", "deliver-spec")
-        check(profile_name + " 共装设计模板漂移被检测", rc == 1)
-        rc, _out = box.run("apply", "--profile", "harness", "--only", "deliver-spec")
-        check(profile_name + " 共装设计模板修改受保护", rc == 1 and read(template) == edited)
-        check(profile_name + " 独立上游 implement-spec 不受安装恢复影响", read(upstream) == upstream_body)
-
-        # Frozen pre-retirement managed shape: current profiles must never select it.
-        box = Sandbox(os.path.join(root, profile_name, "legacy-state"))
-        writing_upstream = box.path(".agents", "skills", "writing-for-agents", "SKILL.md")
-        os.makedirs(os.path.dirname(writing_upstream))
-        write(writing_upstream, writing_upstream_body)
-        for name in skill_names:
-            shutil.copytree(os.path.join(repo, "skills", name), os.path.join(box.repo, "skills", name))
-        legacy = dict(DEMO_SKILL, id="implement-batch", name="implement-batch",
-                      body="skills/legacy-body.md", source="repo:skills/implement-batch")
-        legacy["clients"] = {"shared": {"dir": "~/.agents/skills",
-                                         "frontmatter": "skills/legacy-frontmatter.md",
-                                         "files": {"references/botmux.md": "skills/legacy-resource.md"}}}
-        write(os.path.join(box.repo, "skills/legacy-resource.md"), "Frozen historical appendix.\n")
-        write(os.path.join(box.repo, legacy["body"]), "Frozen legacy body.\n")
-        write(os.path.join(box.repo, "skills/legacy-frontmatter.md"),
-              "---\nname: implement-batch\ndescription: Frozen historical fixture.\n---\n")
-        box.profile(base_profile([legacy]))
-        rc, _out = box.run("apply", "--profile", "harness")
-        old_entry = box.path(".agents", "skills", "implement-batch", "SKILL.md")
-        old_backup = box.latest_backup()
-        old_state = box.state()["components"].copy()
-        old_rendered = read(old_entry)
-        check(profile_name + " 历史 fixture 经真实 CLI 建立受管状态", rc == 0)
-        mine = old_rendered + "\n用户修改，退役不能覆盖。\n"
-        write(old_entry, mine)
-        appendix = box.path(".agents", "skills", "implement-batch", "references", "botmux.md")
-        old_appendix = read(appendix)
-        mine_appendix = old_appendix + "\n用户附录修改。\n"
-        write(appendix, mine_appendix)
-        box.profile(base_profile(components))
-        before = snapshot(box.home)
-        rc, out = box.run("apply", "--profile", "harness", "--only", "implement-batch")
-        check(profile_name + " 有旧受管记录也不能重新选择旧名",
-              rc != 0 and "未知 id" in out and snapshot(box.home) == before)
-        rc, out = box.run("apply", "--profile", "harness", "--only", "deliver-spec")
-        new_backup = box.latest_backup()
-        check(profile_name + " 新入口保留旧文件编辑和归属记录", rc == 0 and read(old_entry) == mine
-              and read(appendix) == mine_appendix
-              and all(box.state()["components"].get(key) == value for key, value in old_state.items()))
-        rc, _out = box.run("restore", "--backup", new_backup)
-        check(profile_name + " 恢复新入口不误删旧文件或记录", rc == 0 and read(old_entry) == mine
-              and read(appendix) == mine_appendix and box.state()["components"] == old_state)
-        rc, out = box.run("restore", "--backup", old_backup)
-        check(profile_name + " 历史备份恢复保护安装后用户修改", rc == 0 and "跳过" in out
-              and read(old_entry) == mine and read(appendix) == mine_appendix
-              and box.state()["components"] == old_state)
-        write(old_entry, old_rendered)
-        write(appendix, old_appendix)
-        rc, _out = box.run("restore", "--backup", old_backup)
-        check(profile_name + " 历史首装备份仍可按原归属撤销", rc == 0
-              and not os.path.exists(old_entry) and not box.state()["components"])
-        rc, _out = box.run("apply", "--profile", "harness")
-        check(profile_name + " 旧备份撤销后默认安装仍不复活旧名", rc == 0
-              and not os.path.exists(old_entry))
+        _case_implement_batch_profile_canonical(root, profile_name)
+        _case_implement_batch_profile_legacy(root, profile_name)
 
 
 def case_skill_install_with(root):
-    print("\n[用例 13] install_with 只扩展显式共装项，错误在写入前可见")
+    _emit("\n[用例 13] install_with 只扩展显式共装项，错误在写入前可见")
     for suffix, install_with in (("unknown", ["absent"]), ("cycle", ["demo-skill"])):
         box = Sandbox(os.path.join(root, suffix))
         comp = dict(DEMO_SKILL, install_with=install_with)
@@ -872,69 +923,73 @@ def case_skill_install_with(root):
           and not os.path.exists(box.path(".agents", "skills", "demo-skill")))
 
 
-def case_self_test_report_distribution(root):
-    print("\n[用例 9] self-test-report 独立安装与 deliver-spec 报告引用")
+def _case_self_test_report_profile(root, profile_name):
     repo = os.path.dirname(os.path.dirname(ENV_DIR))
+    profile = json.loads(read(os.path.join(ENV_DIR, "profiles", profile_name + ".json")))
+    skill_names = ("self-test-report", "deliver-spec", "test-design", "writing-docs")
+    components = [c for c in profile["components"] if c["id"] in skill_names]
+    expected_ids = (set(skill_names) if profile_name == "home-mac"
+                    else set(skill_names) - {"deliver-spec"})
+    check(profile_name + " 登记报告、设计、写作与规范交付组件",
+          {c["id"] for c in components} == expected_ids)
+    if profile_name != "home-mac":
+        # work-* 已把 deliver-spec 交回 Dev Tracker 项目激活；本用例仍验证
+        # deliver-spec 的报告引用，故从 home-mac 取同一组件补齐 harness。
+        home_components = json.loads(
+            read(os.path.join(ENV_DIR, "profiles", "home-mac.json")))["components"]
+        components = components + [c for c in home_components
+                                   if c["id"] == "deliver-spec"
+                                   and c["id"] not in {x["id"] for x in components}]
+    if len(components) != len(skill_names):
+        return
+    box = Sandbox(os.path.join(root, profile_name))
+    upstream = box.path(".agents", "skills", "writing-for-agents", "SKILL.md")
+    os.makedirs(os.path.dirname(upstream))
+    write(upstream, "---\nname: writing-for-agents\ndescription: Isolated upstream fixture.\n---\n")
+    for name in skill_names:
+        shutil.copytree(os.path.join(repo, "skills", name), os.path.join(box.repo, "skills", name))
+    box.profile(base_profile(components))
+    rc, out = box.run("apply", "--profile", "harness", "--only", "self-test-report")
+    check(profile_name + " 报告 Skill 可独立安装", rc == 0, out if rc else "")
+    check(profile_name + " 独立安装报告同时提供通用写作能力",
+          os.path.isfile(box.path(".agents", "skills", "writing-docs", "SKILL.md")))
+    installed = box.path(".agents", "skills", "self-test-report")
+    source = os.path.join(repo, "skills", "self-test-report")
+    expected = read(os.path.join(source, "SKILL.md"))
+    check(profile_name + " 正文只有一个 frontmatter 且完整匹配",
+          os.path.isfile(os.path.join(installed, "SKILL.md"))
+          and read(os.path.join(installed, "SKILL.md")) == expected)
+    for rel, src in (("assets/report-template.md", "assets/report-template.md"),
+                     ("agents/openai.yaml", "clients/openai.yaml")):
+        target = os.path.join(installed, rel)
+        check(profile_name + " 完整分发 " + rel,
+              os.path.isfile(target) and read(target) == read(os.path.join(source, src)))
+    rc, out = box.run("apply", "--profile", "harness", "--only", "deliver-spec")
+    check(profile_name + " 安装规范验收引用", rc == 0, out if rc else "")
+    acceptance = box.path(".agents", "skills", "deliver-spec", "references", "spec-acceptance.md")
+    links = re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", read(acceptance))
+    report_links = [link for link in links if "self-test-report/" in link]
+    check(profile_name + " 安装后的正文和模板引用可解析",
+          len(report_links) == 2 and all(os.path.isfile(os.path.join(os.path.dirname(acceptance), link))
+                                         for link in report_links))
+    rc, out = box.run("check", "--profile", "harness")
+    check(profile_name + " 报告与批次 Skill 检查通过", rc == 0, out if rc else "")
+    before = box.state()
+    rc, out = box.run("apply", "--profile", "harness")
+    check(profile_name + " 重复安装幂等", rc == 0 and box.state() == before, out if rc else "")
+    template = os.path.join(installed, "assets", "report-template.md")
+    edited = read(template) + "\n用户自定义，不能覆盖。\n"
+    write(template, edited)
+    rc, _out = box.run("apply", "--profile", "harness", "--only", "self-test-report")
+    check(profile_name + " 用户模板修改受保护", rc == 1 and read(template) == edited)
+    rc, _out = box.run("check", "--profile", "harness", "--only", "self-test-report")
+    check(profile_name + " 模板漂移不能被判通过", rc == 1)
+
+
+def case_self_test_report_distribution(root):
+    _emit("\n[用例 9] self-test-report 独立安装与 deliver-spec 报告引用")
     for profile_name in ("work-mac", "work-linux", "home-mac"):
-        profile = json.loads(read(os.path.join(ENV_DIR, "profiles", profile_name + ".json")))
-        skill_names = ("self-test-report", "deliver-spec", "test-design", "writing-docs")
-        components = [c for c in profile["components"] if c["id"] in skill_names]
-        expected_ids = (set(skill_names) if profile_name == "home-mac"
-                        else set(skill_names) - {"deliver-spec"})
-        check(profile_name + " 登记报告、设计、写作与规范交付组件",
-              {c["id"] for c in components} == expected_ids)
-        if profile_name != "home-mac":
-            # work-* 已把 deliver-spec 交回 Dev Tracker 项目激活；本用例仍验证
-            # deliver-spec 的报告引用，故从 home-mac 取同一组件补齐 harness。
-            home_components = json.loads(
-                read(os.path.join(ENV_DIR, "profiles", "home-mac.json")))["components"]
-            components = components + [c for c in home_components
-                                       if c["id"] == "deliver-spec"
-                                       and c["id"] not in {x["id"] for x in components}]
-        if len(components) != len(skill_names):
-            continue
-        box = Sandbox(os.path.join(root, profile_name))
-        upstream = box.path(".agents", "skills", "writing-for-agents", "SKILL.md")
-        os.makedirs(os.path.dirname(upstream))
-        write(upstream, "---\nname: writing-for-agents\ndescription: Isolated upstream fixture.\n---\n")
-        for name in skill_names:
-            shutil.copytree(os.path.join(repo, "skills", name), os.path.join(box.repo, "skills", name))
-        box.profile(base_profile(components))
-        rc, out = box.run("apply", "--profile", "harness", "--only", "self-test-report")
-        check(profile_name + " 报告 Skill 可独立安装", rc == 0, out if rc else "")
-        check(profile_name + " 独立安装报告同时提供通用写作能力",
-              os.path.isfile(box.path(".agents", "skills", "writing-docs", "SKILL.md")))
-        installed = box.path(".agents", "skills", "self-test-report")
-        source = os.path.join(repo, "skills", "self-test-report")
-        expected = read(os.path.join(source, "SKILL.md"))
-        check(profile_name + " 正文只有一个 frontmatter 且完整匹配",
-              os.path.isfile(os.path.join(installed, "SKILL.md"))
-              and read(os.path.join(installed, "SKILL.md")) == expected)
-        for rel, src in (("assets/report-template.md", "assets/report-template.md"),
-                         ("agents/openai.yaml", "clients/openai.yaml")):
-            target = os.path.join(installed, rel)
-            check(profile_name + " 完整分发 " + rel,
-                  os.path.isfile(target) and read(target) == read(os.path.join(source, src)))
-        rc, out = box.run("apply", "--profile", "harness", "--only", "deliver-spec")
-        check(profile_name + " 安装规范验收引用", rc == 0, out if rc else "")
-        acceptance = box.path(".agents", "skills", "deliver-spec", "references", "spec-acceptance.md")
-        links = re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", read(acceptance))
-        report_links = [link for link in links if "self-test-report/" in link]
-        check(profile_name + " 安装后的正文和模板引用可解析",
-              len(report_links) == 2 and all(os.path.isfile(os.path.join(os.path.dirname(acceptance), link))
-                                             for link in report_links))
-        rc, out = box.run("check", "--profile", "harness")
-        check(profile_name + " 报告与批次 Skill 检查通过", rc == 0, out if rc else "")
-        before = box.state()
-        rc, out = box.run("apply", "--profile", "harness")
-        check(profile_name + " 重复安装幂等", rc == 0 and box.state() == before, out if rc else "")
-        template = os.path.join(installed, "assets", "report-template.md")
-        edited = read(template) + "\n用户自定义，不能覆盖。\n"
-        write(template, edited)
-        rc, _out = box.run("apply", "--profile", "harness", "--only", "self-test-report")
-        check(profile_name + " 用户模板修改受保护", rc == 1 and read(template) == edited)
-        rc, _out = box.run("check", "--profile", "harness", "--only", "self-test-report")
-        check(profile_name + " 模板漂移不能被判通过", rc == 1)
+        _case_self_test_report_profile(root, profile_name)
 
 
 def case_self_test_report_v2_contract():
@@ -1007,59 +1062,63 @@ def case_self_test_report_v2_contract():
 
 
 
-def case_test_design_distribution(root):
-    print("\n[用例 12] test-design 可独立安装，正文与引用完整分发")
+def _case_test_design_profile(root, profile_name):
     repo = os.path.dirname(os.path.dirname(ENV_DIR))
+    profile = json.loads(read(os.path.join(ENV_DIR, "profiles", profile_name + ".json")))
+    components = [c for c in profile["components"] if c["id"] == "test-design"]
+    check(profile_name + " 登记独立测试设计组件", len(components) == 1)
+    if len(components) != 1:
+        return
+    box = Sandbox(os.path.join(root, profile_name))
+    source = os.path.join(repo, "skills", "test-design")
+    shutil.copytree(source, os.path.join(box.repo, "skills", "test-design"))
+    box.profile(base_profile(components))
+    installed = box.path(".agents", "skills", "test-design")
+    rc, out = box.run("plan", "--profile", "harness", "--only", "test-design")
+    check(profile_name + " 计划只读且列出测试设计", rc == 0 and "test-design" in out
+          and not os.path.exists(installed), out if rc else "")
+    rc, out = box.run("apply", "--profile", "harness", "--only", "test-design")
+    check(profile_name + " 无其它 Skill 依赖即可安装", rc == 0, out if rc else "")
+    expected = read(os.path.join(source, "SKILL.md"))
+    body = os.path.join(installed, "SKILL.md")
+    check(profile_name + " 正文和 frontmatter 完整匹配", os.path.isfile(body) and read(body) == expected)
+    for rel, src in (("agents/openai.yaml", "clients/openai.yaml"),
+                     ("assets/design-template.md", "assets/design-template.md")):
+        target = os.path.join(installed, rel)
+        check(profile_name + " 完整分发 " + rel,
+              os.path.isfile(target) and read(target) == read(os.path.join(source, src)))
+    links = re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", read(body))
+    check(profile_name + " 正文中的本地引用均可打开",
+          bool(links) and all(os.path.isfile(os.path.join(installed, link)) for link in links))
+    rc, out = box.run("check", "--profile", "harness", "--only", "test-design")
+    check(profile_name + " 测试设计受管检查通过", rc == 0, out if rc else "")
+    backup = box.latest_backup()
+    before = box.state()
+    rc, out = box.run("apply", "--profile", "harness", "--only", "test-design")
+    check(profile_name + " 测试设计重复安装幂等", rc == 0 and box.state() == before, out if rc else "")
+    user_note = os.path.join(installed, "user-note.md")
+    write(user_note, "用户文件，恢复时保留。\n")
+    rc, out = box.run("restore", "--backup", backup)
+    managed_files = ("SKILL.md", "agents/openai.yaml", "assets/design-template.md")
+    check(profile_name + " 首装恢复撤回全部受管文件和记录",
+          rc == 0 and all(not os.path.exists(os.path.join(installed, rel)) for rel in managed_files)
+          and not any(key.startswith("test-design:") for key in box.state()["components"]), out if rc else "")
+    check(profile_name + " 恢复保留安装后新增的用户文件", read(user_note) == "用户文件，恢复时保留。\n")
+    rc, out = box.run("apply", "--profile", "harness", "--only", "test-design")
+    check(profile_name + " 恢复后可重新安装", rc == 0, out if rc else "")
+    template = os.path.join(installed, "assets", "design-template.md")
+    edited = read(template) + "\n用户已有设计，不能覆盖。\n"
+    write(template, edited)
+    rc, _out = box.run("apply", "--profile", "harness", "--only", "test-design")
+    check(profile_name + " 用户设计模板修改受保护", rc == 1 and read(template) == edited)
+    rc, _out = box.run("check", "--profile", "harness", "--only", "test-design")
+    check(profile_name + " 用户模板漂移不能被判通过", rc == 1)
+
+
+def case_test_design_distribution(root):
+    _emit("\n[用例 12] test-design 可独立安装，正文与引用完整分发")
     for profile_name in ("work-mac", "work-linux", "home-mac"):
-        profile = json.loads(read(os.path.join(ENV_DIR, "profiles", profile_name + ".json")))
-        components = [c for c in profile["components"] if c["id"] == "test-design"]
-        check(profile_name + " 登记独立测试设计组件", len(components) == 1)
-        if len(components) != 1:
-            continue
-        box = Sandbox(os.path.join(root, profile_name))
-        source = os.path.join(repo, "skills", "test-design")
-        shutil.copytree(source, os.path.join(box.repo, "skills", "test-design"))
-        box.profile(base_profile(components))
-        installed = box.path(".agents", "skills", "test-design")
-        rc, out = box.run("plan", "--profile", "harness", "--only", "test-design")
-        check(profile_name + " 计划只读且列出测试设计", rc == 0 and "test-design" in out
-              and not os.path.exists(installed), out if rc else "")
-        rc, out = box.run("apply", "--profile", "harness", "--only", "test-design")
-        check(profile_name + " 无其它 Skill 依赖即可安装", rc == 0, out if rc else "")
-        expected = read(os.path.join(source, "SKILL.md"))
-        body = os.path.join(installed, "SKILL.md")
-        check(profile_name + " 正文和 frontmatter 完整匹配", os.path.isfile(body) and read(body) == expected)
-        for rel, src in (("agents/openai.yaml", "clients/openai.yaml"),
-                         ("assets/design-template.md", "assets/design-template.md")):
-            target = os.path.join(installed, rel)
-            check(profile_name + " 完整分发 " + rel,
-                  os.path.isfile(target) and read(target) == read(os.path.join(source, src)))
-        links = re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", read(body))
-        check(profile_name + " 正文中的本地引用均可打开",
-              bool(links) and all(os.path.isfile(os.path.join(installed, link)) for link in links))
-        rc, out = box.run("check", "--profile", "harness", "--only", "test-design")
-        check(profile_name + " 测试设计受管检查通过", rc == 0, out if rc else "")
-        backup = box.latest_backup()
-        before = box.state()
-        rc, out = box.run("apply", "--profile", "harness", "--only", "test-design")
-        check(profile_name + " 测试设计重复安装幂等", rc == 0 and box.state() == before, out if rc else "")
-        user_note = os.path.join(installed, "user-note.md")
-        write(user_note, "用户文件，恢复时保留。\n")
-        rc, out = box.run("restore", "--backup", backup)
-        managed_files = ("SKILL.md", "agents/openai.yaml", "assets/design-template.md")
-        check(profile_name + " 首装恢复撤回全部受管文件和记录",
-              rc == 0 and all(not os.path.exists(os.path.join(installed, rel)) for rel in managed_files)
-              and not any(key.startswith("test-design:") for key in box.state()["components"]), out if rc else "")
-        check(profile_name + " 恢复保留安装后新增的用户文件", read(user_note) == "用户文件，恢复时保留。\n")
-        rc, out = box.run("apply", "--profile", "harness", "--only", "test-design")
-        check(profile_name + " 恢复后可重新安装", rc == 0, out if rc else "")
-        template = os.path.join(installed, "assets", "design-template.md")
-        edited = read(template) + "\n用户已有设计，不能覆盖。\n"
-        write(template, edited)
-        rc, _out = box.run("apply", "--profile", "harness", "--only", "test-design")
-        check(profile_name + " 用户设计模板修改受保护", rc == 1 and read(template) == edited)
-        rc, _out = box.run("check", "--profile", "harness", "--only", "test-design")
-        check(profile_name + " 用户模板漂移不能被判通过", rc == 1)
+        _case_test_design_profile(root, profile_name)
 
 
 def case_backward_compatibility_rules():
@@ -1324,17 +1383,216 @@ def case_matt_pocock_source_pin():
           and "95249b0" in upstream["note"])
 
 
-def main():
-    root = tempfile.mkdtemp(prefix="aiwb-env-regression-")
-    print("沙盒根目录：%s" % root)
+_DISCOVER_SCRIPT = (
+    "import json, sys, unittest\n"
+    "sys.dont_write_bytecode = True\n"
+    "def walk(suite):\n"
+    "    ids = []\n"
+    "    for item in suite:\n"
+    "        if isinstance(item, unittest.TestSuite):\n"
+    "            ids.extend(walk(item))\n"
+    "        else:\n"
+    "            ids.append(item.id())\n"
+    "    return ids\n"
+    "loaded = unittest.defaultTestLoader.loadTestsFromName(sys.argv[1])\n"
+    "print(json.dumps(walk(loaded)))\n"
+)
+
+
+def _parse_jobs(default_cap=12):
+    raw = os.environ.get("AIWB_TEST_JOBS")
+    if raw is None or raw == "":
+        return max(1, min(os.cpu_count() or 1, default_cap))
+    try:
+        value = int(raw)
+    except ValueError:
+        raise SystemExit("Invalid AIWB_TEST_JOBS=%r: expected a positive integer" % (raw,))
+    if value < 1:
+        raise SystemExit("Invalid AIWB_TEST_JOBS=%r: must be >= 1" % (raw,))
+    return value
+
+
+def _run_recorded(fn, *args):
+    rec = {"lines": [], "passes": [], "fails": []}
+    _LOCAL.recorder = rec
+    try:
+        fn(*args)
+    except Exception as exc:
+        rec["fails"].append(fn.__name__)
+        rec["lines"].append("  ✗ %s — %s" % (fn.__name__, exc))
+        rec["lines"].append(traceback.format_exc())
+    finally:
+        _LOCAL.recorder = None
+    return rec
+
+
+def _replay_recorded(rec):
+    for line in rec["lines"]:
+        print(line)
+    PASSES.extend(rec["passes"])
+    FAILS.extend(rec["fails"])
+
+
+def _discover_unittest_ids(script_dir, module_name, temp_home):
+    os.makedirs(temp_home, exist_ok=True)
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", _DISCOVER_SCRIPT, module_name],
+        cwd=script_dir,
+        env=isolated_env(temp_home),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "unittest discovery failed for %s (rc=%d): %s"
+            % (module_name, proc.returncode, proc.stderr.strip())
+        )
+    test_ids = json.loads(proc.stdout)
+    if not test_ids:
+        raise RuntimeError("unittest discovery returned 0 tests for %s" % module_name)
+    return test_ids
+
+
+def _shard_ids(test_ids, shard_count):
+    count = max(1, min(shard_count, len(test_ids)))
+    shards = [test_ids[idx::count] for idx in range(count)]
+    assert sum(len(s) for s in shards) == len(test_ids)
+    return shards
+
+
+def _run_subsuite_cmd(home_dir, cmd, cwd=None, extra_env=None):
+    os.makedirs(home_dir, exist_ok=True)
+    proc = subprocess.run(
+        cmd,
+        cwd=cwd,
+        env=isolated_env(home_dir, extra_env),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        universal_newlines=True,
+    )
+    return proc.returncode, proc.stdout
+
+
+def _subsuite_specs():
+    claude_dir = os.path.normpath(os.path.join(ENV_DIR, "..", "claude-confirm"))
+    dispatch_dir = os.path.normpath(os.path.join(ENV_DIR, "..", "cc-dispatch"))
+    return [
+        {
+            "slug": "legacy-delegation-pilot",
+            "log": "legacy-delegation-pilot.log",
+            "label": "旧主委托引用：已知错误被检出，正确控制与新 HOME 复测通过",
+            "dir": HERE,
+            "script": os.path.join(HERE, "legacy_delegation_pilot.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
+            "slug": "kimi-discovery",
+            "log": "kimi-discovery.log",
+            "label": "Kimi ACP 隔离协议与 Profile 缺项回归",
+            "dir": HERE,
+            "script": os.path.join(HERE, "kimi_discovery.py"),
+            "shards": 1,
+            "sub_jobs": 4,
+        },
+        {
+            "slug": "setup-aiwb-distribution",
+            "log": "setup-aiwb-distribution.log",
+            "label": "setup-aiwb 项目接入与既有集成测试指引完整分发、升级和恢复",
+            "dir": HERE,
+            "script": os.path.join(HERE, "setup_aiwb_distribution.py"),
+            "shards": 1,
+            "sub_jobs": 3,
+        },
+        {
+            "slug": "managed-preflight",
+            "log": "managed-preflight.log",
+            "label": "Managed preflight: presence, redaction and question decisions",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_managed_preflight.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
+            "slug": "inline-skill-metadata",
+            "log": "inline-skill-metadata.log",
+            "label": "Skill 内联元数据、旧格式迁移、首装恢复与双头阻断",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_inline_skill_metadata.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
+            "slug": "symlink-boundaries",
+            "log": "symlink-boundaries.log",
+            "label": "祖先目录符号链接边界：apply / --force / stale_copies / config_block / restore",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_symlink_boundaries.py"),
+            "module": "test_symlink_boundaries",
+            "shards": 3,
+            "sub_jobs": 1,
+        },
+        {
+            "slug": "claude-confirm-lifecycle",
+            "log": "claude-confirm-lifecycle.log",
+            "label": "Claude 确认 hook：隔离安装、检查和受管回滚",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_claude_confirm.py"),
+            "module": "test_claude_confirm",
+            "shards": 2,
+            "sub_jobs": 1,
+        },
+        {
+            "slug": "claude-confirm-hook",
+            "log": "claude-confirm-hook.log",
+            "label": "Claude 确认 hook：输入决策和调用协议",
+            "dir": claude_dir,
+            "script": os.path.join(claude_dir, "test_confirm.py"),
+            "module": "test_confirm",
+            "shards": 3,
+            "sub_jobs": 1,
+        },
+        {
+            "slug": "claude-mcp-confirm-hook",
+            "log": "claude-mcp-confirm-hook.log",
+            "label": "Claude MCP 确认 hook：消息和提及决策",
+            "dir": claude_dir,
+            "script": os.path.join(claude_dir, "test_mcp_confirm.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
+            "slug": "test-cc-dispatch",
+            "log": "test_cc_dispatch.py.log",
+            "label": "cc-dispatch: test_cc_dispatch.py",
+            "dir": dispatch_dir,
+            "script": os.path.join(dispatch_dir, "test_cc_dispatch.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
+            "slug": "test-install-cc-dispatch",
+            "log": "test_install_cc_dispatch.py.log",
+            "label": "cc-dispatch: test_install_cc_dispatch.py",
+            "dir": dispatch_dir,
+            "script": os.path.join(dispatch_dir, "test_install_cc_dispatch.py"),
+            "module": "test_install_cc_dispatch",
+            "shards": 4,
+            "sub_jobs": 1,
+        },
+    ]
+
+
+def _run_sequential(root):
     case_skill_overwrite(os.path.join(root, "c1"))
     case_restore(os.path.join(root, "c2"))
     case_duplicates(os.path.join(root, "c3"))
     case_tools(os.path.join(root, "c4"))
     case_stale_and_force(os.path.join(root, "c5"))
-    case_symlink_adoption(os.path.join(root, "c6"))
-    case_update_rollback_keeps_record(os.path.join(root, "c6"))
-    case_discovery_errors_and_timeout(os.path.join(root, "c6", "cli"))
+    case_symlink_adoption(os.path.join(root, "c6a"))
+    case_update_rollback_keeps_record(os.path.join(root, "c6b"))
+    case_discovery_errors_and_timeout(os.path.join(root, "c6c"), parallel=False)
     case_profile_selection(os.path.join(root, "c7"))
     case_implement_batch_distribution(os.path.join(root, "c8"))
     case_self_test_report_distribution(os.path.join(root, "c9"))
@@ -1349,57 +1607,140 @@ def main():
     case_feedback_cadence()
     case_issue_first_integration()
     case_matt_pocock_source_pin()
-    pilot = subprocess.run([sys.executable, os.path.join(HERE, "legacy_delegation_pilot.py")],
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    write(os.path.join(root, "legacy-delegation-pilot.log"), pilot.stdout)
-    check("旧主委托引用：已知错误被检出，正确控制与新 HOME 复测通过",
-          pilot.returncode == 0, pilot.stdout if pilot.returncode else "")
-    kimi = subprocess.run([sys.executable, os.path.join(HERE, "kimi_discovery.py")],
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    write(os.path.join(root, "kimi-discovery.log"), kimi.stdout)
-    check("Kimi ACP 隔离协议与 Profile 缺项回归", kimi.returncode == 0, kimi.stdout if kimi.returncode else "")
-    setup = subprocess.run([sys.executable, os.path.join(HERE, "setup_aiwb_distribution.py")],
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    write(os.path.join(root, "setup-aiwb-distribution.log"), setup.stdout)
-    check("setup-aiwb 项目接入与既有集成测试指引完整分发、升级和恢复",
-          setup.returncode == 0, setup.stdout if setup.returncode else "")
-    preflight = subprocess.run([sys.executable, '-B', os.path.join(HERE, 'test_managed_preflight.py')],
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    write(os.path.join(root, 'managed-preflight.log'), preflight.stdout)
-    check('Managed preflight: presence, redaction and question decisions', preflight.returncode == 0,
-          preflight.stdout if preflight.returncode else '')
-    inline = subprocess.run([sys.executable, os.path.join(HERE, "test_inline_skill_metadata.py")],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    write(os.path.join(root, "inline-skill-metadata.log"), inline.stdout)
-    check("Skill 内联元数据、旧格式迁移、首装恢复与双头阻断", inline.returncode == 0,
-          inline.stdout if inline.returncode else "")
-    symlink_boundaries = subprocess.run([sys.executable, os.path.join(HERE, "test_symlink_boundaries.py")],
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    write(os.path.join(root, "symlink-boundaries.log"), symlink_boundaries.stdout)
-    check("祖先目录符号链接边界：apply / --force / stale_copies / config_block / restore",
-          symlink_boundaries.returncode == 0,
-          symlink_boundaries.stdout if symlink_boundaries.returncode else "")
-    confirm = subprocess.run([sys.executable, os.path.join(HERE, "test_claude_confirm.py")],
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    write(os.path.join(root, "claude-confirm-lifecycle.log"), confirm.stdout)
-    check("Claude 确认 hook：隔离安装、检查和受管回滚", confirm.returncode == 0,
-          confirm.stdout if confirm.returncode else "")
-    confirm_hook = subprocess.run([sys.executable, os.path.join(ENV_DIR, '..', 'claude-confirm', 'test_confirm.py')],
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    write(os.path.join(root, "claude-confirm-hook.log"), confirm_hook.stdout)
-    check("Claude 确认 hook：输入决策和调用协议", confirm_hook.returncode == 0,
-          confirm_hook.stdout if confirm_hook.returncode else "")
-    mcp_hook = subprocess.run([sys.executable, os.path.join(ENV_DIR, '..', 'claude-confirm', 'test_mcp_confirm.py')],
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-    write(os.path.join(root, "claude-mcp-confirm-hook.log"), mcp_hook.stdout)
-    check("Claude MCP 确认 hook：消息和提及决策", mcp_hook.returncode == 0,
-          mcp_hook.stdout if mcp_hook.returncode else "")
-    for suite in ('test_cc_dispatch.py', 'test_install_cc_dispatch.py'):
-        dispatch = subprocess.run([sys.executable, os.path.join(ENV_DIR, '..', 'cc-dispatch', suite)],
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
-        write(os.path.join(root, suite + '.log'), dispatch.stdout)
-        check('cc-dispatch: ' + suite, dispatch.returncode == 0,
-              dispatch.stdout if dispatch.returncode else '')
+    for spec in _subsuite_specs():
+        home_dir = os.path.join(root, "subsuites", spec["slug"])
+        rc, out = _run_subsuite_cmd(
+            home_dir,
+            [sys.executable, "-B", spec["script"]],
+            cwd=spec["dir"],
+            extra_env={"AIWB_TEST_JOBS": "1"},
+        )
+        write(os.path.join(root, spec["log"]), out)
+        check(spec["label"], rc == 0, out if rc else "")
+
+
+def _run_parallel(root, jobs):
+    # Prepare isolated inline sandbox tasks (pure-Python doc/in-proc cases run
+    # on main thread outside the pool so redirect_stdout/sys.stdout never race).
+    inline_tasks = [
+        ("c1", case_skill_overwrite, (os.path.join(root, "c1"),)),
+        ("c2", case_restore, (os.path.join(root, "c2"),)),
+        ("c3", case_duplicates, (os.path.join(root, "c3"),)),
+        ("c4", case_tools, (os.path.join(root, "c4"),)),
+        ("c5", case_stale_and_force, (os.path.join(root, "c5"),)),
+        ("c6a", case_symlink_adoption, (os.path.join(root, "c6a"),)),
+        ("c6b", case_update_rollback_keeps_record, (os.path.join(root, "c6b"),)),
+        ("c6c", case_discovery_errors_and_timeout, (os.path.join(root, "c6c"), True)),
+        ("c8-work-mac-can", _case_implement_batch_profile_canonical, (os.path.join(root, "c8"), "work-mac")),
+        ("c8-work-mac-leg", _case_implement_batch_profile_legacy, (os.path.join(root, "c8"), "work-mac")),
+        ("c8-work-linux-can", _case_implement_batch_profile_canonical, (os.path.join(root, "c8"), "work-linux")),
+        ("c8-work-linux-leg", _case_implement_batch_profile_legacy, (os.path.join(root, "c8"), "work-linux")),
+        ("c8-home-mac-can", _case_implement_batch_profile_canonical, (os.path.join(root, "c8"), "home-mac")),
+        ("c8-home-mac-leg", _case_implement_batch_profile_legacy, (os.path.join(root, "c8"), "home-mac")),
+        ("c9-work-mac", _case_self_test_report_profile, (os.path.join(root, "c9"), "work-mac")),
+        ("c9-work-linux", _case_self_test_report_profile, (os.path.join(root, "c9"), "work-linux")),
+        ("c9-home-mac", _case_self_test_report_profile, (os.path.join(root, "c9"), "home-mac")),
+        ("c13", case_skill_install_with, (os.path.join(root, "c13"),)),
+        ("c12-work-mac", _case_test_design_profile, (os.path.join(root, "c12"), "work-mac")),
+        ("c12-work-linux", _case_test_design_profile, (os.path.join(root, "c12"), "work-linux")),
+        ("c12-home-mac", _case_test_design_profile, (os.path.join(root, "c12"), "home-mac")),
+    ]
+    subsuite_specs = _subsuite_specs()
+
+    # Build external subsuite commands (sharding heavy unittest suites cleanly).
+    subsuite_work = []
+    for spec in subsuite_specs:
+        shard_count = min(spec["shards"], jobs) if spec.get("module") else 1
+        if shard_count > 1:
+            disc_home = os.path.join(root, "discover", spec["slug"])
+            test_ids = _discover_unittest_ids(spec["dir"], spec["module"], disc_home)
+            shards = _shard_ids(test_ids, shard_count)
+            items = []
+            for idx, shard in enumerate(shards, 1):
+                home_dir = os.path.join(root, "subsuites", "%s-shard-%d" % (spec["slug"], idx))
+                cmd = [sys.executable, "-B", "-m", "unittest", *shard]
+                items.append((idx, home_dir, cmd, spec["dir"], {"AIWB_TEST_JOBS": "1"}))
+            subsuite_work.append((spec, items))
+        else:
+            home_dir = os.path.join(root, "subsuites", spec["slug"])
+            sub_jobs = str(min(spec["sub_jobs"], jobs))
+            cmd = [sys.executable, "-B", spec["script"]]
+            subsuite_work.append((spec, [(1, home_dir, cmd, spec["dir"], {"AIWB_TEST_JOBS": sub_jobs})]))
+
+    # Submit heaviest shards first for better load balancing, while preserving
+    # deterministic output replay order below.
+    inline_futures = {}
+    subsuite_futures = {}
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        # Submit sharded suites & slower subsuites first.
+        for spec, items in sorted(subsuite_work, key=lambda pair: len(pair[1]), reverse=True):
+            subsuite_futures[spec["slug"]] = [
+                (idx, pool.submit(_run_subsuite_cmd, home_dir, cmd, cwd, extra_env))
+                for idx, home_dir, cmd, cwd, extra_env in items
+            ]
+        # Submit inline sandbox cases (c8/c4 first, then rest).
+        priority = {"c4": 0, "c8-work-mac-can": 1, "c8-work-linux-can": 1, "c8-home-mac-can": 1, "c5": 2}
+        for key, fn, args in sorted(inline_tasks, key=lambda item: priority.get(item[0], 10)):
+            inline_futures[key] = pool.submit(_run_recorded, fn, *args)
+
+        # Wait for all worker tasks to finish before replaying deterministically.
+        inline_results = {key: fut.result() for key, fut in inline_futures.items()}
+        subsuite_results = {
+            slug: [(idx, fut.result()) for idx, fut in futs]
+            for slug, futs in subsuite_futures.items()
+        }
+
+    # Replay inline cases and run fast in-process cases in exact original order.
+    for key in ("c1", "c2", "c3", "c4", "c5", "c6a", "c6b", "c6c"):
+        _replay_recorded(inline_results[key])
+    case_profile_selection(os.path.join(root, "c7"))
+    _case_implement_batch_docs()
+    for profile_name in ("work-mac", "work-linux", "home-mac"):
+        _replay_recorded(inline_results["c8-%s-can" % profile_name])
+        _replay_recorded(inline_results["c8-%s-leg" % profile_name])
+    print("\n[用例 9] self-test-report 独立安装与 deliver-spec 报告引用")
+    for profile_name in ("work-mac", "work-linux", "home-mac"):
+        _replay_recorded(inline_results["c9-%s" % profile_name])
+    case_self_test_report_v2_contract()
+    _replay_recorded(inline_results["c13"])
+    print("\n[用例 12] test-design 可独立安装，正文与引用完整分发")
+    for profile_name in ("work-mac", "work-linux", "home-mac"):
+        _replay_recorded(inline_results["c12-%s" % profile_name])
+    case_backward_compatibility_rules()
+    case_identity_review_gate()
+    case_environment_identity_assumptions()
+    case_diagnostic_contract_gate()
+    case_development_feedback_loops()
+    case_feedback_cadence()
+    case_issue_first_integration()
+    case_matt_pocock_source_pin()
+
+    for spec in subsuite_specs:
+        shard_outcomes = subsuite_results[spec["slug"]]
+        if len(shard_outcomes) == 1:
+            rc, out = shard_outcomes[0][1]
+            write(os.path.join(root, spec["log"]), out)
+            check(spec["label"], rc == 0, out if rc else "")
+        else:
+            combined = []
+            failures = []
+            for idx, (rc, out) in shard_outcomes:
+                header = "=== shard %d/%d (rc=%d) ===" % (idx, len(shard_outcomes), rc)
+                combined.append(header + "\n" + out)
+                if rc != 0:
+                    failures.append(header + "\n" + out)
+            write(os.path.join(root, spec["log"]), "\n".join(combined))
+            check(spec["label"], not failures, "\n".join(failures))
+
+
+def main():
+    jobs = _parse_jobs()
+    root = tempfile.mkdtemp(prefix="aiwb-env-regression-")
+    print("沙盒根目录：%s" % root)
+    if jobs <= 1:
+        _run_sequential(root)
+    else:
+        _run_parallel(root, jobs)
     print("\n通过 %d 项，失败 %d 项" % (len(PASSES), len(FAILS)))
     if FAILS:
         for name in FAILS:
