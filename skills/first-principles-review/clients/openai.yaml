@@ -1,0 +1,6 @@
+interface:
+  display_name: "First-Principles Review"
+  short_description: "用第一性原理和百倍目标探索提升上限，给出可独立验证的建议"
+  default_prompt: "使用 $first-principles-review 只读评审指定对象，沿目标维度探索提升上限并给出可独立验证的建议。"
+policy:
+  allow_implicit_invocation: false

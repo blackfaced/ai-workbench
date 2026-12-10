@@ -23,6 +23,7 @@ Existing user-global installations stay unchanged until a separately authorized 
 - [单 Issue 轻量试用](../workflows/single-issue-trial.md) — 装好后做一个小 Issue，复用项目流程并区分试用与验收。
 
 - [reflect-bug](reflect-bug/SKILL.md) — 分析漏测原因并记录有证据、有适用边界的项目经验教训.
+- [first-principles-review](first-principles-review/SKILL.md) — 手动评审指定对象，用第一性原理和百倍目标探索提升空间。默认只读。
 - [review-lessons](review-lessons/SKILL.md) — 核对项目经验的有效性，合并重复项并保留历史证据与来源.
 - [handoff-to-dev](handoff-to-dev/SKILL.md) — 核对工作快照与目标环境，把当前任务安全交接到指定开发机.
 - [collect-from-dev](collect-from-dev/SKILL.md) — 核对远端候选与测试证据，在独立本地工作树取回开发结果.
