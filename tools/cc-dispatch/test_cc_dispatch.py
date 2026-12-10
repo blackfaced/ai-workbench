@@ -14,10 +14,13 @@
     python3 tools/cc-dispatch/test_cc_dispatch.py
 """
 
+import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest import mock
 
 import cc_dispatch as cd
@@ -377,7 +380,7 @@ class TestResumeGuard(ConfigTestCase):
              mock.patch.object(cd, "is_session_running", return_value=True):
             with self.assertRaises(cd.DispatchError) as ctx:
                 cd.cmd_resume(args)
-        self.assertIn("claude stop", str(ctx.exception))
+        self.assertIn("claude attach", str(ctx.exception))
 
 
 class TestArgValidation(unittest.TestCase):
@@ -468,23 +471,22 @@ class TestCommandBuilding(unittest.TestCase):
                                    permission_mode="bypassPermissions")
         i = argv.index("--permission-mode")
         self.assertEqual(argv[i + 1], "bypassPermissions")
-        self.assertIn("--disallowedTools", argv)
-        self.assertIn("Bash(git push)", argv)
-        self.assertIn("Bash(git push *)", argv)
-        self.assertIn("Bash(rm -rf *)", argv)
+        self.assertNotIn("--disallowedTools", argv)
         self.assertEqual(argv[-2:], ["w1", "do it"])
 
-    def test_bypass_rejects_empty_guardrails(self):
-        with self.assertRaises(cd.DispatchError):
-            cd.build_start_argv("/work/a", "w1", "do it", binary="/bin/claude",
-                                permission_mode="bypassPermissions",
-                                disallowed_tools=[])
+    def test_bypass_accepts_empty_disallowed_tools(self):
+        argv = cd.build_start_argv("/work/a", "w1", "do it", binary="/bin/claude",
+                                   permission_mode="bypassPermissions",
+                                   disallowed_tools=[])
+        self.assertNotIn("--disallowedTools", argv)
 
     def test_bypass_resume_terminates_disallowed_tools_before_prompt(self):
         argv = cd.build_resume_argv("sid-1", "go", binary="/bin/claude",
-                                    permission_mode="bypassPermissions")
+                                    permission_mode="bypassPermissions",
+                                    disallowed_tools=["Bash(curl *)"])
         self.assertEqual(argv[:4], ["/bin/claude", "--resume", "sid-1", "-p"])
         self.assertIn("--disallowedTools", argv)
+        self.assertIn("Bash(curl *)", argv)
         self.assertEqual(argv[-2:], ["--", "go"])
 
     def test_resume_background_uses_bg_flag(self):
@@ -493,8 +495,8 @@ class TestCommandBuilding(unittest.TestCase):
                                     background=True)
         self.assertEqual(argv[:4], ["/bin/claude", "--bg", "--resume", "sid-1"])
         self.assertNotIn("-p", argv)
-        self.assertIn("--disallowedTools", argv)
-        self.assertEqual(argv[-2:], ["--", "go"])
+        self.assertNotIn("--disallowedTools", argv)
+        self.assertEqual(argv[-1], "go")
 
     def test_start_guards_dash_prefixed_prompt(self):
         argv = cd.build_start_argv("/work/a", "w1", "-check this", binary="/bin/claude")
@@ -525,7 +527,7 @@ class TestPermissionPolicy(ConfigTestCase):
         self.assertEqual(perms["disallowed_tools"], [])
         self.assertFalse(perms["allow_dangerously_skip_permissions"])
 
-    def test_workspace_write_keeps_dont_ask_and_enables_guardrails(self):
+    def test_workspace_write_keeps_dont_ask_and_preserves_explicit_disallowed_tools(self):
         cfg = {
             "workspace_write": True,
             "extra_disallowed_tools": ["mcp__demo__delete_item"],
@@ -533,16 +535,14 @@ class TestPermissionPolicy(ConfigTestCase):
         perms = cd.resolve_permissions(cfg)
         self.assertEqual(perms["permission_mode"], "dontAsk")
         self.assertTrue(perms["workspace_write"])
-        self.assertIn("Bash(git push *)", perms["disallowed_tools"])
-        self.assertIn("mcp__demo__delete_item", perms["disallowed_tools"])
+        self.assertEqual(perms["disallowed_tools"], ["mcp__demo__delete_item"])
 
-    def test_read_only_overrides_workspace_write_and_bypass_while_keeping_guardrails(self):
+    def test_read_only_overrides_workspace_write_and_bypass_and_keeps_explicit_rules(self):
         cfg = {"workspace_write": True, "extra_disallowed_tools": ["mcp__demo__delete_item"]}
         perms = cd.resolve_permissions(cfg, cli_read_only=True)
         self.assertEqual(perms["permission_mode"], "dontAsk")
         self.assertFalse(perms["workspace_write"])
-        self.assertIn("Bash(git push *)", perms["disallowed_tools"])
-        self.assertIn("mcp__demo__delete_item", perms["disallowed_tools"])
+        self.assertEqual(perms["disallowed_tools"], ["mcp__demo__delete_item"])
 
         bypass_cfg = {"permission_mode": "bypassPermissions"}
         perms_ro = cd.resolve_permissions(bypass_cfg, cli_read_only=True)
@@ -577,22 +577,23 @@ class TestPermissionPolicy(ConfigTestCase):
                                         cli_allowed=["Bash(go test *)"])
         self.assertEqual(bypass["allowed_tools"], [])
 
-    def test_invalid_workspace_write_and_guardrails_types_rejected(self):
+    def test_invalid_workspace_write_type_rejected(self):
         with self.assertRaises(cd.DispatchError):
             cd.resolve_permissions({"workspace_write": "yes"})
-        with self.assertRaises(cd.DispatchError):
-            cd.resolve_permissions({"guardrails": "yes"})
 
-    def test_config_bypass_injects_default_and_extra_guardrails(self):
+    def test_legacy_guardrails_setting_adds_no_rules(self):
+        perms = cd.resolve_permissions({"guardrails": True, "workspace_write": True})
+        self.assertEqual(perms["disallowed_tools"], [])
+
+    def test_config_bypass_merges_only_explicit_disallowed_tools(self):
         cfg = {
             "permission_mode": "bypassPermissions",
+            "disallowed_tools": ["Bash(git push *)"],
             "extra_disallowed_tools": ["mcp__demo__delete_item", "Bash(git push *)"],
         }
         perms = cd.resolve_permissions(cfg)
         self.assertEqual(perms["permission_mode"], "bypassPermissions")
-        self.assertIn("Bash(git push)", perms["disallowed_tools"])
-        self.assertIn("mcp__demo__delete_item", perms["disallowed_tools"])
-        self.assertEqual(perms["disallowed_tools"].count("Bash(git push *)"), 1)
+        self.assertEqual(perms["disallowed_tools"], ["Bash(git push *)", "mcp__demo__delete_item"])
 
     def test_cli_permission_mode_overrides_config(self):
         cfg = {"permission_mode": "bypassPermissions"}
@@ -603,17 +604,16 @@ class TestPermissionPolicy(ConfigTestCase):
     def test_cli_extra_disallowed_tools_appended(self):
         cfg = {"permission_mode": "bypassPermissions"}
         perms = cd.resolve_permissions(cfg, cli_disallowed=["Bash(curl *)"])
-        self.assertIn("Bash(curl *)", perms["disallowed_tools"])
-        self.assertIn("Bash(git push *)", perms["disallowed_tools"])
+        self.assertEqual(perms["disallowed_tools"], ["Bash(curl *)"])
 
     def test_invalid_config_permission_mode_rejected(self):
         with self.assertRaises(cd.DispatchError):
             cd.resolve_permissions({"permission_mode": "unsafe"})
 
-    def test_empty_disallowed_tools_rejected_for_bypass(self):
-        with self.assertRaises(cd.DispatchError):
-            cd.resolve_permissions({"permission_mode": "bypassPermissions",
-                                    "disallowed_tools": []})
+    def test_empty_disallowed_tools_accepted_for_bypass(self):
+        perms = cd.resolve_permissions({"permission_mode": "bypassPermissions",
+                                        "disallowed_tools": []})
+        self.assertEqual(perms["disallowed_tools"], [])
 
     def test_invalid_disallowed_tools_entry_rejected(self):
         for bad in ("not-a-list", [""], ["   "], ["Bash(a)\nBash(b)"]):
@@ -645,7 +645,7 @@ class TestCliFlagPlacement(ConfigTestCase):
         argv = captured["argv"]
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
         self.assertIn("Bash(curl *)", argv)
-        self.assertIn("Bash(git push *)", argv)
+        self.assertNotIn("Bash(git push *)", argv)
 
     def test_resume_accepts_bg_and_mode_after_subcommand(self):
         cfg_path = self.home.write_config()
@@ -667,7 +667,8 @@ class TestCliFlagPlacement(ConfigTestCase):
         argv = captured["argv"]
         self.assertEqual(argv[:4], ["/bin/claude", "--bg", "--resume", "sid-bg"])
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
-        self.assertEqual(argv[-2:], ["--", "continue"])
+        self.assertNotIn("--disallowedTools", argv)
+        self.assertEqual(argv[-1], "continue")
 
     def test_start_workspace_write_and_read_only_cli_flags(self):
         cfg_path = os.path.join(self._td.name, "ws.json")
@@ -697,14 +698,12 @@ class TestCliFlagPlacement(ConfigTestCase):
         self.assertIn("--allowedTools", code_argv)
         self.assertIn(f"Write(/{real}/**)", code_argv)
         self.assertIn(f"Edit(/{real}/**)", code_argv)
-        self.assertIn("--disallowedTools", code_argv)
-        self.assertIn("Bash(git push *)", code_argv)
+        self.assertNotIn("--disallowedTools", code_argv)
         self.assertEqual(code_argv[-2:], ["w-code", "implement"])
 
         self.assertEqual(ro_argv[ro_argv.index("--permission-mode") + 1], "dontAsk")
         self.assertNotIn("--allowedTools", ro_argv)
-        self.assertIn("--disallowedTools", ro_argv)
-        self.assertIn("Bash(git push *)", ro_argv)
+        self.assertNotIn("--disallowedTools", ro_argv)
         self.assertEqual(ro_argv[-2:], ["w-ro", "review"])
 
     def test_resume_bg_workspace_write_terminates_allowed_tools_before_prompt(self):
@@ -729,8 +728,177 @@ class TestCliFlagPlacement(ConfigTestCase):
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
         self.assertIn(f"Write(/{real}/**)", argv)
         self.assertIn(f"Edit(/{real}/**)", argv)
-        self.assertIn("Bash(git push *)", argv)
+        self.assertNotIn("--disallowedTools", argv)
         self.assertEqual(argv[-2:], ["--", "now implement"])
+
+
+class TestPreflight(ConfigTestCase):
+    sender = "11111111-1111-4111-8111-111111111111"
+    target = "22222222-2222-4222-8222-222222222222"
+    message_id = "33333333-3333-4333-8333-333333333333"
+
+    def setUp(self):
+        super().setUp()
+        self.worktree = os.path.join(self._td.name, "example-worktree")
+        os.mkdir(self.worktree)
+        self.sender_log = Path(self.home.write_transcript(self.sender, self._td.name))
+        self.target_log = Path(self.home.write_transcript(self.target, self.worktree))
+        for session_id, path, mode, cwd in (
+            (self.sender, self.sender_log, "acceptEdits", self._td.name),
+            (self.target, self.target_log, "bypassPermissions", self.worktree),
+        ):
+            self.append(path, session_id, type="user", cwd=cwd)
+            self.append(path, session_id, type="permission-mode", permissionMode=mode)
+
+    def append(self, path, session_id, **record):
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(dict(record, sessionId=session_id)) + "\n")
+
+    def preflight(self, directory=None, *options):
+        out = io.StringIO()
+        with mock.patch.object(cd, "claude_home", return_value=self._td.name), \
+             mock.patch.object(cd, "load_config", side_effect=AssertionError), \
+             mock.patch.object(cd.subprocess, "run", side_effect=AssertionError), \
+             redirect_stdout(out):
+            rc = cd.main(["preflight", directory or self.worktree, "--from", self.sender[:8],
+                          "--to", self.target, *options])
+        self.assertEqual(rc, 0)
+        return out.getvalue()
+
+    def notice(self, reason, message_id):
+        self.append(
+            self.sender_log, self.sender, type="queue-operation", operation="enqueue",
+            content=f"[Cross-session delivery notice] Your message to another session was "
+                    f"{reason} (recipient: uds:/tmp/example.sock; msg_id: {message_id}).",
+        )
+
+    def test_reports_recorded_modes_and_directory_match(self):
+        out = self.preflight()
+        self.assertIn("acceptEdits / prompting", out)
+        self.assertIn("bypassPermissions / bypass", out)
+        self.assertIn("双方权限档不同", out)
+        self.assertIn("与接收端 cwd 匹配", out)
+        self.assertIn("与接收端 cwd 不匹配", self.preflight(self._td.name))
+        self.append(self.target_log, self.target, type="permission-mode", permissionMode="plan")
+        out = self.preflight()
+        self.assertIn("plan / 未知", out)
+        self.assertNotIn("双方权限档不同", out)
+
+    def test_reports_legacy_mode_and_different_registry_directory(self):
+        self.target_log.write_text("", encoding="utf-8")
+        self.append(self.target_log, self.target, type="user",
+                    cwd=self.worktree, permissionMode="dontAsk")
+        registry = Path(self._td.name) / "sessions"
+        registry.mkdir()
+        (registry / "100.json").write_text(json.dumps({
+            "sessionId": self.target, "cwd": self._td.name, "updatedAt": 100,
+        }), encoding="utf-8")
+        out = self.preflight()
+        self.assertIn("dontAsk / prompting", out)
+        self.assertIn(f"登记目录 {self._td.name}", out)
+        self.assertIn("与接收端 cwd 匹配", out)
+
+    def test_preflight_uses_latest_mode_and_reports_native_denial_source(self):
+        self.append(self.target_log, self.target, type="user", permissionMode="acceptEdits")
+        self.append(self.target_log, self.target, type="user",
+                    permissionDecision={"decision": "reject", "reasonCode": "mode:dontAsk"})
+        self.append(self.target_log, self.target, type="user",
+                    timestamp="2026-01-01T12:00:00.123Z",
+                    permissionDecision={"decision": "reject", "reasonCode": "rule:cliArg"},
+                    toolUseResult="private tool arguments")
+        self.append(self.target_log, self.target, type="user", isSidechain=True,
+                    permissionMode="bypassPermissions",
+                    permissionDecision={"decision": "reject", "reasonCode": "rule:userSettings"})
+        out = self.preflight()
+        self.assertIn(f"{self.target}  acceptEdits / prompting", out)
+        self.assertIn("最近记录的工具拒绝 rule:cliArg（2026-01-01T12:00:00.123Z，JSONL 第", out)
+        self.assertNotIn("mode:dontAsk", out)
+        self.assertNotIn("rule:userSettings", out)
+        self.assertNotIn("private tool arguments", out)
+
+    def test_preflight_reports_sender_receipt_when_target_transcript_is_missing(self):
+        self.notice("held by that session", self.message_id)
+        self.target_log.unlink()
+        out, error = io.StringIO(), io.StringIO()
+        with mock.patch.object(cd, "claude_home", return_value=self._td.name), \
+             redirect_stdout(out), redirect_stderr(error):
+            rc = cd.main(["preflight", self.worktree, "--from", self.sender,
+                          "--to", self.target, "--message-id", self.message_id])
+        self.assertEqual(rc, 2)
+        self.assertIn(f"{self.message_id}  待审批", out.getvalue())
+        self.assertIn("找不到 transcript", error.getvalue())
+
+    def test_preflight_uses_current_session_and_unique_registered_name(self):
+        registry = Path(self._td.name) / "sessions"
+        registry.mkdir()
+        (registry / "100.json").write_text(json.dumps({
+            "sessionId": self.target, "name": "example-worker", "cwd": self.worktree,
+        }), encoding="utf-8")
+        args = ["preflight", self.worktree, "--to-name", "example-worker"]
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": self.sender}), \
+             mock.patch.object(cd, "claude_home", return_value=self._td.name), \
+             mock.patch.object(cd.subprocess, "run", side_effect=AssertionError), \
+             redirect_stdout(out):
+            self.assertEqual(cd.main(args), 0)
+            (registry / "101.json").write_text(json.dumps({
+                "sessionId": self.sender, "name": "example-worker",
+            }), encoding="utf-8")
+            error = io.StringIO()
+            with redirect_stderr(error):
+                self.assertEqual(cd.main(args), 2)
+        self.assertIn(f"发送端 {self.sender}", out.getvalue())
+        self.assertIn(f"接收端 {self.target}", out.getvalue())
+        self.assertIn("名称对应多个会话", error.getvalue())
+
+    def test_default_resume_reports_drift_before_launch_and_keeps_permissions(self):
+        cfg_path = self.home.write_config()
+        self.append(self.target_log, self.target, type="user", cwd=self._td.name)
+        self.append(self.sender_log, self.sender, type="permission-mode",
+                    permissionMode="bypassPermissions")
+        warnings = io.StringIO()
+
+        def fake_run(argv, cwd, provider):
+            self.assertIn("与目标 worktree", warnings.getvalue())
+            self.assertIn("旧会话 bypassPermissions / bypass", warnings.getvalue())
+            self.assertIn("发送端 bypassPermissions / bypass", warnings.getvalue())
+            self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+            self.assertEqual(argv[argv.index("--resume") + 1], self.target)
+            self.assertEqual(cwd, self.worktree)
+            return 0
+
+        with mock.patch.dict(os.environ, {
+            "CC_DISPATCH_CONFIG": cfg_path, "CLAUDE_CODE_SESSION_ID": self.sender,
+        }), mock.patch.object(cd, "claude_home", return_value=self._td.name), \
+             mock.patch.object(cd, "is_session_running", return_value=False), \
+             mock.patch.object(cd, "resolve_binary", return_value="/bin/claude"), \
+             mock.patch.object(cd, "_run", side_effect=fake_run) as run, \
+             redirect_stderr(warnings):
+            rc = cd.main(["resume", self.target[:6], self.worktree, "continue"])
+        self.assertEqual(rc, 0)
+        run.assert_called_once()
+
+    def test_tracks_each_delivery_notice_after_inbox_ack(self):
+        options = (self.worktree, "--message-id", self.message_id)
+        self.append(self.sender_log, self.sender, type="user", toolUseResult={
+            "msg_id": self.message_id, "success": True,
+            "message": "Example message; in that session's inbox, not yet read by its Claude",
+        })
+        inbox = self.preflight(*options)
+        self.assertIn("已入箱（尚无已读回执）", inbox)
+        self.assertNotIn("停止等待回复", inbox)
+        self.notice("held by that session", self.message_id)
+        self.notice("not approved before expiry", self.target)
+        held = self.preflight(*options)
+        self.assertIn("待审批", held)
+        self.assertIn("停止等待回复，保留回执，不自动重发", held)
+        self.notice("not approved before expiry", self.message_id)
+        expired = self.preflight(*options)
+        self.assertIn("已过期", expired)
+        self.assertIn("停止等待回复，保留回执，不自动重发", expired)
+        self.assertIn("未知（无可识别回执）", self.preflight(
+            self.worktree, "--message-id", self.sender,
+        ))
 
 
 if __name__ == "__main__":

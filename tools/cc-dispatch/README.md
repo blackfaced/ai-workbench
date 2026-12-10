@@ -82,8 +82,9 @@ mkdir -p ~/.claude/dispatch
 如果某个网关上的高优先级模型容易排队超时，可在 provider 下配置 `"model_priority":
 ["model-1", "model-2", ...]` 与 `"model_probe_timeout_seconds": 8`：`start` / `resume`
 启动前按优先级发极小探活请求，自动选用第一个快速返回的模型，跳过排队或限流模型；需要
-强制指定模型时传 `--model <id>` 即可跳过探活，`cc-dispatch check --probe` 可直接验证
-当前各候选模型的响应情况。
+按指定模型等待时，用 `--model <id>`，或在 provider 里仅设置 `model`。这两种方式都
+跳过探活，排队和重试由网关及 Claude 处理。`cc-dispatch check --probe` 会发送探活
+请求，可查看各候选模型的即时响应结果。
 
 ## 用法
 
@@ -91,6 +92,9 @@ mkdir -p ~/.claude/dispatch
 # 检查配置，不启动任何会话（加 --probe 可实测 model_priority 队列）
 cc-dispatch check
 cc-dispatch check --probe
+
+# 核对既有会话的权限档和接收端目录
+cc-dispatch preflight /path/to/worktree --from <sender-id> --to <receiver-id>
 
 # 新建后台会话并立刻开始
 cc-dispatch start <目录> <名字> <任务>
@@ -112,10 +116,28 @@ cc-dispatch start --permission-mode bypassPermissions <目录> <名字> <任务>
 cc-dispatch resume --bg --workspace-write <session-id> <目录> <任务>
 ```
 
-`start` 返回短 id，会话随即出现在 `claude agents` 里。之后用客户端原生列表核验
-peer 地址与实际 cwd，再用跨会话消息工具继续对话；同名条目用返回标识消歧。
+`start` 返回短 id，会话随即出现在 `claude agents` 里。复用已有会话时，先用客户端原生
+列表核验地址，再用 `preflight` 核对权限档和目标 worktree，随后走原生消息工具。
+`resume` 会自动提示最近记录的目录和权限档差异，并继续执行原有的目录归属检查。
 
-## 权限模式与硬护栏
+### 检查会话与消息
+
+`preflight` 只读取本机 Claude Code 的会话记录。会话 ID 支持完整 UUID 或唯一的
+6–8 位前缀。命令显示双方最近落盘的权限模式和工作目录，并核对接收端 cwd 是否等于
+指定的 worktree 目录。会话登记目录不同时也会列出。权限档无法从记录确定时显示未知。
+差异和缺失信息只作诊断提示，派发沿用原生目标与现有授权。
+有历史工具拒绝记录时，输出最近一次拒绝的原生来源代码和行号，便于区分启动参数
+（`rule:cliArg`）与当前模式（例如 `mode:dontAsk`）。
+在 Claude Code 的 Bash 工具里，发送端默认取当前会话 ID。终端可用 `--from` 指定发送端。
+用 `--to` 指定接收端的实际会话 ID，也可用 `--to-name` 按唯一的本机登记名称查找。
+
+查询消息时，追加 `--message-id <msg_id>`，使用发送端 `SendMessage` 返回的
+完整消息 ID。已入箱表示收到入箱回执，已读仍待确认。后续回执可更新为待审批、
+已过期、已批准投递或已拒绝。待审批、已过期、已拒绝时结束本次回复等待，保留回执并把重发
+交给用户决定。请从指定接收端对应的发送回执取 ID，命令按发送端与消息 ID 查询。
+接收端记录缺失时，发送端回执仍会输出。
+
+## 权限模式与工具规则
 
 后台会话没有终端，遇到权限确认弹窗时**没有人能按键**，会话会停在 `waiting` 直到
 被杀掉。权限优先级为：**命令行 `--permission-mode` > 配置文件 `permission_mode` >
@@ -124,37 +146,30 @@ peer 地址与实际 cwd，再用跨会话消息工具继续对话；同名条�
 | 模式 | 行为 | 适用 |
 | --- | --- | --- |
 | `dontAsk`（内置兜底） | 仅放行 allow-list 与 Hook 认可的动作；其余**直接拒绝**而不是卡住 | 只读调研 / review |
-| `dontAsk` + `workspace_write: true`（推荐） | 保持在 `prompting` 档（与 `acceptEdits` router 同档，**跨会话消息自动送达无弹窗**）；仅放行目标目录内 `Write`/`Edit` + allow-list/Hook 认可的开发测试命令，并自动挂载 `--disallowedTools` 硬护栏 | 隔离 worktree 里的日常开发与多轮协作 |
-| `bypassPermissions`（配硬护栏） | 常规读写、编辑、本地测试全放行，强制挂载 `--disallowedTools` 锁死高危不可逆命令；因处于 `bypass` 档，与 `acceptEdits` router 通信会被 Claude Code 暂挂待人确认 | 需要完全不卡陌生命令的独立无人值守任务 |
+| `dontAsk` + `workspace_write: true`（推荐） | 保持在 `prompting` 档，与 `acceptEdits` router 同档。增加目标目录内的 `Write`/`Edit` 放行 | 隔离 worktree 里的日常开发与多轮协作 |
+| `bypassPermissions` | 使用 Claude 的原生 bypass 模式，继续执行 Claude 的显式审批与拒绝规则。跨档通信可能需要人工确认 | 用户明确选择 bypass 的任务 |
 | `acceptEdits` | 文件编辑自动接受，未白名单的 Bash 仍会弹窗卡在 `waiting` | 仅适合随时准备 `claude attach` 的场景 |
 | `plan` | 只读规划 | 先出方案再决定 |
 
-**目录写白名单与硬护栏机制**：
+**目录写白名单与原生审批**：
 
 - 推荐在 `~/.claude/dispatch/config.json` 中使用 `"permission_mode": "dontAsk"` 搭配
   `"workspace_write": true`：
   - `cc-dispatch` 自动为目标工作目录注入路径限定的 `--allowedTools`
     （`Write(//<target-dir>/**)`、`Edit(//<target-dir>/**)`），目标目录之外的文件写入
     仍会被 `dontAsk` 拒绝；
-  - 同时自动挂载内置的 `--disallowedTools` 硬护栏（覆盖 `git push` / `git -C|-c ... push`、
-    `git reset --hard`、`git clean`、`git branch -D`、`rm -rf` / `rm -fr`、`gh pr merge`、
-    `kubectl delete`、`terraform apply|destroy`），即使本机 Hook 放行普通 `git push`，
-    后台会话也会被 CLI 级护栏硬拒绝；
   - 需要纯只读调研/评审时，用 `cc-dispatch start --read-only <目录> <名字> <任务>` 强制
-    关闭目录写入（仍保持 `dontAsk` 与硬护栏）；方案敲定后再用
+    关闭附加的目录写白名单并使用 `dontAsk`。方案敲定后再用
     `cc-dispatch resume --bg --workspace-write <id> <目录> <任务>` 切入实现阶段。
-- 如选用 `"permission_mode": "bypassPermissions"`，工具同样强制挂载上述内置护栏并拒绝
-  空护栏配置。
+- 权限限制和审批沿用 Claude 原生配置。旧版 `guardrails` 配置项已停止生效。
 - 可选配置项：
-  - `"workspace_write": true` — 在 `dontAsk` 下默认放行目标工作目录内 `Write`/`Edit` 并开启硬护栏；
+  - `"workspace_write": true` — 在 `dontAsk` 下放行目标工作目录内的 `Write`/`Edit`；
   - `"allowed_tools"` / `"extra_allowed_tools": [...]` — 在非 bypass 模式下追加 `--allowedTools` 规则；
-  - `"extra_disallowed_tools": [...]` — 在内置护栏之外追加本机/项目特定的禁用规则；
-  - `"disallowed_tools": [...]` — 显式替换默认护栏（`bypassPermissions` 下不允许为空）；
-  - `"guardrails": true` — 在未开启 `workspace_write` / `bypassPermissions` 时也显式启用默认硬护栏；
+  - `"disallowed_tools"` / `"extra_disallowed_tools": [...]` — 将用户显式指定的规则透传给 Claude 的 `--disallowedTools`；
   - `"allow_dangerously_skip_permissions": true` — 非 bypass 模式下允许 `claude attach` 后通过 `Shift+Tab` 切入 bypass。
 - 命令行可用 `--workspace-write` / `--no-workspace-write` / `--read-only` /
   `--allowed-tool <rule>` / `--disallowed-tool <rule>` 做单次覆盖；`cc-dispatch check`
-  会打印当前生效的 `permission`、`workspace` 与 `guardrails` 条数。
+  会打印当前生效的 `permission`、`workspace` 与显式传入的 `guardrails` 条数。
 - **跨会话消息注意**：Claude Code 按权限大类（`prompting` vs `bypass`）校验跨会话入站
   消息。`dontAsk`（含 `workspace_write`）与 `acceptEdits` 同属 `prompting` 档，双向消息
   自动送达；若一方使用 `bypassPermissions` 而另一方在 `prompting` 档，Claude Code 会
@@ -174,16 +189,15 @@ peer 地址与实际 cwd，再用跨会话消息工具继续对话；同名条�
   已核验 live peer 地址与 cwd 后，后续消息可走原生工具。用户选择其他 harness 或指定
   Claude 原生通信 / 原生 resume 时沿用所选流程，缺少本工具不阻挡显式选择；
   同仓 subagent 和简单只读工作不需派发。授权边界见 [Skill](../../skills/cc-dispatch/SKILL.md#授权边界)。
-- **运行中的 worker 不能 resume**。先 `claude stop <id>`，或 `claude attach <id>`
-  进入它的终端继续。
+- **运行中的 worker 不能 resume**。用 `claude attach <id>` 进入现有终端，或等它退出后续跑。
 - **未信任目录不能起 worker**。`claude --bg` 会直接拒绝；`resume` 走 `-p` 模式，
   跳过信任弹窗可以跑。
 - **会话名不能含 `/` 或空白**。名字是跨会话消息的寻址键，带分隔符会难以定位。
 - **`resume` 也校验目录存在**。目录不存在时报"目录不存在"，不会把 cwd 错误误报成
   找不到可执行文件。
-- **worker 无响应时**先看 `claude logs <id>`。出现 `Connection refused` 说明环境
-  被污染——不要手工 `claude --bg`，用本工具。若看到权限确认弹窗且状态是 `waiting`，
-  说明用了过强的权限要求，杀掉后用 `--permission-mode` 调整。
+- **worker 无响应时**先看 `claude logs <id>`。出现 `Connection refused` 时，用本工具
+  派发可避免继承失效的转发配置。若状态是 `waiting`，先确认等待的是工具审批还是消息送达。
+  工具审批交给目标会话中的用户处理，消息送达按[回执](#检查会话与消息)处理。
 
 ## 测试
 

@@ -41,8 +41,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
+from pathlib import Path
 
 # 必须剥掉的环境变量。
 #
@@ -64,30 +66,9 @@ STRIP_ENV = (
 
 # 后台会话没有终端，遇到权限确认弹窗会永久 waiting。
 # 未在配置文件里显式指定时，内置兜底为 dontAsk：需要授权的动作直接拒绝而非卡死。
-# 在配置或命令行启用 bypassPermissions 时，必须同时挂载 --disallowedTools 硬护栏，
-# 锁死不可逆或对外修改操作，避免后台会话裸奔。
 DEFAULT_PERMISSION_MODE = "dontAsk"
 PERMISSION_MODES = ("dontAsk", "acceptEdits", "bypassPermissions", "plan")
 DEFAULT_MODEL_PROBE_TIMEOUT_SECONDS = 8.0
-
-DEFAULT_BYPASS_DISALLOWED_TOOLS = (
-    "Bash(git push)",
-    "Bash(git push *)",
-    "Bash(git -C * push)",
-    "Bash(git -C * push *)",
-    "Bash(git -c * push)",
-    "Bash(git -c * push *)",
-    "Bash(git reset --hard)",
-    "Bash(git reset --hard *)",
-    "Bash(git clean *)",
-    "Bash(git branch -D *)",
-    "Bash(rm -rf *)",
-    "Bash(rm -fr *)",
-    "Bash(gh pr merge *)",
-    "Bash(kubectl delete *)",
-    "Bash(terraform apply *)",
-    "Bash(terraform destroy *)",
-)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LOCAL_CONFIG = os.path.join(REPO_ROOT, "tools", "cc-dispatch", "config.json")
@@ -459,16 +440,10 @@ def workspace_write_rules(directory: str) -> list:
     return rules
 
 
-def _effective_disallowed_tools(mode: str, disallowed_tools) -> list:
+def _disallowed_tool_rules(disallowed_tools) -> list:
     if disallowed_tools is None:
-        rules = list(DEFAULT_BYPASS_DISALLOWED_TOOLS) if mode == "bypassPermissions" else []
-    else:
-        rules = _dedupe(_validate_tool_rules(disallowed_tools, "disallowed_tools"))
-    if mode == "bypassPermissions" and not rules:
-        raise DispatchError(
-            "bypassPermissions 模式必须配置非空的 disallowed_tools 硬护栏，禁止裸奔放行"
-        )
-    return rules
+        return []
+    return _dedupe(_validate_tool_rules(disallowed_tools, "disallowed_tools"))
 
 
 def resolve_permissions(config: dict,
@@ -478,7 +453,7 @@ def resolve_permissions(config: dict,
                         cli_workspace_write: bool | None = None,
                         cli_read_only: bool = False,
                         cli_allowed: list | None = None) -> dict:
-    """解析权限模式、目标目录写白名单与硬护栏。优先级：CLI 参数 > 配置文件 > 内置兜底。"""
+    """解析权限模式、目标目录写白名单与显式工具规则。"""
     cfg_mode = config.get("permission_mode")
     if cfg_mode is not None:
         if not isinstance(cfg_mode, str) or cfg_mode not in PERMISSION_MODES:
@@ -528,19 +503,7 @@ def resolve_permissions(config: dict,
         else _dedupe(allowed_base + allowed_extra + allowed_cli)
     )
 
-    cfg_guardrails = config.get("guardrails")
-    if cfg_guardrails is not None and not isinstance(cfg_guardrails, bool):
-        raise DispatchError("配置里的 guardrails 必须是布尔值")
-
-    if "disallowed_tools" in config and config["disallowed_tools"] is not None:
-        base_rules = _validate_tool_rules(config["disallowed_tools"], "disallowed_tools")
-    elif (mode == "bypassPermissions" or workspace_write
-          or cfg_guardrails is True
-          or (cfg_guardrails is None and cfg_ws_write)):
-        base_rules = list(DEFAULT_BYPASS_DISALLOWED_TOOLS)
-    else:
-        base_rules = []
-
+    base_rules = _disallowed_tool_rules(config.get("disallowed_tools"))
     extra_cfg = config.get("extra_disallowed_tools")
     extra_rules = (
         _validate_tool_rules(extra_cfg, "extra_disallowed_tools")
@@ -550,7 +513,7 @@ def resolve_permissions(config: dict,
         _validate_tool_rules(cli_disallowed, "--disallowed-tool")
         if cli_disallowed else []
     )
-    disallowed = _effective_disallowed_tools(mode, base_rules + extra_rules + cli_rules)
+    disallowed = _dedupe(base_rules + extra_rules + cli_rules)
 
     cfg_allow_skip = config.get("allow_dangerously_skip_permissions", False)
     if not isinstance(cfg_allow_skip, bool):
@@ -640,6 +603,245 @@ def assert_resume_dir(session_id: str, target_dir: str,
         )
 
 
+# ------------------------------------------------------------------ 只读派发检查
+
+UUID_PATTERN = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+SESSION_PREFIX_PATTERN = r"[0-9a-f]{6,8}"
+PERMISSION_CLASSES = {
+    "default": "prompting", "acceptEdits": "prompting",
+    "dontAsk": "prompting", "auto": "prompting",
+    "bypassPermissions": "bypass",
+}
+DELIVERY_NOTICES = {
+    "held by that session": "待审批",
+    "not approved before expiry": "已过期",
+    "approved and released to that session": "已批准投递",
+    "refused by that session": "已拒绝",
+}
+BLOCKED_DELIVERIES = {"待审批", "已过期", "已拒绝"}
+
+
+def preflight_transcript(session_id: str) -> Path:
+    if not re.fullmatch(rf"(?:{SESSION_PREFIX_PATTERN}|{UUID_PATTERN})", session_id):
+        raise DispatchError("会话 ID 应为完整 UUID 或 6–8 位前缀")
+    matches = [
+        path for path in Path(projects_root()).glob(f"*/{session_id}*.jsonl")
+        if re.fullmatch(UUID_PATTERN, path.stem) and path.is_file()
+    ]
+    if len(matches) != 1:
+        problem = "匹配到多个 transcript" if matches else "找不到 transcript"
+        raise DispatchError(f"会话 {session_id} {problem}，无法核验")
+    return matches[0]
+
+
+def session_registrations():
+    for path in (Path(claude_home()) / "sessions").glob("*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict):
+            yield record
+
+
+def registered_session_id(name: str) -> str:
+    matches = set()
+    for record in session_registrations():
+        session_id = record.get("sessionId")
+        if record.get("name") == name and isinstance(session_id, str) and re.fullmatch(
+            UUID_PATTERN, session_id
+        ):
+            matches.add(session_id)
+    if len(matches) != 1:
+        problem = "名称对应多个会话" if matches else "找不到登记名称"
+        raise DispatchError(f"接收端{problem}，请用 --to 指定已核验的会话 ID")
+    return matches.pop()
+
+
+def registered_session_directories(session_ids: set[str]) -> dict[str, str]:
+    latest = {}
+    for record in session_registrations():
+        session_id, cwd = record.get("sessionId"), record.get("cwd")
+        if (
+            isinstance(session_id, str) and session_id in session_ids
+            and isinstance(cwd, str) and os.path.isabs(cwd)
+        ):
+            updated = record.get("updatedAt")
+            if not isinstance(updated, (int, float)):
+                updated = 0
+            if session_id not in latest or updated > latest[session_id][0]:
+                latest[session_id] = (updated, cwd)
+    return {session_id: cwd for session_id, (_, cwd) in latest.items()}
+
+
+def delivery_notice_status(record: dict, message_id: str) -> str | None:
+    if record.get("type") != "queue-operation" or record.get("operation") != "enqueue":
+        return None
+    content = record.get("content")
+    if not isinstance(content, str):
+        return None
+    header = re.match(
+        r"\[Cross-session delivery notice\] Your message to another session was "
+        r"([^()]+) \(recipient: [^\n]+?; msg_id: (" + UUID_PATTERN + r")\)\.",
+        content,
+    )
+    if header and header[2] == message_id:
+        return DELIVERY_NOTICES.get(header[1])
+    return None
+
+
+def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict:
+    mode = cwd = notice = denial = None
+    in_inbox = False
+    try:
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for number, line in enumerate(stream, start=1):
+                if (
+                    '"permissionMode"' not in line and '"cwd"' not in line
+                    and '"permissionDecision"' not in line
+                    and (message_id is None or message_id not in line)
+                ):
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # A running session can still be appending this record.
+                if not isinstance(record, dict) or record.get("sessionId") != path.stem:
+                    continue
+                if record.get("isSidechain"):
+                    continue
+                record_mode = record.get("permissionMode")
+                if isinstance(record_mode, str) and record.get("type") in ("permission-mode", "user"):
+                    mode = record_mode
+                directory = record.get("cwd")
+                if isinstance(directory, str) and os.path.isabs(directory):
+                    cwd = directory
+                decision = record.get("permissionDecision")
+                if isinstance(decision, dict) and decision.get("decision") == "reject":
+                    reason = decision.get("reasonCode")
+                    if not isinstance(reason, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_:-]{0,79}", reason):
+                        reason = "来源未知"
+                    stamp = record.get("timestamp")
+                    if isinstance(stamp, str) and re.fullmatch(
+                        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})", stamp
+                    ):
+                        denial = f"{reason}（{stamp}，JSONL 第 {number} 行）"
+                    else:
+                        denial = f"{reason}（JSONL 第 {number} 行）"
+                if message_id is None or message_id not in line:
+                    continue
+                result = record.get("toolUseResult")
+                message = result.get("message") if isinstance(result, dict) else None
+                if (
+                    record.get("type") == "user"
+                    and isinstance(message, str)
+                    and result.get("msg_id") == message_id
+                    and result.get("success") is True
+                    and "in that session's inbox, not yet read by its Claude" in message
+                ):
+                    in_inbox = True
+                notice = delivery_notice_status(record, message_id) or notice
+    except OSError as exc:
+        raise DispatchError(f"无法读取会话 {path.stem} 的 transcript") from exc
+
+    # Plan can belong to either class depending on the running client's capabilities.
+    permission_class = PERMISSION_CLASSES.get(mode, "未知")
+    mode_label = mode if permission_class != "未知" or mode == "plan" else "未知"
+    delivery = notice or ("已入箱（尚无已读回执）" if in_inbox else "未知（无可识别回执）")
+    return {"cwd": cwd, "mode": mode_label, "class": permission_class,
+            "delivery": delivery, "denial": denial}
+
+
+def permission_classes_differ(first: str, second: str) -> bool:
+    return first != second and "未知" not in (first, second)
+
+
+def cmd_preflight(args) -> int:
+    sender_id = args.sender or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not sender_id:
+        raise DispatchError("缺少发送端会话 ID，请传 --from")
+    if args.message_id and not re.fullmatch(UUID_PATTERN, args.message_id):
+        raise DispatchError("消息 ID 应为 SendMessage 返回的完整 UUID")
+    sender = preflight_transcript(sender_id)
+    sender_state = read_preflight_transcript(sender, args.message_id)
+    # The receipt is recorded at the sender and remains useful if the peer's log is unavailable.
+    if args.message_id:
+        delivery = sender_state["delivery"]
+        print(f"发送端回执 {args.message_id}  {delivery}")
+        if delivery in BLOCKED_DELIVERIES:
+            print("停止等待回复，保留回执，不自动重发")
+    target_id = args.target or registered_session_id(args.target_name)
+    target = preflight_transcript(target_id)
+    target_state = read_preflight_transcript(target)
+    registered = registered_session_directories({sender.stem, target.stem})
+
+    print("权限档及目录来自最近落盘的会话记录")
+    for label, path, state in (
+        ("发送端", sender, sender_state),
+        ("接收端", target, target_state),
+    ):
+        print(f"{label} {path.stem}  {state['mode']} / {state['class']}")
+        print(f"  cwd {state['cwd'] or '未知'}")
+        if state["denial"]:
+            print(f"  最近记录的工具拒绝 {state['denial']}")
+        registered_dir = registered.get(path.stem)
+        if registered_dir and _norm(registered_dir) != _norm(state["cwd"] or "/"):
+            print(f"  登记目录 {registered_dir}")
+    worktree = _norm(args.directory)
+    if target_state["cwd"] is None:
+        match = "接收端目录未知"
+    elif _norm(target_state["cwd"]) != worktree:
+        match = "与接收端 cwd 不匹配"
+    else:
+        match = "与接收端 cwd 匹配"
+    print(f"目标 worktree {worktree or '/'}  {match}")
+    sender_class, target_class = sender_state["class"], target_state["class"]
+    if permission_classes_differ(sender_class, target_class):
+        print("双方权限档不同，按 Claude Code 默认入站规则可能需要确认")
+    return 0
+
+
+def report_resume_preflight(session_id: str, directory: str, mode: str) -> None:
+    """Report recorded and requested permission classes before launching a resume."""
+    try:
+        target = preflight_transcript(session_id)
+        state = read_preflight_transcript(target)
+    except DispatchError:
+        print("续跑预检：旧会话权限档未知", file=sys.stderr)
+        return
+
+    cwd = state["cwd"]
+    if cwd and _norm(cwd) != _norm(directory):
+        print(f"续跑预检：最近记录的 cwd {cwd} 与目标 worktree {directory} 不匹配",
+              file=sys.stderr)
+    elif cwd is None:
+        print("续跑预检：最近记录的 cwd 未知", file=sys.stderr)
+
+    target_class = PERMISSION_CLASSES.get(mode, "未知")
+    recorded_mode, recorded_class = state["mode"], state["class"]
+    if permission_classes_differ(recorded_class, target_class):
+        print(f"续跑预检：旧会话 {recorded_mode} / {recorded_class} 与本次 "
+              f"{mode} / {target_class} 权限档不同", file=sys.stderr)
+    elif "未知" in (recorded_class, target_class):
+        print(f"续跑预检：旧会话 {recorded_mode} / {recorded_class}，"
+              f"本次 {mode} / {target_class}", file=sys.stderr)
+
+    sender_id = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not sender_id:
+        return
+    try:
+        sender = read_preflight_transcript(preflight_transcript(sender_id))
+    except DispatchError:
+        print("续跑预检：发送端权限档未知", file=sys.stderr)
+        return
+    if permission_classes_differ(sender["class"], target_class):
+        print(f"续跑预检：发送端 {sender['mode']} / {sender['class']} 与本次 "
+              f"{mode} / {target_class} 权限档不同，后续消息可能需要确认",
+              file=sys.stderr)
+    elif sender["class"] == "未知":
+        print("续跑预检：发送端权限档未知", file=sys.stderr)
+
+
 # ------------------------------------------------------------------ 参数校验
 
 def validate_start_args(directory: str, name: str, prompt: str) -> None:
@@ -695,7 +897,7 @@ def build_start_argv(directory: str, name: str, prompt: str,
         [] if (allowed_tools is None or mode == "bypassPermissions")
         else _dedupe(_validate_tool_rules(allowed_tools, "allowed_tools"))
     )
-    disallowed = _effective_disallowed_tools(mode, disallowed_tools)
+    disallowed = _disallowed_tool_rules(disallowed_tools)
     argv = [binary or resolve_binary(), "--bg"]
     if settings_path:
         argv.extend(["--settings", settings_path])
@@ -726,7 +928,7 @@ def build_resume_argv(session_id: str, prompt: str,
         [] if (allowed_tools is None or mode == "bypassPermissions")
         else _dedupe(_validate_tool_rules(allowed_tools, "allowed_tools"))
     )
-    disallowed = _effective_disallowed_tools(mode, disallowed_tools)
+    disallowed = _disallowed_tool_rules(disallowed_tools)
     if background:
         argv = [binary or resolve_binary(), "--bg", "--resume", session_id]
     else:
@@ -877,32 +1079,35 @@ def cmd_start(args) -> int:
 
 
 def cmd_resume(args) -> int:
-    if not args.session_id:
+    session_id = args.session_id
+    if not session_id:
         raise DispatchError("缺少 session id")
     if not args.prompt.strip():
         raise DispatchError("缺少任务内容")
     if not os.path.isdir(os.path.expanduser(args.directory)):
         raise DispatchError(f"目录不存在：{args.directory}")
-    assert_resume_dir(args.session_id, args.directory)
-    if is_session_running(args.session_id):
+    if re.fullmatch(SESSION_PREFIX_PATTERN, session_id):
+        session_id = preflight_transcript(session_id).stem
+    assert_resume_dir(session_id, args.directory)
+    if is_session_running(session_id):
         raise DispatchError(
-            f"session {args.session_id[:8]} 还在后台运行，不能直接 resume。\n"
-            f"先 `claude stop {args.session_id[:8]}`，或 `claude attach "
-            f"{args.session_id[:8]}` 进入它的终端继续对话。"
+            f"session {session_id[:8]} 还在后台运行，不能直接 resume。\n"
+            f"用 `claude attach {session_id[:8]}` 进入它的终端，或等会话退出后续跑。"
         )
     cfg = load_config()
     provider_name = _opt_str(args, "provider", "sub_provider", default="default")
     provider = resolve_provider(cfg, provider_name)
+    perms = _resolve_cli_permissions(cfg, args)
+    report_resume_preflight(session_id, args.directory, perms["permission_mode"])
     provider, probe_results = select_provider_model(
         provider, cli_model=_opt_str(args, "model", "sub_model")
     )
     summary = _format_probe_summary(provider.get("model", ""), probe_results)
     if summary:
         print(summary, file=sys.stderr)
-    perms = _resolve_cli_permissions(cfg, args)
     settings_path = materialize_provider_settings(provider)
     argv = build_resume_argv(
-        args.session_id,
+        session_id,
         args.prompt,
         permission_mode=perms["permission_mode"],
         disallowed_tools=perms["disallowed_tools"],
@@ -940,7 +1145,7 @@ def cmd_check(args) -> int:
     perms = _resolve_cli_permissions(cfg, args)
     ws_label = "write（目标目录内 Write/Edit）" if perms["workspace_write"] else "read-only"
     if perms["permission_mode"] == "bypassPermissions":
-        ws_label = "bypassPermissions（全工具放行，受护栏约束）"
+        ws_label = "bypassPermissions（由 Claude 原生规则处理）"
     settings_label = None
     if provider.get("settings_file"):
         path = os.path.abspath(os.path.expanduser(provider["settings_file"]))
@@ -973,7 +1178,7 @@ def cmd_check(args) -> int:
     print(f"workspace  : {ws_label}")
     if perms["allowed_tools"]:
         print(f"allowed    : {len(perms['allowed_tools'])} 条 extra allowed_tools")
-    print(f"guardrails : {len(perms['disallowed_tools'])} 条 disallowed_tools")
+    print(f"native deny: {len(perms['disallowed_tools'])} 条显式透传的 Claude 规则")
     print(f"binary     : {resolve_binary()}")
     return 0
 
@@ -1001,7 +1206,7 @@ def _add_shared_options(parser, *, subcommand: bool = False) -> None:
         dest=f"{prefix}permission_mode",
         default=sup,
         choices=list(PERMISSION_MODES),
-        help="后台会话的权限模式（未配置时默认 dontAsk；bypassPermissions 会强制挂载 --disallowedTools 硬护栏）",
+        help="后台会话的 Claude 权限模式（未配置时默认 dontAsk）",
     )
     ws_group = parser.add_mutually_exclusive_group()
     ws_group.add_argument(
@@ -1086,6 +1291,15 @@ def main(argv=None) -> int:
         help="按 model_priority 实测候选模型响应速度（发送极小探活请求）",
     )
     ck.set_defaults(func=cmd_check)
+
+    pf = sub.add_parser("preflight", help="只读检查会话权限档、目标 worktree 和消息回执")
+    pf.add_argument("directory", help="预期的目标 worktree 目录")
+    pf.add_argument("--from", dest="sender", help="发送端会话 ID，默认取 Claude 当前会话")
+    peer = pf.add_mutually_exclusive_group(required=True)
+    peer.add_argument("--to", dest="target", help="接收端会话 UUID 或唯一前缀")
+    peer.add_argument("--to-name", dest="target_name", help="接收端唯一的本机会话登记名称")
+    pf.add_argument("--message-id", help="可选，查询发送端 SendMessage 回执的完整 msg_id")
+    pf.set_defaults(func=cmd_preflight)
 
     args = p.parse_args(argv)
     try:
