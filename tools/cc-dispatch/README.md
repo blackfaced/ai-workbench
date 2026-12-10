@@ -82,8 +82,9 @@ mkdir -p ~/.claude/dispatch
 如果某个网关上的高优先级模型容易排队超时，可在 provider 下配置 `"model_priority":
 ["model-1", "model-2", ...]` 与 `"model_probe_timeout_seconds": 8`：`start` / `resume`
 启动前按优先级发极小探活请求，自动选用第一个快速返回的模型，跳过排队或限流模型；需要
-强制指定模型时传 `--model <id>` 即可跳过探活，`cc-dispatch check --probe` 可直接验证
-当前各候选模型的响应情况。
+按指定模型等待时，用 `--model <id>`，或在 provider 里仅设置 `model`。这两种方式都
+跳过探活，排队和重试由网关及 Claude 处理。`cc-dispatch check --probe` 会发送探活
+请求，可查看各候选模型的即时响应结果。
 
 ## 用法
 
@@ -125,6 +126,8 @@ cc-dispatch resume --bg --workspace-write <session-id> <目录> <任务>
 6–8 位前缀。命令显示双方最近落盘的权限模式和工作目录，并核对接收端 cwd 是否等于
 指定的 worktree 目录。会话登记目录不同时也会列出。权限档无法从记录确定时显示未知。
 差异和缺失信息只作诊断提示，派发沿用原生目标与现有授权。
+有历史工具拒绝记录时，输出最近一次拒绝的原生来源代码和行号，便于区分启动参数
+（`rule:cliArg`）与当前模式（例如 `mode:dontAsk`）。
 在 Claude Code 的 Bash 工具里，发送端默认取当前会话 ID。终端可用 `--from` 指定发送端。
 用 `--to` 指定接收端的实际会话 ID，也可用 `--to-name` 按唯一的本机登记名称查找。
 
@@ -132,6 +135,7 @@ cc-dispatch resume --bg --workspace-write <session-id> <目录> <任务>
 完整消息 ID。已入箱表示收到入箱回执，已读仍待确认。后续回执可更新为待审批、
 已过期、已批准投递或已拒绝。待审批、已过期、已拒绝时结束本次回复等待，保留回执并把重发
 交给用户决定。请从指定接收端对应的发送回执取 ID，命令按发送端与消息 ID 查询。
+接收端记录缺失时，发送端回执仍会输出。
 
 ## 权限模式与工具规则
 

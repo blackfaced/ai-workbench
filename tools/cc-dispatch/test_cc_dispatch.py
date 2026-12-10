@@ -798,6 +798,36 @@ class TestPreflight(ConfigTestCase):
         self.assertIn(f"登记目录 {self._td.name}", out)
         self.assertIn("与接收端 cwd 匹配", out)
 
+    def test_preflight_uses_latest_mode_and_reports_native_denial_source(self):
+        self.append(self.target_log, self.target, type="user", permissionMode="acceptEdits")
+        self.append(self.target_log, self.target, type="user",
+                    permissionDecision={"decision": "reject", "reasonCode": "mode:dontAsk"})
+        self.append(self.target_log, self.target, type="user",
+                    timestamp="2026-01-01T12:00:00.123Z",
+                    permissionDecision={"decision": "reject", "reasonCode": "rule:cliArg"},
+                    toolUseResult="private tool arguments")
+        self.append(self.target_log, self.target, type="user", isSidechain=True,
+                    permissionMode="bypassPermissions",
+                    permissionDecision={"decision": "reject", "reasonCode": "rule:userSettings"})
+        out = self.preflight()
+        self.assertIn(f"{self.target}  acceptEdits / prompting", out)
+        self.assertIn("最近记录的工具拒绝 rule:cliArg（2026-01-01T12:00:00.123Z，JSONL 第", out)
+        self.assertNotIn("mode:dontAsk", out)
+        self.assertNotIn("rule:userSettings", out)
+        self.assertNotIn("private tool arguments", out)
+
+    def test_preflight_reports_sender_receipt_when_target_transcript_is_missing(self):
+        self.notice("held by that session", self.message_id)
+        self.target_log.unlink()
+        out, error = io.StringIO(), io.StringIO()
+        with mock.patch.object(cd, "claude_home", return_value=self._td.name), \
+             redirect_stdout(out), redirect_stderr(error):
+            rc = cd.main(["preflight", self.worktree, "--from", self.sender,
+                          "--to", self.target, "--message-id", self.message_id])
+        self.assertEqual(rc, 2)
+        self.assertIn(f"{self.message_id}  待审批", out.getvalue())
+        self.assertIn("找不到 transcript", error.getvalue())
+
     def test_preflight_uses_current_session_and_unique_registered_name(self):
         registry = Path(self._td.name) / "sessions"
         registry.mkdir()

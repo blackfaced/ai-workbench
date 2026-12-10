@@ -691,13 +691,15 @@ def delivery_notice_status(record: dict, message_id: str) -> str | None:
 
 
 def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict:
-    mode = user_mode = cwd = notice = None
+    mode = cwd = notice = denial = None
     in_inbox = False
     try:
         with path.open(encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                if '"permissionMode"' not in line and '"cwd"' not in line and (
-                    message_id is None or message_id not in line
+            for number, line in enumerate(stream, start=1):
+                if (
+                    '"permissionMode"' not in line and '"cwd"' not in line
+                    and '"permissionDecision"' not in line
+                    and (message_id is None or message_id not in line)
                 ):
                     continue
                 try:
@@ -709,14 +711,23 @@ def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict
                 if record.get("isSidechain"):
                     continue
                 record_mode = record.get("permissionMode")
-                if isinstance(record_mode, str):
-                    if record.get("type") == "permission-mode":
-                        mode = record_mode
-                    elif record.get("type") == "user":
-                        user_mode = record_mode
+                if isinstance(record_mode, str) and record.get("type") in ("permission-mode", "user"):
+                    mode = record_mode
                 directory = record.get("cwd")
                 if isinstance(directory, str) and os.path.isabs(directory):
                     cwd = directory
+                decision = record.get("permissionDecision")
+                if isinstance(decision, dict) and decision.get("decision") == "reject":
+                    reason = decision.get("reasonCode")
+                    if not isinstance(reason, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_:-]{0,79}", reason):
+                        reason = "来源未知"
+                    stamp = record.get("timestamp")
+                    if isinstance(stamp, str) and re.fullmatch(
+                        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})", stamp
+                    ):
+                        denial = f"{reason}（{stamp}，JSONL 第 {number} 行）"
+                    else:
+                        denial = f"{reason}（JSONL 第 {number} 行）"
                 if message_id is None or message_id not in line:
                     continue
                 result = record.get("toolUseResult")
@@ -733,12 +744,12 @@ def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict
     except OSError as exc:
         raise DispatchError(f"无法读取会话 {path.stem} 的 transcript") from exc
 
-    mode = mode or user_mode
     # Plan can belong to either class depending on the running client's capabilities.
     permission_class = PERMISSION_CLASSES.get(mode, "未知")
     mode_label = mode if permission_class != "未知" or mode == "plan" else "未知"
     delivery = notice or ("已入箱（尚无已读回执）" if in_inbox else "未知（无可识别回执）")
-    return {"cwd": cwd, "mode": mode_label, "class": permission_class, "delivery": delivery}
+    return {"cwd": cwd, "mode": mode_label, "class": permission_class,
+            "delivery": delivery, "denial": denial}
 
 
 def permission_classes_differ(first: str, second: str) -> bool:
@@ -752,9 +763,15 @@ def cmd_preflight(args) -> int:
     if args.message_id and not re.fullmatch(UUID_PATTERN, args.message_id):
         raise DispatchError("消息 ID 应为 SendMessage 返回的完整 UUID")
     sender = preflight_transcript(sender_id)
+    sender_state = read_preflight_transcript(sender, args.message_id)
+    # The receipt is recorded at the sender and remains useful if the peer's log is unavailable.
+    if args.message_id:
+        delivery = sender_state["delivery"]
+        print(f"发送端回执 {args.message_id}  {delivery}")
+        if delivery in BLOCKED_DELIVERIES:
+            print("停止等待回复，保留回执，不自动重发")
     target_id = args.target or registered_session_id(args.target_name)
     target = preflight_transcript(target_id)
-    sender_state = read_preflight_transcript(sender, args.message_id)
     target_state = read_preflight_transcript(target)
     registered = registered_session_directories({sender.stem, target.stem})
 
@@ -765,6 +782,8 @@ def cmd_preflight(args) -> int:
     ):
         print(f"{label} {path.stem}  {state['mode']} / {state['class']}")
         print(f"  cwd {state['cwd'] or '未知'}")
+        if state["denial"]:
+            print(f"  最近记录的工具拒绝 {state['denial']}")
         registered_dir = registered.get(path.stem)
         if registered_dir and _norm(registered_dir) != _norm(state["cwd"] or "/"):
             print(f"  登记目录 {registered_dir}")
@@ -779,11 +798,6 @@ def cmd_preflight(args) -> int:
     sender_class, target_class = sender_state["class"], target_state["class"]
     if permission_classes_differ(sender_class, target_class):
         print("双方权限档不同，按 Claude Code 默认入站规则可能需要确认")
-    if args.message_id:
-        delivery = sender_state["delivery"]
-        print(f"发送端回执 {args.message_id}  {delivery}")
-        if delivery in BLOCKED_DELIVERIES:
-            print("停止等待回复，保留回执，不自动重发")
     return 0
 
 
@@ -1164,7 +1178,7 @@ def cmd_check(args) -> int:
     print(f"workspace  : {ws_label}")
     if perms["allowed_tools"]:
         print(f"allowed    : {len(perms['allowed_tools'])} 条 extra allowed_tools")
-    print(f"guardrails : {len(perms['disallowed_tools'])} 条 disallowed_tools")
+    print(f"native deny: {len(perms['disallowed_tools'])} 条显式透传的 Claude 规则")
     print(f"binary     : {resolve_binary()}")
     return 0
 
