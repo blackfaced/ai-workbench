@@ -284,7 +284,7 @@ class InstallationTests(unittest.TestCase):
         self.assertNotIn('bypassPermissions', args)
         self.assertNotIn('test-secret', result.stdout + result.stderr)
 
-    def test_global_start_honors_user_config_workspace_write_with_guardrails(self):
+    def test_global_start_honors_workspace_write_and_explicit_disallowed_tools(self):
         config = self.home / '.claude/dispatch/config.json'
         config.parent.mkdir(parents=True)
         config.write_text(json.dumps({
@@ -312,22 +312,22 @@ class InstallationTests(unittest.TestCase):
         self.assertIn(f'Write(/{real}/**)', args)
         self.assertIn(f'Edit(/{real}/**)', args)
         self.assertIn('--disallowedTools', args)
-        self.assertIn('Bash(git push *)', args)
+        self.assertNotIn('Bash(git push *)', args)
         self.assertIn('mcp__demo__delete_item', args)
         ro = self.run_entry('start', '--read-only', str(self.cwd), 'ro-task', 'inspect only')
         self.assertEqual(ro.returncode, 0, ro.stderr)
         ro_args = ro.stdout.splitlines()
         self.assertEqual(ro_args[ro_args.index('--permission-mode') + 1], 'dontAsk')
         self.assertNotIn('--allowedTools', ro_args)
-        self.assertIn('Bash(git push *)', ro_args)
+        self.assertIn('mcp__demo__delete_item', ro_args)
+        self.assertNotIn('Bash(git push *)', ro_args)
         self.assertNotIn('test-secret', result.stdout + result.stderr + ro.stdout + ro.stderr)
 
-    def test_global_start_honors_user_config_bypass_with_guardrails(self):
+    def test_global_start_honors_user_config_bypass_without_disallowed_tools(self):
         config = self.home / '.claude/dispatch/config.json'
         config.parent.mkdir(parents=True)
         config.write_text(json.dumps({
             'permission_mode': 'bypassPermissions',
-            'extra_disallowed_tools': ['mcp__demo__delete_item'],
             'providers': {'default': {
                 'base_url': 'https://gateway.example/api',
                 'auth_token': 'test-secret',
@@ -343,9 +343,7 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         args = result.stdout.splitlines()
         self.assertEqual(args[args.index('--permission-mode') + 1], 'bypassPermissions')
-        self.assertIn('--disallowedTools', args)
-        self.assertIn('Bash(git push *)', args)
-        self.assertIn('mcp__demo__delete_item', args)
+        self.assertNotIn('--disallowedTools', args)
         self.assertEqual(args[-2:], ['dev-task', 'implement feature'])
         self.assertNotIn('test-secret', result.stdout + result.stderr)
 

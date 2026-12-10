@@ -59,16 +59,14 @@ cc-dispatch start --read-only <目录> <名字> <任务>   # 纯只读调研/提
 **CLI 参数 > 本机配置 `config.json` > 内置兜底 `dontAsk`** 生效：
 
 - 默认直接调用 `cc-dispatch start`，沿用用户已通过 `config.json` 配置的权限档位、
-  目标目录写白名单（`workspace_write`）与硬护栏（`cc-dispatch check` 可核对生效模式、
-  `workspace` 和 `guardrails` 条数）。
+  目标目录写白名单（`workspace_write`）与显式配置的工具规则。用 `cc-dispatch check` 核对
+  这些启动设置，权限限制和审批由 Claude 原生机制处理。
 - 推荐的 `dontAsk` + `workspace_write: true` 配置下，worker 与 `acceptEdits` router
   同属 `prompting` 档，**跨会话消息双向自动送达、不弹确认框**；目标工作目录内自动放行
-  路径限定的 `Write`/`Edit`，目录外写入与未白名单高危命令仍默认拒绝，同时强制挂载
-  `--disallowedTools` 锁死 `git push`、`git reset --hard`、`git clean`、`git branch -D`、
-  `rm -rf`、`gh pr merge`、`kubectl delete`、`terraform apply|destroy` 及用户追加规则。
+  路径限定的 `Write`/`Edit`。其他动作按 Claude 当前权限模式和已有规则处理。
 - 纯只读调研、评审或「先出提案再实施」阶段，显式传 `cc-dispatch start --read-only ...`
   （强制 `dontAsk` 且关闭目录写入）；方案敲定后再用 `cc-dispatch resume --bg --workspace-write ...`
-  切入实现态。切勿在未经用户批准时把权限调高于配置默认，也不要移除硬护栏。
+  切入实现态。权限档位沿用用户的直接授权。
 
 名字用于后续寻址，取业务语义（`fix-topic`、`release-review`），不要 `worker1`。
 返回短 id，会话立刻在会话列表里以 `bg` 标记出现。
@@ -138,7 +136,7 @@ resume，它会在 B 仓静默运行、改错仓的文件，CLI 不报任何错�
 
 - `Connection refused` → 环境被污染，不要手工 `claude --bg`，用本工具。
 - 权限确认弹窗且状态 `waiting` → 报告当前会话的确认位置，交给用户在目标会话处理。
-- 状态 `done` 但没有产出 → 动作被 `dontAsk` 或硬护栏拒绝，读它的最终回答确认被拒的是哪一步。
+- 状态 `done` 但没有产出 → 读最终回答和工具回执，核对是否被 Claude 权限规则拒绝及具体动作。
 - 跨会话消息未立刻送达 → 按[复用已有会话](#复用已有会话)核对该消息的回执。
 
 ## 授权边界
@@ -158,5 +156,5 @@ resume，它会在 B 仓静默运行、改错仓的文件，CLI 不报任何错�
 
 交互会话（`entrypoint=cli` 且非 `--bg`）可以收发消息，但它的权限弹窗**只有人能按**。
 把长任务交给它时，它会停在 `waiting` 等人，而不是像 `--bg` worker 那样按配置无人值守
-执行，或在触发 `dontAsk` / 硬护栏时立即拒绝返回。要无人值守就用 `start` 起后台 worker，
+执行，或在 `dontAsk` 拒绝需要审批的动作时返回。要无人值守就用 `start` 起后台 worker，
 别拿现成交互会话当自动化执行器。

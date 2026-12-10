@@ -66,30 +66,9 @@ STRIP_ENV = (
 
 # 后台会话没有终端，遇到权限确认弹窗会永久 waiting。
 # 未在配置文件里显式指定时，内置兜底为 dontAsk：需要授权的动作直接拒绝而非卡死。
-# 在配置或命令行启用 bypassPermissions 时，必须同时挂载 --disallowedTools 硬护栏，
-# 锁死不可逆或对外修改操作，避免后台会话裸奔。
 DEFAULT_PERMISSION_MODE = "dontAsk"
 PERMISSION_MODES = ("dontAsk", "acceptEdits", "bypassPermissions", "plan")
 DEFAULT_MODEL_PROBE_TIMEOUT_SECONDS = 8.0
-
-DEFAULT_BYPASS_DISALLOWED_TOOLS = (
-    "Bash(git push)",
-    "Bash(git push *)",
-    "Bash(git -C * push)",
-    "Bash(git -C * push *)",
-    "Bash(git -c * push)",
-    "Bash(git -c * push *)",
-    "Bash(git reset --hard)",
-    "Bash(git reset --hard *)",
-    "Bash(git clean *)",
-    "Bash(git branch -D *)",
-    "Bash(rm -rf *)",
-    "Bash(rm -fr *)",
-    "Bash(gh pr merge *)",
-    "Bash(kubectl delete *)",
-    "Bash(terraform apply *)",
-    "Bash(terraform destroy *)",
-)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 LOCAL_CONFIG = os.path.join(REPO_ROOT, "tools", "cc-dispatch", "config.json")
@@ -461,16 +440,10 @@ def workspace_write_rules(directory: str) -> list:
     return rules
 
 
-def _effective_disallowed_tools(mode: str, disallowed_tools) -> list:
+def _disallowed_tool_rules(disallowed_tools) -> list:
     if disallowed_tools is None:
-        rules = list(DEFAULT_BYPASS_DISALLOWED_TOOLS) if mode == "bypassPermissions" else []
-    else:
-        rules = _dedupe(_validate_tool_rules(disallowed_tools, "disallowed_tools"))
-    if mode == "bypassPermissions" and not rules:
-        raise DispatchError(
-            "bypassPermissions 模式必须配置非空的 disallowed_tools 硬护栏，禁止裸奔放行"
-        )
-    return rules
+        return []
+    return _dedupe(_validate_tool_rules(disallowed_tools, "disallowed_tools"))
 
 
 def resolve_permissions(config: dict,
@@ -480,7 +453,7 @@ def resolve_permissions(config: dict,
                         cli_workspace_write: bool | None = None,
                         cli_read_only: bool = False,
                         cli_allowed: list | None = None) -> dict:
-    """解析权限模式、目标目录写白名单与硬护栏。优先级：CLI 参数 > 配置文件 > 内置兜底。"""
+    """解析权限模式、目标目录写白名单与显式工具规则。"""
     cfg_mode = config.get("permission_mode")
     if cfg_mode is not None:
         if not isinstance(cfg_mode, str) or cfg_mode not in PERMISSION_MODES:
@@ -530,19 +503,7 @@ def resolve_permissions(config: dict,
         else _dedupe(allowed_base + allowed_extra + allowed_cli)
     )
 
-    cfg_guardrails = config.get("guardrails")
-    if cfg_guardrails is not None and not isinstance(cfg_guardrails, bool):
-        raise DispatchError("配置里的 guardrails 必须是布尔值")
-
-    if "disallowed_tools" in config and config["disallowed_tools"] is not None:
-        base_rules = _validate_tool_rules(config["disallowed_tools"], "disallowed_tools")
-    elif (mode == "bypassPermissions" or workspace_write
-          or cfg_guardrails is True
-          or (cfg_guardrails is None and cfg_ws_write)):
-        base_rules = list(DEFAULT_BYPASS_DISALLOWED_TOOLS)
-    else:
-        base_rules = []
-
+    base_rules = _disallowed_tool_rules(config.get("disallowed_tools"))
     extra_cfg = config.get("extra_disallowed_tools")
     extra_rules = (
         _validate_tool_rules(extra_cfg, "extra_disallowed_tools")
@@ -552,7 +513,7 @@ def resolve_permissions(config: dict,
         _validate_tool_rules(cli_disallowed, "--disallowed-tool")
         if cli_disallowed else []
     )
-    disallowed = _effective_disallowed_tools(mode, base_rules + extra_rules + cli_rules)
+    disallowed = _dedupe(base_rules + extra_rules + cli_rules)
 
     cfg_allow_skip = config.get("allow_dangerously_skip_permissions", False)
     if not isinstance(cfg_allow_skip, bool):
@@ -922,7 +883,7 @@ def build_start_argv(directory: str, name: str, prompt: str,
         [] if (allowed_tools is None or mode == "bypassPermissions")
         else _dedupe(_validate_tool_rules(allowed_tools, "allowed_tools"))
     )
-    disallowed = _effective_disallowed_tools(mode, disallowed_tools)
+    disallowed = _disallowed_tool_rules(disallowed_tools)
     argv = [binary or resolve_binary(), "--bg"]
     if settings_path:
         argv.extend(["--settings", settings_path])
@@ -953,7 +914,7 @@ def build_resume_argv(session_id: str, prompt: str,
         [] if (allowed_tools is None or mode == "bypassPermissions")
         else _dedupe(_validate_tool_rules(allowed_tools, "allowed_tools"))
     )
-    disallowed = _effective_disallowed_tools(mode, disallowed_tools)
+    disallowed = _disallowed_tool_rules(disallowed_tools)
     if background:
         argv = [binary or resolve_binary(), "--bg", "--resume", session_id]
     else:
@@ -1170,7 +1131,7 @@ def cmd_check(args) -> int:
     perms = _resolve_cli_permissions(cfg, args)
     ws_label = "write（目标目录内 Write/Edit）" if perms["workspace_write"] else "read-only"
     if perms["permission_mode"] == "bypassPermissions":
-        ws_label = "bypassPermissions（全工具放行，受护栏约束）"
+        ws_label = "bypassPermissions（由 Claude 原生规则处理）"
     settings_label = None
     if provider.get("settings_file"):
         path = os.path.abspath(os.path.expanduser(provider["settings_file"]))
@@ -1231,7 +1192,7 @@ def _add_shared_options(parser, *, subcommand: bool = False) -> None:
         dest=f"{prefix}permission_mode",
         default=sup,
         choices=list(PERMISSION_MODES),
-        help="后台会话的权限模式（未配置时默认 dontAsk；bypassPermissions 会强制挂载 --disallowedTools 硬护栏）",
+        help="后台会话的 Claude 权限模式（未配置时默认 dontAsk）",
     )
     ws_group = parser.add_mutually_exclusive_group()
     ws_group.add_argument(

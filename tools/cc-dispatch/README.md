@@ -133,7 +133,7 @@ cc-dispatch resume --bg --workspace-write <session-id> <目录> <任务>
 已过期、已批准投递或已拒绝。待审批、已过期、已拒绝时结束本次回复等待，保留回执并把重发
 交给用户决定。请从指定接收端对应的发送回执取 ID，命令按发送端与消息 ID 查询。
 
-## 权限模式与硬护栏
+## 权限模式与工具规则
 
 后台会话没有终端，遇到权限确认弹窗时**没有人能按键**，会话会停在 `waiting` 直到
 被杀掉。权限优先级为：**命令行 `--permission-mode` > 配置文件 `permission_mode` >
@@ -142,37 +142,30 @@ cc-dispatch resume --bg --workspace-write <session-id> <目录> <任务>
 | 模式 | 行为 | 适用 |
 | --- | --- | --- |
 | `dontAsk`（内置兜底） | 仅放行 allow-list 与 Hook 认可的动作；其余**直接拒绝**而不是卡住 | 只读调研 / review |
-| `dontAsk` + `workspace_write: true`（推荐） | 保持在 `prompting` 档（与 `acceptEdits` router 同档，**跨会话消息自动送达无弹窗**）；仅放行目标目录内 `Write`/`Edit` + allow-list/Hook 认可的开发测试命令，并自动挂载 `--disallowedTools` 硬护栏 | 隔离 worktree 里的日常开发与多轮协作 |
-| `bypassPermissions`（配硬护栏） | 常规读写、编辑、本地测试全放行，强制挂载 `--disallowedTools` 锁死高危不可逆命令；因处于 `bypass` 档，与 `acceptEdits` router 通信会被 Claude Code 暂挂待人确认 | 需要完全不卡陌生命令的独立无人值守任务 |
+| `dontAsk` + `workspace_write: true`（推荐） | 保持在 `prompting` 档，与 `acceptEdits` router 同档。增加目标目录内的 `Write`/`Edit` 放行 | 隔离 worktree 里的日常开发与多轮协作 |
+| `bypassPermissions` | 使用 Claude 的原生 bypass 模式，继续执行 Claude 的显式审批与拒绝规则。跨档通信可能需要人工确认 | 用户明确选择 bypass 的任务 |
 | `acceptEdits` | 文件编辑自动接受，未白名单的 Bash 仍会弹窗卡在 `waiting` | 仅适合随时准备 `claude attach` 的场景 |
 | `plan` | 只读规划 | 先出方案再决定 |
 
-**目录写白名单与硬护栏机制**：
+**目录写白名单与原生审批**：
 
 - 推荐在 `~/.claude/dispatch/config.json` 中使用 `"permission_mode": "dontAsk"` 搭配
   `"workspace_write": true`：
   - `cc-dispatch` 自动为目标工作目录注入路径限定的 `--allowedTools`
     （`Write(//<target-dir>/**)`、`Edit(//<target-dir>/**)`），目标目录之外的文件写入
     仍会被 `dontAsk` 拒绝；
-  - 同时自动挂载内置的 `--disallowedTools` 硬护栏（覆盖 `git push` / `git -C|-c ... push`、
-    `git reset --hard`、`git clean`、`git branch -D`、`rm -rf` / `rm -fr`、`gh pr merge`、
-    `kubectl delete`、`terraform apply|destroy`），即使本机 Hook 放行普通 `git push`，
-    后台会话也会被 CLI 级护栏硬拒绝；
   - 需要纯只读调研/评审时，用 `cc-dispatch start --read-only <目录> <名字> <任务>` 强制
-    关闭目录写入（仍保持 `dontAsk` 与硬护栏）；方案敲定后再用
+    关闭附加的目录写白名单并使用 `dontAsk`。方案敲定后再用
     `cc-dispatch resume --bg --workspace-write <id> <目录> <任务>` 切入实现阶段。
-- 如选用 `"permission_mode": "bypassPermissions"`，工具同样强制挂载上述内置护栏并拒绝
-  空护栏配置。
+- 权限限制和审批沿用 Claude 原生配置。旧版 `guardrails` 配置项已停止生效。
 - 可选配置项：
-  - `"workspace_write": true` — 在 `dontAsk` 下默认放行目标工作目录内 `Write`/`Edit` 并开启硬护栏；
+  - `"workspace_write": true` — 在 `dontAsk` 下放行目标工作目录内的 `Write`/`Edit`；
   - `"allowed_tools"` / `"extra_allowed_tools": [...]` — 在非 bypass 模式下追加 `--allowedTools` 规则；
-  - `"extra_disallowed_tools": [...]` — 在内置护栏之外追加本机/项目特定的禁用规则；
-  - `"disallowed_tools": [...]` — 显式替换默认护栏（`bypassPermissions` 下不允许为空）；
-  - `"guardrails": true` — 在未开启 `workspace_write` / `bypassPermissions` 时也显式启用默认硬护栏；
+  - `"disallowed_tools"` / `"extra_disallowed_tools": [...]` — 将用户显式指定的规则透传给 Claude 的 `--disallowedTools`；
   - `"allow_dangerously_skip_permissions": true` — 非 bypass 模式下允许 `claude attach` 后通过 `Shift+Tab` 切入 bypass。
 - 命令行可用 `--workspace-write` / `--no-workspace-write` / `--read-only` /
   `--allowed-tool <rule>` / `--disallowed-tool <rule>` 做单次覆盖；`cc-dispatch check`
-  会打印当前生效的 `permission`、`workspace` 与 `guardrails` 条数。
+  会打印当前生效的 `permission`、`workspace` 与显式传入的 `guardrails` 条数。
 - **跨会话消息注意**：Claude Code 按权限大类（`prompting` vs `bypass`）校验跨会话入站
   消息。`dontAsk`（含 `workspace_write`）与 `acceptEdits` 同属 `prompting` 档，双向消息
   自动送达；若一方使用 `bypassPermissions` 而另一方在 `prompting` 档，Claude Code 会

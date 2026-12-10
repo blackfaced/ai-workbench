@@ -471,23 +471,22 @@ class TestCommandBuilding(unittest.TestCase):
                                    permission_mode="bypassPermissions")
         i = argv.index("--permission-mode")
         self.assertEqual(argv[i + 1], "bypassPermissions")
-        self.assertIn("--disallowedTools", argv)
-        self.assertIn("Bash(git push)", argv)
-        self.assertIn("Bash(git push *)", argv)
-        self.assertIn("Bash(rm -rf *)", argv)
+        self.assertNotIn("--disallowedTools", argv)
         self.assertEqual(argv[-2:], ["w1", "do it"])
 
-    def test_bypass_rejects_empty_guardrails(self):
-        with self.assertRaises(cd.DispatchError):
-            cd.build_start_argv("/work/a", "w1", "do it", binary="/bin/claude",
-                                permission_mode="bypassPermissions",
-                                disallowed_tools=[])
+    def test_bypass_accepts_empty_disallowed_tools(self):
+        argv = cd.build_start_argv("/work/a", "w1", "do it", binary="/bin/claude",
+                                   permission_mode="bypassPermissions",
+                                   disallowed_tools=[])
+        self.assertNotIn("--disallowedTools", argv)
 
     def test_bypass_resume_terminates_disallowed_tools_before_prompt(self):
         argv = cd.build_resume_argv("sid-1", "go", binary="/bin/claude",
-                                    permission_mode="bypassPermissions")
+                                    permission_mode="bypassPermissions",
+                                    disallowed_tools=["Bash(curl *)"])
         self.assertEqual(argv[:4], ["/bin/claude", "--resume", "sid-1", "-p"])
         self.assertIn("--disallowedTools", argv)
+        self.assertIn("Bash(curl *)", argv)
         self.assertEqual(argv[-2:], ["--", "go"])
 
     def test_resume_background_uses_bg_flag(self):
@@ -496,8 +495,8 @@ class TestCommandBuilding(unittest.TestCase):
                                     background=True)
         self.assertEqual(argv[:4], ["/bin/claude", "--bg", "--resume", "sid-1"])
         self.assertNotIn("-p", argv)
-        self.assertIn("--disallowedTools", argv)
-        self.assertEqual(argv[-2:], ["--", "go"])
+        self.assertNotIn("--disallowedTools", argv)
+        self.assertEqual(argv[-1], "go")
 
     def test_start_guards_dash_prefixed_prompt(self):
         argv = cd.build_start_argv("/work/a", "w1", "-check this", binary="/bin/claude")
@@ -528,7 +527,7 @@ class TestPermissionPolicy(ConfigTestCase):
         self.assertEqual(perms["disallowed_tools"], [])
         self.assertFalse(perms["allow_dangerously_skip_permissions"])
 
-    def test_workspace_write_keeps_dont_ask_and_enables_guardrails(self):
+    def test_workspace_write_keeps_dont_ask_and_preserves_explicit_disallowed_tools(self):
         cfg = {
             "workspace_write": True,
             "extra_disallowed_tools": ["mcp__demo__delete_item"],
@@ -536,16 +535,14 @@ class TestPermissionPolicy(ConfigTestCase):
         perms = cd.resolve_permissions(cfg)
         self.assertEqual(perms["permission_mode"], "dontAsk")
         self.assertTrue(perms["workspace_write"])
-        self.assertIn("Bash(git push *)", perms["disallowed_tools"])
-        self.assertIn("mcp__demo__delete_item", perms["disallowed_tools"])
+        self.assertEqual(perms["disallowed_tools"], ["mcp__demo__delete_item"])
 
-    def test_read_only_overrides_workspace_write_and_bypass_while_keeping_guardrails(self):
+    def test_read_only_overrides_workspace_write_and_bypass_and_keeps_explicit_rules(self):
         cfg = {"workspace_write": True, "extra_disallowed_tools": ["mcp__demo__delete_item"]}
         perms = cd.resolve_permissions(cfg, cli_read_only=True)
         self.assertEqual(perms["permission_mode"], "dontAsk")
         self.assertFalse(perms["workspace_write"])
-        self.assertIn("Bash(git push *)", perms["disallowed_tools"])
-        self.assertIn("mcp__demo__delete_item", perms["disallowed_tools"])
+        self.assertEqual(perms["disallowed_tools"], ["mcp__demo__delete_item"])
 
         bypass_cfg = {"permission_mode": "bypassPermissions"}
         perms_ro = cd.resolve_permissions(bypass_cfg, cli_read_only=True)
@@ -580,22 +577,23 @@ class TestPermissionPolicy(ConfigTestCase):
                                         cli_allowed=["Bash(go test *)"])
         self.assertEqual(bypass["allowed_tools"], [])
 
-    def test_invalid_workspace_write_and_guardrails_types_rejected(self):
+    def test_invalid_workspace_write_type_rejected(self):
         with self.assertRaises(cd.DispatchError):
             cd.resolve_permissions({"workspace_write": "yes"})
-        with self.assertRaises(cd.DispatchError):
-            cd.resolve_permissions({"guardrails": "yes"})
 
-    def test_config_bypass_injects_default_and_extra_guardrails(self):
+    def test_legacy_guardrails_setting_adds_no_rules(self):
+        perms = cd.resolve_permissions({"guardrails": True, "workspace_write": True})
+        self.assertEqual(perms["disallowed_tools"], [])
+
+    def test_config_bypass_merges_only_explicit_disallowed_tools(self):
         cfg = {
             "permission_mode": "bypassPermissions",
+            "disallowed_tools": ["Bash(git push *)"],
             "extra_disallowed_tools": ["mcp__demo__delete_item", "Bash(git push *)"],
         }
         perms = cd.resolve_permissions(cfg)
         self.assertEqual(perms["permission_mode"], "bypassPermissions")
-        self.assertIn("Bash(git push)", perms["disallowed_tools"])
-        self.assertIn("mcp__demo__delete_item", perms["disallowed_tools"])
-        self.assertEqual(perms["disallowed_tools"].count("Bash(git push *)"), 1)
+        self.assertEqual(perms["disallowed_tools"], ["Bash(git push *)", "mcp__demo__delete_item"])
 
     def test_cli_permission_mode_overrides_config(self):
         cfg = {"permission_mode": "bypassPermissions"}
@@ -606,17 +604,16 @@ class TestPermissionPolicy(ConfigTestCase):
     def test_cli_extra_disallowed_tools_appended(self):
         cfg = {"permission_mode": "bypassPermissions"}
         perms = cd.resolve_permissions(cfg, cli_disallowed=["Bash(curl *)"])
-        self.assertIn("Bash(curl *)", perms["disallowed_tools"])
-        self.assertIn("Bash(git push *)", perms["disallowed_tools"])
+        self.assertEqual(perms["disallowed_tools"], ["Bash(curl *)"])
 
     def test_invalid_config_permission_mode_rejected(self):
         with self.assertRaises(cd.DispatchError):
             cd.resolve_permissions({"permission_mode": "unsafe"})
 
-    def test_empty_disallowed_tools_rejected_for_bypass(self):
-        with self.assertRaises(cd.DispatchError):
-            cd.resolve_permissions({"permission_mode": "bypassPermissions",
-                                    "disallowed_tools": []})
+    def test_empty_disallowed_tools_accepted_for_bypass(self):
+        perms = cd.resolve_permissions({"permission_mode": "bypassPermissions",
+                                        "disallowed_tools": []})
+        self.assertEqual(perms["disallowed_tools"], [])
 
     def test_invalid_disallowed_tools_entry_rejected(self):
         for bad in ("not-a-list", [""], ["   "], ["Bash(a)\nBash(b)"]):
@@ -648,7 +645,7 @@ class TestCliFlagPlacement(ConfigTestCase):
         argv = captured["argv"]
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
         self.assertIn("Bash(curl *)", argv)
-        self.assertIn("Bash(git push *)", argv)
+        self.assertNotIn("Bash(git push *)", argv)
 
     def test_resume_accepts_bg_and_mode_after_subcommand(self):
         cfg_path = self.home.write_config()
@@ -670,7 +667,8 @@ class TestCliFlagPlacement(ConfigTestCase):
         argv = captured["argv"]
         self.assertEqual(argv[:4], ["/bin/claude", "--bg", "--resume", "sid-bg"])
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
-        self.assertEqual(argv[-2:], ["--", "continue"])
+        self.assertNotIn("--disallowedTools", argv)
+        self.assertEqual(argv[-1], "continue")
 
     def test_start_workspace_write_and_read_only_cli_flags(self):
         cfg_path = os.path.join(self._td.name, "ws.json")
@@ -700,14 +698,12 @@ class TestCliFlagPlacement(ConfigTestCase):
         self.assertIn("--allowedTools", code_argv)
         self.assertIn(f"Write(/{real}/**)", code_argv)
         self.assertIn(f"Edit(/{real}/**)", code_argv)
-        self.assertIn("--disallowedTools", code_argv)
-        self.assertIn("Bash(git push *)", code_argv)
+        self.assertNotIn("--disallowedTools", code_argv)
         self.assertEqual(code_argv[-2:], ["w-code", "implement"])
 
         self.assertEqual(ro_argv[ro_argv.index("--permission-mode") + 1], "dontAsk")
         self.assertNotIn("--allowedTools", ro_argv)
-        self.assertIn("--disallowedTools", ro_argv)
-        self.assertIn("Bash(git push *)", ro_argv)
+        self.assertNotIn("--disallowedTools", ro_argv)
         self.assertEqual(ro_argv[-2:], ["w-ro", "review"])
 
     def test_resume_bg_workspace_write_terminates_allowed_tools_before_prompt(self):
@@ -732,7 +728,7 @@ class TestCliFlagPlacement(ConfigTestCase):
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
         self.assertIn(f"Write(/{real}/**)", argv)
         self.assertIn(f"Edit(/{real}/**)", argv)
-        self.assertIn("Bash(git push *)", argv)
+        self.assertNotIn("--disallowedTools", argv)
         self.assertEqual(argv[-2:], ["--", "now implement"])
 
 
