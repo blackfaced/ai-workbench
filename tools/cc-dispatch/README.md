@@ -124,6 +124,7 @@ cc-dispatch resume --bg --workspace-write <session-id> <目录> <任务>
 `preflight` 只读取本机 Claude Code 的会话记录。会话 ID 支持完整 UUID 或唯一的
 6–8 位前缀。命令显示双方最近落盘的权限模式和工作目录，并核对接收端 cwd 是否等于
 指定的 worktree 目录。会话登记目录不同时也会列出。权限档无法从记录确定时显示未知。
+差异和缺失信息只作诊断提示，派发沿用原生目标与现有授权。
 在 Claude Code 的 Bash 工具里，发送端默认取当前会话 ID。终端可用 `--from` 指定发送端。
 用 `--to` 指定接收端的实际会话 ID，也可用 `--to-name` 按唯一的本机登记名称查找。
 
