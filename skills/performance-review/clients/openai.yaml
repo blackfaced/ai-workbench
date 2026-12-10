@@ -1,0 +1,6 @@
+interface:
+  display_name: "Performance Review"
+  short_description: "只读复测性能基线、核对瓶颈并提出可独立验证的改动建议"
+  default_prompt: "使用 $performance-review 评估当前项目的启动链路，先复测基线并给出可单独验证的建议。"
+policy:
+  allow_implicit_invocation: false
