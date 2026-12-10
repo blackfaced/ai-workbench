@@ -200,12 +200,12 @@
       "note": "第一方显式入口；项目事实与产物留在所属项目。安装验证不等于真实任务验收。"
     },
     {
-      "name": "performance-review",
-      "source": "repo:skills/performance-review",
+      "name": "first-principles-review",
+      "source": "repo:skills/first-principles-review",
       "revision": "in-repo",
       "verified": false,
       "clients": [],
-      "note": "第一方手动性能评估 Skill。按项目选择固定提交，Codex 激活时映射 clients/openai.yaml；未加入默认 Profile。"
+      "note": "第一方手动第一性原理评审 Skill。按项目选择固定提交，Codex 激活时映射 clients/openai.yaml；未加入默认 Profile。"
     },
     {
       "name": "review-lessons",
