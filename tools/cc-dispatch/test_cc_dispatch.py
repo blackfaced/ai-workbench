@@ -887,6 +887,27 @@ class TestPreflight(ConfigTestCase):
         inbox = self.preflight(*options)
         self.assertIn("已入箱（尚无已读回执）", inbox)
         self.assertNotIn("停止等待回复", inbox)
+
+        peer = {"kind": "peer", "msg_id": self.message_id}
+        self.append(self.target_log, self.target, type="queue-operation", operation="enqueue",
+                    content=self.message_id)
+        for session, origin, is_sidechain in (
+            (self.target, dict(peer, msg_id=self.sender), False),
+            (self.target, dict(peer, kind="user"), False),
+            (self.target, peer, True),
+            (self.sender, peer, False),
+        ):
+            self.append(self.target_log, session, type="attachment", isSidechain=is_sidechain,
+                        attachment={"type": "queued_command", "origin": origin,
+                                    "prompt": self.message_id})
+        self.assertIn("已入箱（尚无已读回执）", self.preflight(*options))
+        self.append(self.target_log, self.target, type="attachment",
+                    attachment={"type": "queued_command", "origin": peer})
+        delivered = self.preflight(*options)
+        self.assertIn("已投递（接收端日志确认）", delivered)
+        self.assertNotIn("已入箱", delivered)
+        self.assertNotIn("停止等待回复", delivered)
+
         self.notice("held by that session", self.message_id)
         self.notice("not approved before expiry", self.target)
         held = self.preflight(*options)
@@ -896,6 +917,10 @@ class TestPreflight(ConfigTestCase):
         expired = self.preflight(*options)
         self.assertIn("已过期", expired)
         self.assertIn("停止等待回复，保留回执，不自动重发", expired)
+        self.notice("refused by that session", self.message_id)
+        self.assertIn("已拒绝", self.preflight(*options))
+        self.notice("approved and released to that session", self.message_id)
+        self.assertIn("已批准投递", self.preflight(*options))
         self.assertIn("未知（无可识别回执）", self.preflight(
             self.worktree, "--message-id", self.sender,
         ))

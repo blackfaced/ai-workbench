@@ -619,6 +619,7 @@ DELIVERY_NOTICES = {
     "refused by that session": "已拒绝",
 }
 BLOCKED_DELIVERIES = {"待审批", "已过期", "已拒绝"}
+INBOX_RECEIPT = "已入箱（尚无已读回执）"
 
 
 def preflight_transcript(session_id: str) -> Path:
@@ -692,7 +693,7 @@ def delivery_notice_status(record: dict, message_id: str) -> str | None:
 
 def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict:
     mode = cwd = notice = denial = None
-    in_inbox = False
+    in_inbox = received = False
     try:
         with path.open(encoding="utf-8", errors="replace") as stream:
             for number, line in enumerate(stream, start=1):
@@ -730,6 +731,20 @@ def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict
                         denial = f"{reason}（JSONL 第 {number} 行）"
                 if message_id is None or message_id not in line:
                     continue
+                attachment = record.get("attachment")
+                if (
+                    record.get("type") == "attachment"
+                    and isinstance(attachment, dict)
+                    and attachment.get("type") == "queued_command"
+                ):
+                    # The receiver logs this attachment when the queued input reaches its turn.
+                    origin = attachment.get("origin")
+                    if (
+                        isinstance(origin, dict)
+                        and origin.get("kind") == "peer"
+                        and origin.get("msg_id") == message_id
+                    ):
+                        received = True
                 result = record.get("toolUseResult")
                 message = result.get("message") if isinstance(result, dict) else None
                 if (
@@ -747,9 +762,9 @@ def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict
     # Plan can belong to either class depending on the running client's capabilities.
     permission_class = PERMISSION_CLASSES.get(mode, "未知")
     mode_label = mode if permission_class != "未知" or mode == "plan" else "未知"
-    delivery = notice or ("已入箱（尚无已读回执）" if in_inbox else "未知（无可识别回执）")
+    delivery = notice or (INBOX_RECEIPT if in_inbox else "未知（无可识别回执）")
     return {"cwd": cwd, "mode": mode_label, "class": permission_class,
-            "delivery": delivery, "denial": denial}
+            "delivery": delivery, "denial": denial, "received": received}
 
 
 def permission_classes_differ(first: str, second: str) -> bool:
@@ -764,15 +779,21 @@ def cmd_preflight(args) -> int:
         raise DispatchError("消息 ID 应为 SendMessage 返回的完整 UUID")
     sender = preflight_transcript(sender_id)
     sender_state = read_preflight_transcript(sender, args.message_id)
-    # The receipt is recorded at the sender and remains useful if the peer's log is unavailable.
-    if args.message_id:
-        delivery = sender_state["delivery"]
-        print(f"发送端回执 {args.message_id}  {delivery}")
-        if delivery in BLOCKED_DELIVERIES:
-            print("停止等待回复，保留回执，不自动重发")
-    target_id = args.target or registered_session_id(args.target_name)
-    target = preflight_transcript(target_id)
-    target_state = read_preflight_transcript(target)
+    delivery = sender_state["delivery"]
+    try:
+        target_id = args.target or registered_session_id(args.target_name)
+        target = preflight_transcript(target_id)
+        target_state = read_preflight_transcript(
+            target, args.message_id if delivery == INBOX_RECEIPT else None
+        )
+        if target_state["received"]:
+            delivery = "已投递（接收端日志确认）"
+    finally:
+        # Keep the sender receipt visible if the receiver transcript cannot be read.
+        if args.message_id:
+            print(f"消息回执 {args.message_id}  {delivery}")
+            if delivery in BLOCKED_DELIVERIES:
+                print("停止等待回复，保留回执，不自动重发")
     registered = registered_session_directories({sender.stem, target.stem})
 
     print("权限档及目录来自最近落盘的会话记录")
@@ -1298,7 +1319,7 @@ def main(argv=None) -> int:
     peer = pf.add_mutually_exclusive_group(required=True)
     peer.add_argument("--to", dest="target", help="接收端会话 UUID 或唯一前缀")
     peer.add_argument("--to-name", dest="target_name", help="接收端唯一的本机会话登记名称")
-    pf.add_argument("--message-id", help="可选，查询发送端 SendMessage 回执的完整 msg_id")
+    pf.add_argument("--message-id", help="可选，按 SendMessage 的完整 msg_id 核对消息回执和投递")
     pf.set_defaults(func=cmd_preflight)
 
     args = p.parse_args(argv)
