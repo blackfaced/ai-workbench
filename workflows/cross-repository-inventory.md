@@ -29,6 +29,8 @@ Use the project's own evidence and ownership rules. Keep out-of-scope items as c
 
 Summarize each in-scope item with its owner or ownership evidence, issue, linked review and current merge state, verification result and tested revision, acceptance impact, and next action. Required sources that cannot be checked remain explicit gaps. Reuse the project's existing report format where available.
 
+When the run record identifies the actual consumed artifacts and required checks, use the [local checker](../tools/delivery-check/README.md) to verify which evidence still applies after a repair. Keep final integration required, and use the project's complete acceptance path when dependencies cannot be established.
+
 ## Check assumptions when they matter
 
 Before a longer investigation or an authorized write, check only the relevant assumptions. For example, verify a target branch and worktree status before changing a checkout, the active identity and target before a remote write, or input reachability from the actual execution environment before integration testing. When sessions overlap, establish who is writing to the checkout and identify the snapshot used for the inventory.
