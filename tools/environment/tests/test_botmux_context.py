@@ -369,22 +369,6 @@ print(json.dumps(receipt))
     def test_shell_failure_has_durable_sanitized_reason(self):
         policy=self.native_companion();policy.unlink();r=self.run_gate('--shell','/bin/bash','--','-i','-c','touch "$1/SHOULD_NOT_EXIST"','_',str(self.wt),'unused');self.assertEqual(r.returncode,78)
         record=json.loads(next((self.root/'failures').glob('*.json')).read_text());self.assertEqual(record['error_code'],'AIWB_CONTEXT_STARTUP_BLOCKED');self.assertNotIn('SHOULD_NOT_EXIST',json.dumps(record));self.assertFalse((self.wt/'SHOULD_NOT_EXIST').exists())
-    def test_legacy_tool_release_manifest_remains_verifiable(self):
-        import importlib.util,shutil
-        sys.path.insert(0,str(TOOLS))
-        spec=importlib.util.spec_from_file_location('startup_installer',TOOLS/'install_project_context.py');module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
-        legacy=self.root/'legacy-release';legacy.mkdir()
-        names={'project_context.py','env.py','context_io.py','context_declaration.py',
-               'context_restore.py','install_project_context.py'}
-        pre_extraction = names | {'botmux_context.py', 'cli_context.py', 'native_worktree.py', 'skills_discovery.py'}
-        with_evidence = pre_extraction | {'context_evidence.py'}
-        for files in (names, pre_extraction, with_evidence):
-            with self.subTest(files=sorted(files)):
-                for name in files:
-                    shutil.copy2(TOOLS / name, legacy / name)
-                hashes = {name: hashlib.sha256((legacy / name).read_bytes()).hexdigest() for name in files}
-                (legacy / 'release.json').write_text(json.dumps({'files': hashes}))
-                self.assertEqual(module.verify(legacy)['files'], hashes)
     def test_unknown_launch_contract_degrades_and_starts_shell(self):
         # A launch shape this tool has not caught up with must not black out the
         # pane: record the degradation, warn, then hand the same argv to the shell.

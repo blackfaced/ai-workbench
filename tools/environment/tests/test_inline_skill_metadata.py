@@ -10,6 +10,7 @@ import unittest
 from regression import ENV_DIR, Sandbox, DEMO_SKILL, FRONTMATTER, SKILL_BODY, base_profile
 
 REPO = Path(ENV_DIR).parent.parent
+RETIRED = REPO / "skills/implement-batch/SKILL.md"
 spec = importlib.util.spec_from_file_location("inline_skill_env", Path(ENV_DIR) / "env.py")
 env = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(env)
@@ -31,7 +32,7 @@ class InlineSkillTests(unittest.TestCase):
                     env.render_skill(header, body)
 
     def test_repository_entries_are_self_describing(self):
-        entries = sorted((REPO / "skills").glob("*/SKILL.md"))
+        entries = sorted(entry for entry in (REPO / "skills").glob("*/SKILL.md") if entry != RETIRED)
         self.assertTrue(entries)
         for entry in entries:
             with self.subTest(skill=entry.parent.name):
@@ -54,6 +55,18 @@ class InlineSkillTests(unittest.TestCase):
                         self.assertNotIn("frontmatter", client)
                         for source in client.get("files", {}).values():
                             self.assertTrue((REPO / source).is_file(), source)
+
+    def test_retired_entry_retains_links_without_installable_metadata(self):
+        metadata, error = env.parse_frontmatter(str(RETIRED))
+        self.assertIsNone(error)
+        self.assertEqual(metadata, {
+            "disable-model-invocation": "true", "user-invocable": "false",
+        })
+        self.assertFalse((RETIRED.parent / "clients/openai.yaml").exists())
+        self.assertNotIn("implement-batch/SKILL.md", (REPO / "skills/README.md").read_text())
+        self.assertIn("../deliver-spec/SKILL.md", RETIRED.read_text())
+        with self.assertRaises(ValueError):
+            env.render_skill(None, RETIRED.read_text())
 
     def test_public_cli_migration_is_noop_then_upgrade_and_restore(self):
         with tempfile.TemporaryDirectory(prefix="aiwb-inline-migration-") as tmp:

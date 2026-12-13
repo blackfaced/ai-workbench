@@ -6,11 +6,16 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+
 import context_io
-from context_release import LAUNCHER_FORMAT, STARTUP_MODES, release_command, verify_payload
+from context_release import (
+    LAUNCHER_FORMAT, STARTUP_MODES, owned_path, read_installation, read_manifest,
+    release_command, select_installation, valid_version, verify_activation, verify_payload,
+)
 
 FILES = (
     'project_context.py', 'env.py', 'context_io.py', 'context_declaration.py',
@@ -18,139 +23,211 @@ FILES = (
     'install_project_context.py', 'skills_discovery.py', 'context_evidence.py',
     'context_startup.py', 'context_release.py',
 )
-HERE=Path(__file__).resolve().parent
+HERE = Path(__file__).resolve().parent
 
 
-def digest(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
 
 
-def verify(root):
-    context_io.guard(root)
-    context_io.guard(root/'release.json')
-    m=json.loads((root/'release.json').read_text())
-    # Accept the exact payload shapes of retained releases for check and rollback.
-    current = set(FILES)
-    previous_startup = current - {'context_release.py'}
-    with_evidence = previous_startup - {'context_startup.py'}
-    with_skills = with_evidence - {'context_evidence.py'}
-    previous = with_skills - {'skills_discovery.py'}
-    if set(m['files']) not in (current, previous_startup, with_evidence, with_skills, previous, previous-{'native_worktree.py'},
-                               previous-{'cli_context.py','native_worktree.py'},
-                               previous-{'botmux_context.py','cli_context.py','native_worktree.py'}):
-        raise RuntimeError('release file set mismatch')
-    for name,sha in m['files'].items():
-        context_io.guard(root/name)
-        if digest(root/name)!=sha: raise RuntimeError('installed payload drift: '+name)
-    return m
-
-
-def launch_text(root, python, release_digest):
-    # Recognize the version-pinned entry used before the active launcher.
-    return ('#!'+python+'\n'+
-        'import hashlib,json,os,runpy,sys\nfrom pathlib import Path\n'+
-        'root=Path('+repr(str(root))+')\n'+
-        'try:\n manifest=root/"release.json"\n'+
-        ' if manifest.is_symlink() or hashlib.sha256(manifest.read_bytes()).hexdigest()!='+repr(release_digest)+': raise RuntimeError("release manifest drift")\n'+
-        ' m=json.loads(manifest.read_text())\n'+
-        ' for name,sha in m["files"].items():\n'+
-        '  p=root/name\n'+
-        '  if p.is_symlink() or hashlib.sha256(p.read_bytes()).hexdigest()!=sha: raise RuntimeError("installed payload drift: "+name)\n'+
-        ' sys.path.insert(0,str(root))\n'+
-        ' sys.argv[0]=str(root/"project_context.py")\n'+
-        ' runpy.run_path(sys.argv[0],run_name="__main__")\n'+
-        'except (OSError,ValueError,RuntimeError) as e:\n sys.stderr.write(str(e)+"\\n");sys.exit(1)\n')
+def encode_ledger(ledger):
+    return (json.dumps(ledger, indent=2) + '\n').encode()
 
 
 def active_launch_text(base, python):
     dispatcher = (HERE / 'context_release.py').read_text()
-    return '#!' + python + '\n' + dispatcher + '\nlaunch(Path(' + repr(str(base)) + '))\n'
+    return ('#!' + python + '\n' + dispatcher + '\nlaunch(Path(' + repr(str(base)) + '))\n').encode()
+
+
+def guard_destination(path):
+    context_io.guard(path)
+    parent = path.parent
+    while not parent.exists():
+        parent = parent.parent
+    context_io.guard(parent)
+    if not parent.is_dir() or not os.access(parent, os.X_OK):
+        raise RuntimeError('destination parent is not accessible: ' + str(parent))
+
+
+def probe_release(root, manifest):
+    for name in sorted({'project_context.py', *STARTUP_MODES.values()} & set(manifest['files'])):
+        subprocess.run([*release_command(root, manifest, name), '--help'],
+                       stdout=subprocess.DEVNULL, check=True)
+
+
+def probe_launcher(content):
+    shebang = content.partition(b'\n')[0].decode()
+    interpreter = shebang[2:]
+    if (not shebang.startswith('#!') or not Path(interpreter).is_absolute()
+            or any(char.isspace() for char in interpreter)):
+        raise RuntimeError('stable entry requires an absolute Python shebang without spaces')
+    compile_entry = 'import sys; compile(sys.stdin.buffer.read(), "<stable entry>", "exec"); print("ready")'
+    probe = subprocess.run([interpreter, '-EB', '-c', compile_entry], input=content,
+                           stdout=subprocess.PIPE, check=True)
+    if probe.stdout != b'ready\n':
+        raise RuntimeError('stable entry interpreter cannot run Python')
+
+
+def prepare_release(root, python, registered):
+    # Interrupted preparation can leave an unpublished directory. Reuse it
+    # only if it is complete and matches the immutable requested source.
+    files = {name: digest((HERE / name).read_bytes()) for name in FILES}
+    if registered is not None or root.exists():
+        manifest = registered if registered is not None else json.loads(read_manifest(root))
+        verify_payload(root, manifest)
+        if manifest['files'] != files:
+            raise RuntimeError('immutable version collision; choose new version')
+        if registered is None and manifest['python'] != python:
+            raise RuntimeError('unregistered release interpreter differs; choose new version')
+        return manifest
+
+    root.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix='.stage-', dir=root.parent))
+    try:
+        for name in files:
+            shutil.copy2(HERE / name, stage / name)
+        manifest = {'version': root.name, 'files': files, 'python': python,
+                    'source_commit': None, 'source_dirty': None}
+        revision = context_io.git_checkout(HERE, 'rev-parse', 'HEAD', capture_output=True, text=True)
+        if revision.returncode == 0:
+            manifest['source_commit'] = revision.stdout.strip()
+            status = context_io.git_checkout(HERE, 'status', '--porcelain', capture_output=True,
+                                             text=True, check=True)
+            manifest['source_dirty'] = bool(status.stdout.strip())
+        (stage / 'release.json').write_bytes(encode_ledger(manifest))
+        verify_payload(stage, manifest, version=root.name)
+        command = [python, '-EB', '-c']
+        if subprocess.run([*command, 'import tomllib'], capture_output=True).returncode:
+            subprocess.run([*command, 'import tomli'], check=True)
+        probe_release(stage, manifest)
+        stage.rename(root)
+        return manifest
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+
+
+def verify_entry(entry):
+    if not os.access(entry, os.X_OK):
+        raise RuntimeError('stable entry is not executable')
+    subprocess.run([str(entry), '--help'], stdout=subprocess.DEVNULL, check=True)
+
+
+def check_installation(base, entry, version):
+    if not entry.exists():
+        raise RuntimeError('stable entry is missing')
+    ledger = read_installation(base, entry)
+    root, manifest, sha = verify_activation(base, ledger)
+    verify_entry(entry)
+    if version is not None and root.name != version:
+        raise RuntimeError('active release is %s; requested %s' % (root.name, version))
+    modes = sorted(mode for mode, name in STARTUP_MODES.items() if name in manifest['files'])
+    return {'version': root.name, 'root': str(root), 'entry': str(entry), 'verified': True,
+            'previous': ledger.get('previous'), 'release_sha256': sha,
+            'startup_modes': modes if ledger.get('launcher') == LAUNCHER_FORMAT else []}
+
+
+def activate(base, state, entry, version, python, install):
+    guard_destination(state)
+    guard_destination(entry)
+    if base.exists():
+        owned_path(base, stat.S_ISDIR)
+    if entry.exists():
+        owned_path(entry, stat.S_ISREG)
+    if state.exists():
+        owned_path(state, stat.S_ISREG)
+    entry_sha = context_io.fingerprint(entry)
+    before = state.read_bytes() if state.exists() else None
+    registered = json.loads(before) if before is not None else {'entry': str(entry), 'versions': {}, 'active': None}
+    ledger = select_installation(registered, entry, entry_sha)
+    stable = entry_sha is not None and ledger.get('launcher') == LAUNCHER_FORMAT
+    if stable:
+        if not os.access(entry, os.X_OK):
+            raise RuntimeError('stable entry is not executable')
+        installed_launcher = entry.read_bytes()
+        if digest(installed_launcher) != entry_sha:
+            raise RuntimeError('stable entry drifted before activation')
+        probe_launcher(installed_launcher)
+    if entry_sha is not None and not stable:
+        verify_activation(base, ledger)
+
+    root = base / version
+    context_io.guard(root)
+    manifest = ledger['versions'].get(version)
+    if install:
+        manifest = prepare_release(root, python, manifest)
+        ledger['versions'][version] = manifest
+    elif manifest is None:
+        raise RuntimeError('release not registered in installation ledger')
+    verify_payload(root, manifest)
+    probe_release(root, manifest)
+
+    launcher = None if stable else active_launch_text(base, manifest['python'])
+    if launcher is not None:
+        probe_launcher(launcher)
+    active = ledger['active']
+    previous = ledger.get('previous') if version == active else active
+    if previous not in ledger['versions']:
+        previous = None
+    target = {'active': version, 'previous': previous, 'launcher': LAUNCHER_FORMAT,
+              'entry_sha256': entry_sha if stable else digest(launcher)}
+    wanted = {**ledger, **target}
+    expected = digest(before) if before is not None else None
+    if stable:
+        # Ordinary changes switch only the release pointer. Keep the launcher
+        # and a same-version installation byte-for-byte stable.
+        if wanted != registered:
+            context_io.atomic_write(state, encode_ledger(wanted), expected=expected)
+    elif entry_sha is None:
+        context_io.atomic_write(state, encode_ledger(wanted), expected=expected)
+        context_io.atomic_write(entry, launcher, expected=None, mode=0o755)
+    else:
+        # A pinned legacy launcher stays executable until its replacement is
+        # installed. Either digest identifies a complete release mid-switch.
+        staged = encode_ledger({**ledger, 'pending_entry': target})
+        context_io.atomic_write(state, staged, expected=expected)
+        context_io.atomic_write(entry, launcher, expected=entry_sha, mode=0o755)
+        context_io.atomic_write(state, encode_ledger(wanted), expected=digest(staged))
+    return {'version': version, 'root': str(root), 'entry': str(entry),
+            'action': 'install' if install else 'rollback'}
 
 
 def main(argv=None):
-    p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['install','check','rollback'])
-    p.add_argument('--root',default=str(Path.home()/'.local/share/setup-aiwb-tools/releases'))
-    p.add_argument('--entry',default=str(Path.home()/'.local/bin/setup-aiwb-context'))
-    p.add_argument('--version',required=True)
-    p.add_argument('--python',default=sys.executable)
-    a=p.parse_args(argv)
-    import re
-    if not re.fullmatch(r'[A-Za-z0-9._+-]+',a.version) or a.version in ['.','..']: raise RuntimeError('invalid version')
-    base=Path(a.root).absolute();root=base/a.version;entry=Path(a.entry).absolute()
-    state=base/'installation.json'
-    context_io.guard(base);context_io.guard(entry);context_io.guard(root);context_io.guard(state)
-    with context_io.locks([str(base),str(entry)]):
-        ledger=json.loads(state.read_text()) if state.exists() else {'entry':str(entry),'versions':{},'active':None}
-        if ledger['entry']!=str(entry): raise RuntimeError('entry identity differs from installation ledger')
-        if entry.exists() and (not ledger.get('entry_sha256') or digest(entry)!=ledger['entry_sha256']):
-            raise RuntimeError('entry not owned or edited; refusing takeover')
-        if a.action=='install':
-            payload={n:digest(HERE/n) for n in FILES}
-            if root.exists():
-                m=verify(root)
-                if m['files']!=payload: raise RuntimeError('immutable version collision; choose new version')
-                if a.version in ledger['versions'] and m != ledger['versions'][a.version]:
-                    raise RuntimeError('immutable release metadata drift')
-            else:
-                base.mkdir(parents=True,exist_ok=True)
-                stage=Path(tempfile.mkdtemp(prefix='.stage-',dir=base))
-                try:
-                    for n in FILES: shutil.copy2(HERE/n,stage/n)
-                    m={'version':a.version,'files':payload,'python':os.path.realpath(a.python),'source_commit':None,'source_dirty':None}
-                    q=subprocess.run(['git','-C',str(HERE),'rev-parse','HEAD'],capture_output=True,text=True)
-                    if q.returncode==0:
-                        m['source_commit']=q.stdout.strip()
-                        status=subprocess.run(['git','-C',str(HERE),'status','--porcelain'],capture_output=True,text=True,check=True)
-                        m['source_dirty']=bool(status.stdout.strip())
-                    (stage/'release.json').write_text(json.dumps(m,indent=2)+'\n')
-                    subprocess.run([a.python,str(stage/'project_context.py'),'--help'],stdout=subprocess.DEVNULL,check=True)
-                    q=subprocess.run([a.python,'-c','import tomllib'],capture_output=True)
-                    if q.returncode!=0:
-                        subprocess.run([a.python,'-c','import tomli'],check=True)
-                    verify(stage)
-                    stage.rename(root)
-                finally:
-                    if stage.exists(): shutil.rmtree(stage)
-            ledger['versions'][a.version]=m
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['install', 'check', 'rollback'])
+    parser.add_argument('--root', default=str(Path.home() / '.local/share/setup-aiwb-tools/releases'))
+    parser.add_argument('--entry', default=str(Path.home() / '.local/bin/setup-aiwb-context'))
+    parser.add_argument('--version')
+    parser.add_argument('--python', default=sys.executable)
+    args = parser.parse_args(argv)
+    if args.version is not None and not valid_version(args.version):
+        parser.error('invalid version')
+    if args.action != 'check' and args.version is None:
+        parser.error('--version is required for install and rollback')
+    base = Path(os.path.abspath(args.root))
+    entry = Path(os.path.abspath(args.entry))
+    state = base / 'installation.json'
+    if entry in (base, state) or entry in base.parents or state in entry.parents:
+        raise RuntimeError('entry collides with the release directory or ledger')
+    if args.version and (entry == base / args.version or base / args.version in entry.parents):
+        raise RuntimeError('entry collides with the selected release payload')
+    # Reject symlink aliases before choosing a lock identity, then re-check
+    # ownership and writability under the shared writer lock.
+    context_io.guard(base)
+    context_io.guard(entry)
+    with context_io.locks([str(base), str(entry)]):
+        if args.action == 'check':
+            report = check_installation(base, entry, args.version)
         else:
-            if a.version not in ledger['versions']: raise RuntimeError('release not registered in installation ledger')
-            m=ledger['versions'][a.version]
-            verify_payload(root, m)
-        if a.action=='check':
-            if ledger['active']!=a.version: raise RuntimeError('version installed but not active')
-            if not entry.is_file(): raise RuntimeError('stable entry is missing')
-            if not os.access(entry,os.X_OK): raise RuntimeError('stable entry is not executable')
-            subprocess.run([str(entry),'--help'],stdout=subprocess.DEVNULL,check=True)
-            print(json.dumps({'version':a.version,'root':str(root),'entry':str(entry),'verified':True}));return 0
-        before_entry=entry.read_bytes() if entry.exists() else None
-        before_state=state.read_bytes() if state.exists() else None
-        stable = ledger.get('launcher') == LAUNCHER_FORMAT and before_entry is not None
-        launcher = before_entry if stable else active_launch_text(base, os.path.abspath(a.python)).encode()
-        # Check the proposed release before changing the active pointer.
-        verify_payload(root, m)
-        for name in sorted({'project_context.py', *STARTUP_MODES.values()} & set(m['files'])):
-            subprocess.run([*release_command(root, m, name), '--help'], stdout=subprocess.DEVNULL, check=True)
-        ledger['previous']=ledger['active'];ledger['active']=a.version
-        ledger['launcher']=LAUNCHER_FORMAT
-        ledger['entry_sha256']=hashlib.sha256(launcher).hexdigest()
-        try:
-            if not stable:
-                context_io.atomic_write(entry,launcher)
-                entry.chmod(0o755)
-            context_io.atomic_write(state,json.dumps(ledger,indent=2)+'\n')
-            subprocess.run([str(entry),'--help'],stdout=subprocess.DEVNULL,check=True)
-        except Exception:
-            if not stable:
-                if before_entry is not None: context_io.atomic_write(entry,before_entry)
-                elif entry.exists(): entry.unlink()
-            if before_state is not None: context_io.atomic_write(state,before_state)
-            elif state.exists(): state.unlink()
-            raise
-        print(json.dumps({'version':a.version,'root':str(root),'entry':str(entry),'action':a.action}))
-        return 0
+            report = activate(base, state, entry, args.version, os.path.realpath(args.python),
+                              args.action == 'install')
+    print(json.dumps(report))
+    return 0
 
 
-if __name__=='__main__':
-    try: sys.exit(main())
-    except (RuntimeError,OSError,ValueError,subprocess.CalledProcessError) as e:
-        sys.stderr.write('installation refused: %s\n'%e);sys.exit(1)
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        sys.stderr.write('installation refused: %s\n' % exc)
+        sys.exit(1)

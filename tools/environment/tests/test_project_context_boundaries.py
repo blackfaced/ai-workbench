@@ -354,6 +354,197 @@ class Boundaries(unittest.TestCase):
                 p=run('check');self.assertNotEqual(p.returncode,0,p.stdout+p.stderr)
                 self.assertNotIn('"verified": true',p.stdout)
                 self.assertEqual((base/'installation.json').read_bytes(),ledger)
+
+    def release_args(self, action, version):
+        args = [str(TOOLS / 'install_project_context.py'), action,
+                '--root', str(self.root / 'releases'), '--entry', str(self.root / 'bin/context')]
+        return args if version is None else [*args, '--version', version]
+
+    def release_cli(self, action, version):
+        return subprocess.run([sys.executable, *self.release_args(action, version)],
+                              env=self.env, capture_output=True, text=True)
+
+    def interrupt_release(self, action, version, target, when):
+        # Kill the process at the filesystem replacement boundary. In particular,
+        # this does not exercise an exception handler or run a graceful cleanup.
+        stop = '''
+import os, runpy, signal, sys
+from pathlib import Path
+target, when, *sys.argv = sys.argv[1:]
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+replace = os.replace
+def interrupted_replace(src, dst):
+    hit = str(dst) == target
+    if hit and when == 'before': os.kill(os.getpid(), signal.SIGKILL)
+    replace(src, dst)
+    if hit and when == 'after': os.kill(os.getpid(), signal.SIGKILL)
+os.replace = interrupted_replace
+runpy.run_path(sys.argv[0], run_name='__main__')
+'''
+        cp = subprocess.run([sys.executable, '-c', stop, str(target), when,
+                             *self.release_args(action, version)], env=self.env,
+                            capture_output=True, text=True)
+        self.assertEqual(cp.returncode, -9, cp.stdout + cp.stderr)
+
+    def test_interrupted_first_entry_is_executable_and_retryable(self):
+        entry = self.root / 'bin/context'
+        self.interrupt_release('install', 'first', entry, 'after')
+        ready = subprocess.run([sys.executable, entry, '--help'], env=self.env,
+                               capture_output=True, text=True)
+        self.assertEqual(ready.returncode, 0, ready.stderr)
+        self.assertTrue(os.access(entry, os.X_OK))
+        for action in ('check', 'install', 'check'):
+            checked = self.release_cli(action, 'first')
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            self.assertEqual(json.loads(checked.stdout)['version'], 'first')
+
+    def install_legacy_fixture(self):
+        from context_release import legacy_launch_text
+
+        root = self.root / 'releases/legacy'
+        root.mkdir(parents=True)
+        files = ('project_context.py', 'env.py', 'context_io.py', 'context_declaration.py',
+                 'context_restore.py', 'install_project_context.py')
+        for name in files:
+            (root / name).write_text('print("Legacy context")\n' if name == 'project_context.py' else '')
+        release = {'version': 'legacy', 'python': os.path.realpath(sys.executable),
+                   'files': {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in files}}
+        manifest = json.dumps(release).encode()
+        (root / 'release.json').write_bytes(manifest)
+        content = legacy_launch_text(root, release['python'], hashlib.sha256(manifest).hexdigest()).encode()
+        entry = self.root / 'bin/context'
+        entry.parent.mkdir()
+        entry.write_bytes(content)
+        entry.chmod(0o755)
+        (root.parent / 'installation.json').write_text(json.dumps({
+            'entry': str(entry), 'entry_sha256': hashlib.sha256(content).hexdigest(),
+            'active': 'legacy', 'previous': None, 'versions': {'legacy': release},
+        }))
+        return entry
+
+    def test_interrupted_legacy_switch_selects_the_installed_entry(self):
+        entry = self.install_legacy_fixture()
+        self.interrupt_release('install', 'current', entry, 'before')
+        old = self.release_cli('check', 'legacy')
+        self.assertEqual(old.returncode, 0, old.stderr)
+        self.assertEqual(json.loads(old.stdout)['version'], 'legacy')
+        self.interrupt_release('install', 'current', entry, 'after')
+        new = self.release_cli('check', 'current')
+        self.assertEqual(new.returncode, 0, new.stderr)
+        self.assertEqual(json.loads(new.stdout)['version'], 'current')
+        rolled_back = self.release_cli('rollback', 'legacy')
+        self.assertEqual(rolled_back.returncode, 0, rolled_back.stderr)
+        ready = subprocess.run([entry, '--help'], env=self.env, capture_output=True, text=True)
+        self.assertEqual(ready.returncode, 0, ready.stderr)
+        self.assertEqual(ready.stdout.strip(), 'Legacy context')
+
+    def test_install_rejects_unwritable_or_foreign_entry_before_staging(self):
+        entry = self.root / 'bin/context'
+        entry.parent.mkdir()
+        entry.parent.chmod(0o555)
+        try:
+            refused = self.release_cli('install', 'new')
+            self.assertNotEqual(refused.returncode, 0, refused.stdout)
+            self.assertFalse((self.root / 'releases').exists())
+        finally:
+            entry.parent.chmod(0o755)
+        entry.write_text('Another writer\n')
+        refused = self.release_cli('install', 'new')
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn('refusing takeover', refused.stderr)
+        self.assertEqual(entry.read_text(), 'Another writer\n')
+        self.assertFalse((self.root / 'releases').exists())
+
+    def test_check_reports_active_release_capabilities_without_expected_version(self):
+        entry = self.install_legacy_fixture()
+        for expected, previous, modes in (
+            ('legacy', None, []), ('current', 'legacy', ['botmux', 'cli', 'git', 'native-worktree']),
+        ):
+            if previous:
+                upgrade = self.release_cli('install', 'current')
+                self.assertEqual(upgrade.returncode, 0, upgrade.stderr)
+            observed = self.release_cli('check', None)
+            self.assertEqual(observed.returncode, 0, observed.stderr)
+            report = json.loads(observed.stdout)
+            self.assertEqual(report['version'], expected)
+            self.assertEqual(report['entry'], str(entry))
+            self.assertEqual(report['previous'], previous)
+            self.assertEqual(report['startup_modes'], modes)
+            self.assertTrue(report['verified'])
+            self.assertRegex(report['release_sha256'], r'^[0-9a-f]{64}$')
+
+    def test_interrupted_upgrade_preserves_one_release_and_same_version_retry(self):
+        installed = self.release_cli('install', 'first')
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        entry = self.root / 'bin/context'
+        state = self.root / 'releases/installation.json'
+        original_entry = entry.stat().st_ino, entry.read_bytes()
+        for when, version in (('before', 'first'), ('after', 'second')):
+            with self.subTest(interruption=when):
+                self.interrupt_release('install', 'second', state, when)
+                checked = self.release_cli('check', version)
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+                self.assertEqual(json.loads(checked.stdout)['version'], version)
+                self.assertEqual((entry.stat().st_ino, entry.read_bytes()), original_entry)
+        before = state.stat().st_ino, state.read_bytes()
+        retry = self.release_cli('install', 'second')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual((state.stat().st_ino, state.read_bytes()), before)
+
+    def test_concurrent_upgrades_keep_each_release_available_for_rollback(self):
+        first = self.release_cli('install', 'first')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        versions = ('second', 'third')
+        processes = [subprocess.Popen([sys.executable, *self.release_args('install', version)],
+                                      env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True) for version in versions]
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=30)
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+        current = self.release_cli('check', None)
+        self.assertEqual(current.returncode, 0, current.stderr)
+        active = json.loads(current.stdout)
+        self.assertEqual({active['version'], active['previous']}, set(versions))
+        rolled_back = self.release_cli('rollback', active['previous'])
+        self.assertEqual(rolled_back.returncode, 0, rolled_back.stderr)
+        restored = self.release_cli('check', active['previous'])
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+
+    def test_damaged_retained_candidate_never_replaces_active_release(self):
+        base = self.root / 'releases'
+        for action, version in (('install', 'first'), ('install', 'second'), ('rollback', 'first')):
+            prepared = self.release_cli(action, version)
+            self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        state = base / 'installation.json'
+        before = state.read_bytes()
+        target = base / 'second/context_release.py'
+        original = target.read_bytes()
+        for failure in ('missing', 'changed', 'symlink'):
+            with self.subTest(failure=failure):
+                target.unlink()
+                if failure == 'changed':
+                    target.write_bytes(b'# changed')
+                elif failure == 'symlink':
+                    target.symlink_to(base / 'first/context_release.py')
+                refused = self.release_cli('rollback', 'second')
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertEqual(state.read_bytes(), before)
+                current = self.release_cli('check', 'first')
+                self.assertEqual(current.returncode, 0, current.stderr)
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                target.write_bytes(original)
+
+        ledger = json.loads(before)
+        ledger['active'] = 'unregistered-version'
+        state.write_text(json.dumps(ledger))
+        refused = self.release_cli('check', None)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn('not registered', refused.stderr)
+        recovered = self.release_cli('rollback', 'first')
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertEqual(self.release_cli('check', 'first').returncode, 0)
+
     def test_actual_tracked_config_refused(self):
         subprocess.run(['git','init',str(self.repo)],env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True)
         self.config().parent.mkdir();self.config().write_text('team=true\n')

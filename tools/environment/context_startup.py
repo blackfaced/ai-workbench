@@ -11,7 +11,7 @@ import sys
 from context_evidence import match_prompt_input
 import context_declaration
 import context_io
-from context_release import ENTRY_ENV, LAUNCHER_FORMAT, read_release, release_command
+from context_release import ENTRY_ENV, read_release, release_command
 from project_context import CLIENTS, global_trust_path, instruction_text, trust_statuses
 
 RECEIPTS = ('botmux-startup.json', 'cli-startup.json', 'native-worktree-startup.json')
@@ -140,27 +140,10 @@ def installer_status(path, expected):
         return {'status': 'CURRENT', 'expected': expected, 'actual': actual}, [str(path)]
     if not actual:
         raise RuntimeError('registered installer missing: ' + str(path))
-    # The stable entry changes on install/rollback. Authenticate it against
-    # its installation ledger and immutable payload, never execute an unknown
-    # replacement merely to discover whether it is a valid installer.
-    import install_project_context as install
+    # Authenticate a changed entry through the managed release reader before
+    # executing any replacement.
     base = Path.home() / '.local/share/setup-aiwb-tools/releases'
-    ledger = read_json(base / 'installation.json')
-    if ledger.get('launcher') == LAUNCHER_FORMAT:
-        return active_installer(base, path, expected, actual)
-    version = ledger.get('active')
-    if (ledger.get('entry') != str(path) or actual != ledger.get('entry_sha256')
-            or not isinstance(version, str) or not version
-            or Path(version).name != version or version in ['.', '..']):
-        raise RuntimeError('registered installer is not a verified managed release: ' + str(path))
-    root = base / version
-    manifest = install.verify(root)
-    if manifest != ledger.get('versions', {}).get(version):
-        raise RuntimeError('installer release differs from installation ledger')
-    launcher = install.launch_text(root, manifest['python'], digest(root / 'release.json'))
-    if hashlib.sha256(launcher.encode()).hexdigest() != actual:
-        raise RuntimeError('registered installer launcher differs from managed release')
-    return {'status': 'UPGRADED', 'version': version, 'expected': expected, 'actual': actual}, [str(path)]
+    return active_installer(base, path, expected, actual)
 
 
 def run(command, cwd, *, environment=None):

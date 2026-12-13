@@ -18,6 +18,21 @@ Activate one canonical package through the target client's verified project disc
 
 Existing user-global installations stay unchanged until a separately authorized migration has verified project discovery and protected user edits. The [environment tool](../tools/environment/README.md#skill-installation-scope) still supports legacy profile-selected installs; this policy does not change its executable defaults or retire its recovery support.
 
+### Preview and check a fixed project package
+
+Use the environment tool from a Git checkout of AIWB. Choose a full commit SHA from that checkout and the exact target project's Git root. The example uses the `home-mac` Profile as the source of shared file mappings for `setup-aiwb`, `deliver-spec` and its companions. The Profile name here selects mappings on any host.
+
+```sh
+python3 "$aiwb_checkout/tools/environment/env.py" plan --project "$project_root" \
+  --revision "$aiwb_revision" --profile home-mac --only setup-aiwb --only deliver-spec
+python3 "$aiwb_checkout/tools/environment/env.py" check --project "$project_root" \
+  --revision "$aiwb_revision" --profile home-mac --only setup-aiwb --only deliver-spec
+```
+
+1. A `PREVIEW` lists the package targets under the project's `.agents/skills` directory, the fixed source-to-target file mappings, the `install_with` companions and any reference-only dependencies. A target marked `missing` still needs preparation. Resolve source, resource and same-name conflicts before placing files.
+2. With project write authority, prepare each package in staging. For each destination in `files`, read its source at the pinned revision using `git --no-replace-objects -C "$aiwb_checkout" show "${aiwb_revision}:<source-path>"` and place the bytes at the mapped relative destination. If the preview reports a separate `frontmatter`, use the split format from that revision. Keep the source license in the project's third-party notices or beside the package directory. Place the complete package in the specified project slot after rechecking ownership. For the passive setup dependency, use its [pinned Git tree procedure](setup-aiwb/references/matt-project-baseline.md). Reference-only dependencies are verified at their fixed project location and remain outside the activation selection.
+3. Run the matching `check` after preparation. `VERIFIED` covers package files and pinned dependency trees for this checkout. An existing byte match permits verification only. Updates and rollback remain the responsibility of the current installation owner. Use a new client session to verify discovery, and a representative task to verify behavior. In a new worktree, verify the worktree's own project entries.
+
 ## Index
 
 - [单 Issue 轻量试用](../workflows/single-issue-trial.md) — 装好后做一个小 Issue，复用项目流程并区分试用与验收。
