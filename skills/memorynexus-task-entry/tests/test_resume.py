@@ -109,6 +109,10 @@ class ResumeTest(unittest.TestCase):
         binary = self.root / 'fixture-cli'
         binary.write_text('#!/bin/sh\nexit 1\n')
         binary.chmod(0o700)
+        # The runner's interpreter may be group-writable. Own the fixture pin.
+        self.python = bin_dir / 'fixture-python'
+        self.python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        self.python.chmod(0o700)
         for label, task_id in (('A', A), ('B', B)):
             memory_root = self.root / f'task-root-{label}'
             memory_root.mkdir(mode=0o700)
@@ -119,7 +123,7 @@ class ResumeTest(unittest.TestCase):
             state.mkdir(mode=0o700)
             bind = write_json(self.home / f'{label}.binding.json',
                               {'schema_version': 1, 'task_id': task_id,
-                               'python': str(Path(sys.executable).resolve()), 'package': str(self.package),
+                               'python': str(self.python), 'package': str(self.package),
                                'package_sha256': digest, 'timeout_seconds': 5,
                                'config': str(config), 'task_root': str(memory_root),
                                'binary': str(binary), 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
@@ -222,6 +226,12 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual([call['request'] for call in self.calls('A')], [{'limit': 20}, {'limit': 20}])
         self.assertEqual([call['request'] for call in self.calls('B')], [{'limit': 20}])
 
+
+    def test_group_writable_python_pin_is_rejected_before_read(self):
+        self.python.chmod(0o775)
+        result = self.invoke('--name', 'Task A', code=2)
+        self.assertEqual(result['history']['code'], 'invalid_python_pin')
+        self.assertEqual(self.calls('A'), [])
 
     def test_same_name_requires_a_choice_before_loading_any_binding(self):
         result = self.invoke('--name', 'Both')
