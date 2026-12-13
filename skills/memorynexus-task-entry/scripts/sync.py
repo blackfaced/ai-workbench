@@ -1,68 +1,14 @@
 #!/usr/bin/env python3
 """Resolve one registered task and paired device, then run one pinned refresh."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
-import stat
 import subprocess
-import uuid
 
+from binding_runtime import (BindingError as SyncError, bound_reader, canonical_id,
+                             check, checked_path, file_digest)
 from lookup import lookup, normalized
-
-
-class SyncError(Exception):
-    pass
-
-
-def check(condition, code):
-    if not condition:
-        raise SyncError(code)
-
-
-def canonical_id(value):
-    check(type(value) is str and str(uuid.UUID(value)) == value, 'invalid_identity')
-    return value
-
-
-def private_binding(path):
-    path = Path(path)
-    check(path.is_absolute() and path.resolve() == path, 'invalid_binding')
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(path, flags), 'rb') as stream:
-        info = os.fstat(stream.fileno())
-        check(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-              and not info.st_mode & 0o077, 'invalid_binding')
-        raw = stream.read(32769)
-    check(len(raw) <= 32768, 'invalid_binding')
-    return json.loads(raw)
-
-
-def checked_path(value, code):
-    path = Path(value)
-    check(path.is_absolute() and path.resolve(strict=True) == path, code)
-    info = path.lstat()
-    check(info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022, code)
-    return path
-
-
-def file_digest(path, limit, code):
-    check(path.is_file() and path.stat().st_size <= limit, code)
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def package_digest(package):
-    code = 'invalid_package_pin'
-    check(package.is_dir(), code)
-    inventory = []
-    for entry in sorted(package.rglob('*')):
-        checked_path(entry, code)
-        if not entry.is_dir():
-            inventory.append({'path': entry.relative_to(package).as_posix(),
-                              'sha256': file_digest(entry, 8 * 1024 * 1024, code)})
-    raw = json.dumps(inventory, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 def endpoint(ref):
@@ -86,16 +32,10 @@ def call(argv, timeout, code, *, accepted=(0,), data=None):
 
 
 def runtime(task):
-    binding = private_binding(task['binding'])
-    check(binding['schema_version'] == 1 and binding['task_id'] == task['task_id'],
-          'binding_task_mismatch')
-    package = checked_path(binding['package'], 'invalid_package_pin')
-    check(package_digest(package) == binding['package_sha256'], 'invalid_package_pin')
-    check((package / 'refresh_peer.py').is_file(), 'refresh_unsupported')
-    python = str(checked_path(binding['python'], 'invalid_python_pin'))
-    read = [python, '-I', '-S', '-B', str(package / 'daily.py'), 'read',
-            '--binding', task['binding']]
-    return read, [python, '-I', '-S', '-B', str(package / 'refresh_peer.py')], binding['binary']
+    binding, read = bound_reader(task)
+    peer = Path(binding['package']) / 'refresh_peer.py'
+    check(peer.is_file(), 'refresh_unsupported')
+    return read, [*read[:4], str(peer)], binding['binary']
 
 
 def bound_progress(read, task_id, binary=None):
