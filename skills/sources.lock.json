@@ -139,6 +139,7 @@
       "source_path": "skills/engineering/setup-matt-pocock-skills",
       "revision": "abeeaf95660ba9e8b7c753eb38f441ca707a8823",
       "tree_digest": "b644b684781fd5baae57f6be000a180a4d4448d7",
+      "license": "MIT",
       "verified": false,
       "clients": [],
       "note": "setup-aiwb 的被动项目工程基线依赖；上游维护 tracker、triage 与采用 GLOSSARY.md 的 Domain Docs setup 正文和资源。项目所有者可直接准备固定包或使用可选管理器，在目标仓库 `.agents/skills/setup-matt-pocock-skills/` 用随 Skill 分发的只读脚本核对固定 Git tree，无需管理器登记。缺失或不匹配时阻断基线 setup，不回退用户全局同名副本。AIWB 不内置或维护上游正文。"
@@ -164,7 +165,7 @@
       "revision": "in-repo",
       "verified": false,
       "clients": [],
-      "note": "已退役；deliver-spec 为唯一第一方交付入口。当前 Profile 不登记旧名，默认及定向安装均不再分发；本仓仅保留历史文档链接。客户端刷新及旧副本清理由独立授权操作处理，不由此登记证明。"
+      "note": "已退役；deliver-spec 为唯一第一方交付入口。当前 Profile 不登记旧名，默认及定向安装均不再分发；本仓保留历史文档链接，移除可调用元数据。客户端刷新及旧副本清理由独立授权操作处理，不由此登记证明。"
     },
     {
       "name": "setup-aiwb",
