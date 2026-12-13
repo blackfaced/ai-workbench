@@ -8,19 +8,23 @@ From the chosen, reviewed AIWB source revision:
 
 ```sh
 python3.11 tools/environment/install_project_context.py install --version <immutable-version>
-python3.11 tools/environment/install_project_context.py check --version <immutable-version>
+python3.11 tools/environment/install_project_context.py check
 ```
 
-The fixed entry is `~/.local/bin/setup-aiwb-context`. Releases and the installation ledger live in `~/.local/share/setup-aiwb-tools/releases/`. The entry resolves the ledger's active release and verifies its manifest and payload. The installer checks the proposed release before activating it. After migration to the fixed entry, ordinary upgrades and rollbacks update the ledger without rewriting the entry. The source commit, dirty flag and payload hashes identify each release.
+The fixed entry is `~/.local/bin/setup-aiwb-context`. Releases and the installation ledger live in `~/.local/share/setup-aiwb-tools/releases/`. The installer verifies the proposed release before activating it. The fixed entry verifies the selected release at startup. The CLI and its Git worktree preparation share the release selected when the CLI started, even if an upgrade activates another release in the meantime.
 
-For an upgrade use a new immutable version. To select a retained version:
+`check` verifies the executable entry and reports the active `version`, manifest `release_sha256`, available `startup_modes` and registered `previous` rollback candidate, if any. Add `--version <expected-version>` to make a different active version fail the check. The source commit, dirty flag and payload hashes identify each release.
+
+Use a new immutable version for an upgrade. Repeating an install of the active version with the same payload keeps the previous rollback candidate. To select a retained version, pass its name explicitly.
 
 ```sh
 python3.11 tools/environment/install_project_context.py rollback --version <retained-version>
 python3.11 tools/environment/install_project_context.py check --version <retained-version>
 ```
 
-An edited launcher, manifest or payload is refused. `check` also requires the stable entry to exist, be executable and successfully run `--help` with its pinned interpreter. Old releases are not deleted. This rolls back the tool entry, not applied project configuration, external software or model sessions. The installer is also retained inside each release.
+An edited launcher, manifest or payload is refused. After a process interruption, run `check` to identify the release that can start, then repeat the interrupted install or select a retained release. An interrupted first install can leave a verified release prepared with no executable entry. During migration from the old version-pinned launcher, `check` follows the launcher actually installed. Later upgrades and rollbacks switch the ledger atomically, keeping the launcher file in place.
+
+Existing version-pinned launchers and retained release manifests remain usable for migration and rollback. The fixed launcher exposes only the entry points present in its selected release. Keep version-pinned launcher recognition while an installation still uses that launcher or needs to migrate from it. Keep retained releases and the installer inside them for as long as they serve as rollback candidates. Tool rollback selects a release. Project settings have their own [snapshot restore](#worktrees-exclusions-and-restore). The owner handles external installer side effects and model sessions separately.
 
 ## Project-owned rules
 
