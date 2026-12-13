@@ -47,6 +47,24 @@ if '--worktree' in sys.argv:
         self.assertEqual(r.returncode,0,r.stderr);receipt=json.loads((self.wt/'.ai-workbench/project-context/native-worktree-startup.json').read_text());self.assertTrue(all(receipt['checks']['desktop'].values()))
         env['CODEX_SOURCE_TREE_PATH']=str(self.root);r=subprocess.run([sys.executable,str(TOOLS/'native_worktree.py'),'--registry',str(self.registry),'--desktop'],cwd=self.wt,env=env,capture_output=True,text=True);self.assertEqual(r.returncode,78)
 
+    def test_desktop_refuses_read_only_receipt_before_provisioning(self):
+        destination = self.wt/'.ai-workbench/project-context'
+        destination.mkdir(parents=True)
+        destination.chmod(0o500)
+        try:
+            env = dict(self.env, CODEX_SOURCE_TREE_PATH=str(self.repo), CODEX_WORKTREE_PATH=str(self.wt))
+            result = subprocess.run(
+                [sys.executable, str(TOOLS/'native_worktree.py'), '--registry', str(self.registry), '--desktop'],
+                cwd=self.wt, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 78, result.stdout + result.stderr)
+            self.assertFalse((self.wt/'.codex/config.toml').exists())
+            self.assertFalse((self.repo/'.codex/config.toml').exists())
+            self.assertFalse((self.home/'.codex/config.toml').exists())
+            self.assertFalse((destination/'native-worktree-startup.json').exists())
+        finally:
+            destination.chmod(0o700)
+
     def test_fixed_entry_startup_after_upgrade_and_rollback(self):
         first = self.managed_installer_upgrade()
         entry = self.installer.read_bytes()

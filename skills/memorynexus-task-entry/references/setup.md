@@ -40,7 +40,8 @@ AIWB 只接线，Lens 规则仍由 MemoryNexus 维护。可选规则依赖的仓
 默认文件为 `~/.local/share/memorynexus/task-index.json`；目录0700、文件0600。
 以 [字段样例](task-index.example.json) 为模板，替换为已存在的真实 task ID 和 binding 绝对路径；样例本身不可用作任务绑定。
 核对 binding.task_id 和原 task config 一致后再登记；owner 必须明确授权登记该任务。
-目录只保存名称、别名、用途与绑定指针，不保存任务正文、聊天、凭据或第二份记忆。
+项目接班使用的目录项须登记对应 Issue 的 GitHub `issue_url`。从项目原有定义或 owner 已核实的任务关联取得 URL。只按名称读取的既有目录项可省略该字段。
+目录保存任务定位、绑定和 Issue 指针。任务正文、聊天及凭据留在原位置。
 允许不同 task ID 使用同名/别名，查找会返回选择列表；同一 task ID 重复登记报错。
 名称按 Unicode NFKC、大小写与空白规范化后精确匹配，不做模糊语义搜索或扫描其他目录。
 未知任务不自动新建；读取失败不更换账本。没有已加载任务的“记”先问目标任务。

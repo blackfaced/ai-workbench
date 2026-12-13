@@ -8,7 +8,8 @@
         "主题研究"
       ],
       "description": "个人研究；示例字段，登记前替换",
-      "binding": "/absolute/private/task-bindings/example.json"
+      "binding": "/absolute/private/task-bindings/example.json",
+      "issue_url": "https://github.com/example/service-a/issues/42"
     }
   ]
 }

@@ -7,6 +7,7 @@ from pathlib import Path
 import stat
 import subprocess
 import tempfile
+import unicodedata
 import fcntl
 
 GIT_CHECKOUT_ENV = {'GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'}
@@ -21,7 +22,7 @@ def git_checkout(root, *args, **options):
     return subprocess.run(['git', '-C', str(root), *args], env=checkout_environment(), timeout=20, **options)
 
 
-def guard(path):
+def guard(path, *, writable=True):
     """Refuse symlinks at every ancestor and foreign/non-regular targets."""
     p = Path(os.path.abspath(path))
     for q in [p] + list(p.parents):
@@ -33,19 +34,85 @@ def guard(path):
                 raise RuntimeError('non-regular target refused: %s' % q)
             if q == p and st.st_uid != os.getuid():
                 raise RuntimeError('foreign-owned target refused: %s' % q)
-    if p.exists() and (not os.access(p, os.W_OK) or not p.stat().st_mode & 0o222):
+    if writable and p.exists() and (not os.access(p, os.W_OK) or not p.stat().st_mode & 0o222):
         raise RuntimeError('read-only target refused: %s' % p)
     return str(p)
 
 
-def fingerprint(path):
-    guard(path)
+def fingerprint(path, *, writable=True):
+    guard(path, writable=writable)
     p = Path(path)
     if not p.exists():
         return None
     if not p.is_file():
         raise RuntimeError('target is not a regular file: %s' % path)
     return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def guard_write(path, *, directory=False):
+    """Check the target and the directory that must allow create/replace."""
+    path = guard(path)
+    target = Path(path)
+    if target.exists() and target.is_dir() != directory:
+        raise RuntimeError('unexpected write target type: %s' % path)
+    parent = target if directory and target.is_dir() else target.parent
+    guard(parent)
+    while not parent.exists():
+        parent = parent.parent
+    if (not parent.is_dir() or not parent.stat().st_mode & 0o222
+            or not os.access(parent, os.W_OK | os.X_OK)):
+        raise RuntimeError('target parent is not a writable directory: %s' % parent)
+    return path
+
+
+def case_sensitive_lookup(parent):
+    while not parent.exists():
+        parent = parent.parent
+    try:
+        with os.scandir(parent) as entries:
+            sample = next((entry for entry in entries
+                           if entry.name.isascii() and entry.name.swapcase() != entry.name), None)
+            if sample is None:
+                return False
+            original = (parent / sample.name).lstat()
+            try:
+                alternate = (parent / sample.name.swapcase()).lstat()
+            except FileNotFoundError:
+                return os.path.samestat(original, (parent / sample.name).lstat())
+            return not os.path.samestat(original, alternate)
+    except OSError:
+        return False
+
+
+def names_may_alias(parent, left, right):
+    left_nfc, right_nfc = (unicodedata.normalize('NFC', name) for name in (left, right))
+    if unicodedata.normalize('NFC', left_nfc.casefold()) != unicodedata.normalize('NFC', right_nfc.casefold()):
+        return False
+    if any(path.is_symlink() for path in (*reversed(parent.parents), parent)):
+        return True
+    observations = []
+    for name in (left, right):
+        try:
+            observations.append((parent / name).lstat())
+        except FileNotFoundError:
+            observations.append(None)
+        except OSError:
+            return True
+    if any(observations):
+        return all(observations) and os.path.samestat(*observations)
+    if left_nfc == right_nfc:
+        return True  # Fresh Unicode normalization variants have no portable read-only probe.
+    return not case_sensitive_lookup(parent)
+
+
+def write_claims_overlap(first, second):
+    """Compare exact paths, aliases and ancestor slots without creating probes."""
+    parent = Path(first.anchor)
+    for left, right in zip(first.parts[1:], second.parts[1:]):
+        if left != right and not names_may_alias(parent, left, right):
+            return False
+        parent = parent / left
+    return True
 
 
 @contextlib.contextmanager
@@ -83,10 +150,9 @@ def atomic_write(path, data, expected=_UNSET, *, mode=None):
     No portable filesystem API provides CAS against non-cooperating editors. The
     check narrows, but cannot eliminate, the final check/rename race; report it.
     """
-    path = guard(path)
+    path = guard_write(path)
     old = fingerprint(path) if expected is _UNSET else expected
     parent = os.path.dirname(path)
-    guard(parent)
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix='.aiwb-context-', dir=parent)
     try:

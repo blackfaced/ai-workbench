@@ -15,7 +15,7 @@ def normalized(value):
     return ' '.join(unicodedata.normalize('NFKC', value).casefold().split())
 
 
-def lookup(path, name=None, *, include_relay=False):
+def lookup(path, name=None, *, include_relay=False, include_project=False):
     if not path.is_absolute() or '..' in path.parts:
         raise ValueError('invalid_index')
     info = path.lstat()
@@ -55,6 +55,8 @@ def lookup(path, name=None, *, include_relay=False):
                      'description': detail, 'binding': str(binding)}
             if include_relay and 'relay' in item:
                 match['relay'] = item['relay']
+            if include_project and 'issue_url' in item:
+                match['issue_url'] = item['issue_url']
             matches.append(match)
     if target is None:
         return {'schema_version': 1, 'status': 'listed',
