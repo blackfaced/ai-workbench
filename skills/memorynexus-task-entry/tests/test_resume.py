@@ -1,0 +1,354 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/resume.py'
+A = '10000000-0000-4000-8000-000000000001'
+B = '20000000-0000-4000-8000-000000000001'
+ASSERTION = 'The current candidate produces the required artifact'
+HELPER = """
+import json, sys
+from pathlib import Path
+assert sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
+assert sys.argv[1:3] == ['read', '--binding']
+binding = Path(sys.argv[3])
+prefix = binding.with_suffix('')
+if len(sys.argv) == 6:
+    assert sys.argv[4] == '--request'
+    private = Path(sys.argv[5])
+    assert private.stat().st_mode & 0o777 == 0o600
+    assert private.parent.stat().st_mode & 0o777 == 0o700
+    req = json.loads(private.read_bytes())
+    assert set(req) == {'record_ids'}
+    assert 0 < len(req['record_ids']) <= 20
+    reply = prefix.with_suffix('.exact.json').read_bytes()
+else:
+    assert len(sys.argv) == 4
+    req = {'limit': 20}
+    reply = prefix.with_suffix('.read.json').read_bytes()
+with prefix.with_suffix('.calls').open('a') as log:
+    log.write(json.dumps({'request': req, 'stdout_bytes': len(reply)}) + '\\n')
+sys.stdout.buffer.write(reply)
+sys.exit({'ok': 0, 'incomplete': 3, 'history_not_loaded': 2}[json.loads(reply)['status']])
+"""
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False) + '\n', encoding='utf-8')
+    path.chmod(0o600)
+    return path
+
+
+def row(text, number, *, kind='instruction', trust='owner_confirmed', state='current'):
+    record_id = str(uuid.UUID(int=number))
+    return {'id': record_id, 'revision': number, 'kind': kind, 'trust': trust, 'state': state,
+            'run_id': str(uuid.UUID(int=999)), 'occurred_at': '2026-01-01T00:00:00Z',
+            'client': 'codex', 'source_ids': [], 'text': text,
+            'evidence_refs': [{'path': f'reports/{record_id}.json'}]}
+
+
+def daily_reply(task_id, entries, *, candidates=(), pending=(), omitted=0, revision=100):
+    result = {'display_name': 'Example task', 'entries': entries, 'candidates': list(candidates),
+              'candidate_count': len(candidates), 'omitted_count': omitted, 'truncated': omitted > 0}
+    if pending:
+        result.update(pending_corrections=list(pending), pending_correction_count=len(pending))
+    response = {'schema_version': 1, 'status': 'incomplete' if omitted else 'ok',
+                'context': {'schema_version': 1, 'status': 'ok', 'task_id': task_id,
+                            'revision': revision, 'result': result}}
+    if pending:
+        response['correction_notice'] = 'Two branches await the owner'
+    return response
+
+
+class ResumeTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home = self.root / 'home'
+        self.home.mkdir(mode=0o700)
+        self.env = {'HOME': str(self.home), 'PATH': os.environ['PATH'],
+                    'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
+        git = shutil.which('git')
+        self.assertIsNotNone(git)
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        self.git_log = self.root / 'git.calls'
+        shim = bin_dir / 'git'
+        shim.write_text(
+            '#!/bin/sh\n'
+            f'exec {shlex.quote(sys.executable)} -B -c '
+            + shlex.quote(
+                "import json, subprocess, sys; "
+                "p = subprocess.run(sys.argv[1:], capture_output=True); "
+                "open(" + repr(str(self.git_log)) + ", 'a').write(json.dumps({"
+                "'argv': sys.argv[2:], 'stdout_bytes': len(p.stdout)}) + chr(10)); "
+                "sys.stdout.buffer.write(p.stdout); sys.stderr.buffer.write(p.stderr); sys.exit(p.returncode)"
+            )
+            + ' ' + shlex.quote(git) + ' "$@"\n'
+        )
+        shim.chmod(0o700)
+        self.env['PATH'] = str(bin_dir) + os.pathsep + self.env['PATH']
+        self.index = self.home / '.local/share/memorynexus/task-index.json'
+        self.index.parent.mkdir(parents=True, mode=0o700)
+        self.package = self.root / 'package'
+        self.package.mkdir()
+        (self.package / 'daily.py').write_text(HELPER)
+        inventory = [{'path': 'daily.py', 'sha256': hashlib.sha256(HELPER.encode()).hexdigest()}]
+        digest = hashlib.sha256(json.dumps(inventory, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        tasks = []
+        binary = self.root / 'fixture-cli'
+        binary.write_text('#!/bin/sh\nexit 1\n')
+        binary.chmod(0o700)
+        for label, task_id in (('A', A), ('B', B)):
+            memory_root = self.root / f'task-root-{label}'
+            memory_root.mkdir(mode=0o700)
+            config = write_json(memory_root / '.memorynexus.json', {
+                'schema_version': 1, 'task_id': task_id, 'ledger_env': 'MEMORYNEXUS_TASK_LEDGER'})
+            ledger = write_json(self.home / f'{label}.ledger.fixture', {'task_id': task_id})
+            state = self.root / f'state-{label}'
+            state.mkdir(mode=0o700)
+            bind = write_json(self.home / f'{label}.binding.json',
+                              {'schema_version': 1, 'task_id': task_id,
+                               'python': str(Path(sys.executable).resolve()), 'package': str(self.package),
+                               'package_sha256': digest, 'timeout_seconds': 5,
+                               'config': str(config), 'task_root': str(memory_root),
+                               'binary': str(binary), 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+                               'ledger': str(ledger), 'state_root': str(state), 'client': 'codex', 'copies': []})
+            tasks.append({'task_id': task_id, 'name': f'Task {label}', 'aliases': ['Both'],
+                          'description': f'Project {label}', 'binding': str(bind)})
+            write_json(bind.with_suffix('').with_suffix('.read.json'), daily_reply(
+                task_id, [row(f'Current decision {label}', 1),
+                          row('OLD REPORT: all checks passed', 2, kind='execution')]))
+        write_json(self.index, {'schema_version': 1, 'tasks': tasks})
+
+    def git(self, path, *args):
+        return subprocess.check_output(['git', '-C', str(path), *args], env=self.env,
+                                       stderr=subprocess.PIPE, text=True).strip()
+
+    def project(self, label):
+        repo = self.root / f'repo-{label}'
+        repo.mkdir()
+        self.git(repo, 'init', '-q')
+        self.git(repo, 'remote', 'add', 'origin', f'https://github.com/example/service-{label.lower()}.git')
+        (repo / 'artifact.txt').write_text(f'{label} artifact')
+        self.git(repo, 'add', 'artifact.txt')
+        self.commit(repo, 'Initial candidate')
+        issue_url = f'https://github.com/example/service-{label.lower()}/issues/42'
+        issue = {'html_url': issue_url, 'number': 42, 'title': f'Goal {label}', 'state': 'open',
+                 'body': f'Produce artifact {label}.\n\n- [x] {ASSERTION}'}
+        return repo, write_json(self.home / f'{label}.issue.json', issue)
+
+    def commit(self, repo, message):
+        self.git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+                 'commit', '-qm', message)
+        return self.git(repo, 'rev-parse', 'HEAD')
+
+    def args(self, label, repo, issue):
+        return ('--name', f'Task {label}', '--task-id', A if label == 'A' else B,
+                '--project', str(repo), '--issue', str(issue))
+
+    def checks(self, repo, issue_path, *, task_id=A, status='pass', candidate=None):
+        issue = json.loads(issue_path.read_bytes())
+        return write_json(self.home / 'checks.json', {
+            'schema_version': 1, 'task_id': task_id, 'issue_url': issue['html_url'],
+            'issue_title': issue['title'],
+            'issue_body_sha256': hashlib.sha256(issue['body'].encode()).hexdigest(),
+            'candidate': candidate or self.git(repo, 'rev-parse', 'HEAD'),
+            'checks': [{'id': hashlib.sha256(ASSERTION.encode()).hexdigest(),
+                        'status': status, 'evidence_refs': ['reports/actual-check.json']}],
+        })
+
+    def invoke(self, *args, cwd=None, code=0):
+        process = subprocess.run([sys.executable, '-B', str(SCRIPT), *args],
+                                 cwd=cwd or self.root, env=self.env, capture_output=True)
+        self.assertEqual(process.returncode, code, process.stderr.decode() + process.stdout.decode())
+        return json.loads(process.stdout)
+
+    def response(self, label, value, *, exact=False):
+        return write_json(self.home / f'{label}.{"exact" if exact else "read"}.json', value)
+
+    def calls(self, label):
+        path = self.home / f'{label}.calls'
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_project_restore_after_switch_and_restart_reads_only_selected_current_context(self):
+        repo_a, issue_a = self.project('A')
+        repo_b, issue_b = self.project('B')
+        self.git_log.unlink()
+        def private_inputs():
+            return {path: path.read_bytes() for path in self.home.rglob('*')
+                    if path.is_file() and path.suffix != '.calls'}
+        before = private_inputs()
+        a = self.invoke(*self.args('A', repo_a, issue_a))
+        b = self.invoke(*self.args('B', repo_b, issue_b))
+        resumed = self.invoke(*self.args('A', repo_a, issue_a), cwd=repo_b)
+        calls = [json.loads(line) for line in self.git_log.read_text().splitlines()]
+        self.assertEqual(len(calls), 15)
+        self.assertEqual(private_inputs(), before)
+        self.assertTrue(all(not list((self.root / f'state-{label}').iterdir()) for label in ('A', 'B')))
+        if os.environ.get('AIWB_REPORT_RESUME_SIZES') == '1':
+            print(json.dumps({
+                'case': 'A, B, new process A', 'index_bytes_per_resume': self.index.stat().st_size,
+                'resume_A_binding_bytes': (self.home / 'A.binding.json').stat().st_size,
+                'resume_A_issue_bytes': issue_a.stat().st_size,
+                'resume_A_git_reads': len(calls[-5:]),
+                'resume_A_git_stdout_bytes': sum(item['stdout_bytes'] for item in calls[-5:]),
+                'resume_A_daily_reads': self.calls('A')[-1:],
+                'resume_A_rows': len(resumed['history']['context']['result']['entries']),
+            }))
+        self.assertEqual(a, resumed)
+        self.assertEqual(resumed['task']['task_id'], A)
+        self.assertEqual(resumed['goal']['title'], 'Goal A')
+        self.assertEqual(resumed['decisions'][0]['text'], 'Current decision A')
+        self.assertTrue(resumed['decisions'][0]['evidence_refs'])
+        self.assertEqual(resumed['candidate'], {'commit': self.git(repo_a, 'rev-parse', 'HEAD'), 'clean': True})
+        self.assertEqual(resumed['verified'], [])
+        self.assertEqual(resumed['unresolved'][0]['assertion'], ASSERTION)
+        self.assertEqual(resumed['unresolved'][0]['status'], 'pending')
+        self.assertEqual(b['task']['task_id'], B)
+        self.assertNotIn('Current decision B', json.dumps(resumed))
+        self.assertNotIn('authorization', resumed)
+        self.assertEqual([call['request'] for call in self.calls('A')], [{'limit': 20}, {'limit': 20}])
+        self.assertEqual([call['request'] for call in self.calls('B')], [{'limit': 20}])
+
+
+    def test_same_name_requires_a_choice_before_loading_any_binding(self):
+        result = self.invoke('--name', 'Both')
+        self.assertEqual(result['status'], 'choose')
+        self.assertEqual([item['task_id'] for item in result['matches']], [A, B])
+        self.assertTrue(all(set(item) == {'task_id', 'name', 'description'} for item in result['matches']))
+        self.assertEqual(self.calls('A') + self.calls('B'), [])
+        selected = self.invoke('--name', 'Both', '--task-id', B)
+        self.assertEqual(selected['task']['task_id'], B)
+        self.assertEqual(self.calls('A'), [])
+
+    def test_foreign_project_and_foreign_runtime_task_never_supply_history(self):
+        repo, _ = self.project('A')
+        _, foreign = self.project('B')
+        wrong_project = self.invoke(*self.args('A', repo, foreign), code=2)
+        self.assertEqual(wrong_project['code'], 'issue_repository_mismatch')
+        self.assertEqual(self.calls('A') + self.calls('B'), [])
+        self.response('A', daily_reply(B, [row('Foreign body', 7)]))
+        wrong_task = self.invoke('--name', 'Task A', code=2)
+        self.assertEqual(wrong_task['history']['code'], 'context_task_mismatch')
+        self.assertNotIn('Foreign body', json.dumps(wrong_task))
+
+    def test_bounded_read_keeps_corrections_and_withdrawals_distinct(self):
+        current = row('Corrected decision', 3)
+        current['supersedes_id'] = str(uuid.UUID(int=2))
+        competing = row('Decision still disputed', 4)
+        corrections = [row(f'Proposal {number}', number, state='pending_confirmation')
+                       for number in (5, 6)]
+        for number, item in enumerate(corrections, 30):
+            item.update(supersedes_id=competing['id'], origin_device=str(uuid.UUID(int=number)))
+        self.response('A', daily_reply(A, [current, competing], pending=corrections, omitted=1))
+        tombstone = row('must never be available', 1, state='retracted')
+        del tombstone['text'], tombstone['evidence_refs']
+        self.response('A', daily_reply(A, [tombstone]), exact=True)
+        result = self.invoke('--name', 'Task A', '--record-id', tombstone['id'], code=3)
+        self.assertEqual([item['text'] for item in result['decisions']], ['Corrected decision'])
+        context = result['history']['context']['result']
+        self.assertEqual(context['omitted_count'], 1)
+        self.assertEqual(context['pending_corrections'], corrections)
+        recovered = result['supplement']['context']['result']['entries'][0]
+        self.assertEqual(recovered['state'], 'retracted')
+        self.assertNotIn('text', recovered)
+        self.assertEqual([item['request'] for item in self.calls('A')],
+                         [{'limit': 20}, {'record_ids': [tombstone['id']]}])
+        if os.environ.get('AIWB_REPORT_RESUME_SIZES') == '1':
+            print(json.dumps({'case': 'bounded current plus exact record', 'daily_reads': self.calls('A'),
+                              'visible_rows': 5, 'omitted_rows': context['omitted_count']}))
+
+    def test_racing_supplement_cannot_reuse_a_previous_revision(self):
+        old = row('Old current decision', 2)
+        self.response('A', daily_reply(A, [old], revision=7))
+        self.response('A', daily_reply(A, [], omitted=1, revision=8), exact=True)
+        resumed = self.invoke('--name', 'Task A', '--record-id', str(uuid.UUID(int=3)), code=3)
+        self.assertEqual(resumed['history']['code'], 'context_revision_changed')
+        self.assertNotIn('Old current decision', json.dumps(resumed))
+
+    def test_exact_read_cannot_return_an_unrequested_record(self):
+        unexpected = row('Unrequested record body', 9)
+        self.response('A', daily_reply(A, [unexpected]), exact=True)
+        result = self.invoke('--name', 'Task A', '--record-id', str(uuid.UUID(int=8)), code=3)
+        self.assertEqual(result['supplement']['code'], 'record_scope_mismatch')
+        self.assertNotIn('Unrequested record body', json.dumps(result))
+        self.assertEqual(result['decisions'][0]['text'], 'Current decision A')
+
+    def test_missing_runtime_allows_original_project_handoff(self):
+        repo, issue = self.project('A')
+        (self.package / 'daily.py').unlink()
+        result = self.invoke(*self.args('A', repo, issue), code=2)
+        self.assertEqual(result['status'], 'history_not_loaded')
+        self.assertEqual(result['goal']['title'], 'Goal A')
+        self.assertEqual(result['unresolved'][0]['status'], 'pending')
+        self.assertEqual(self.calls('A') + self.calls('B'), [])
+
+
+    def test_verified_current_pass_becomes_pending_when_candidate_changes(self):
+        repo, issue = self.project('A')
+        args = self.args('A', repo, issue)
+        checks = self.checks(repo, issue)
+        passed = self.invoke(*args, '--checks', str(checks))
+        self.assertEqual(passed['verified'][0]['evidence_refs'], ['reports/actual-check.json'])
+        self.assertEqual(passed['unresolved'], [])
+        (repo / 'artifact.txt').write_text('Changed artifact')
+        dirty = self.invoke(*args, '--checks', str(checks))
+        self.assertFalse(dirty['candidate']['clean'])
+        self.assertEqual(dirty['verified'], [])
+        self.git(repo, 'add', 'artifact.txt')
+        candidate = self.commit(repo, 'Change candidate')
+        stale = self.invoke(*args, '--checks', str(checks))
+        self.assertEqual(stale['candidate']['commit'], candidate)
+        self.assertEqual(stale['verified'], [])
+        self.assertEqual(stale['unresolved'][0]['reason'], 'candidate_changed')
+        self.assertEqual(stale['unresolved'][0]['evidence_refs'], [])
+
+    def test_latest_independent_fail_survives_an_older_execution_self_report(self):
+        repo, issue = self.project('A')
+        args = self.args('A', repo, issue)
+        checks = self.checks(repo, issue, status='fail')
+        result = self.invoke(*args, '--checks', str(checks))
+        self.assertEqual(result['verified'], [])
+        self.assertEqual(result['unresolved'][0]['status'], 'fail')
+        self.assertEqual(result['unresolved'][0]['evidence_refs'], ['reports/actual-check.json'])
+        self.assertIn('OLD REPORT: all checks passed', json.dumps(result['history']))
+
+    def test_issue_without_checklist_leaves_verification_open(self):
+        repo, issue = self.project('A')
+        data = json.loads(issue.read_bytes())
+        data['body'] = None
+        write_json(issue, data)
+        result = self.invoke(*self.args('A', repo, issue))
+        self.assertEqual(result['goal']['title'], 'Goal A')
+        self.assertEqual(result['verified'], [])
+        self.assertEqual(result['verification'], 'issue_criteria_missing')
+
+    def test_foreign_and_old_issue_evidence_cannot_verify_current_checks(self):
+        repo, issue = self.project('A')
+        args = self.args('A', repo, issue)
+        checks = self.checks(repo, issue, task_id=B)
+        foreign = self.invoke(*args, '--checks', str(checks))
+        self.assertEqual(foreign['unresolved'][0]['reason'], 'machine_scope_mismatch')
+        self.assertNotIn('reports/actual-check.json', json.dumps(foreign))
+        checks = self.checks(repo, issue)
+        current_issue = json.loads(issue.read_bytes())
+        current_issue['title'] += ' revised'
+        write_json(issue, current_issue)
+        stale = self.invoke(*args, '--checks', str(checks))
+        self.assertEqual(stale['unresolved'][0]['reason'], 'issue_contract_changed')
+        self.assertEqual(stale['verified'], [])
+
+
+if __name__ == '__main__':
+    unittest.main()

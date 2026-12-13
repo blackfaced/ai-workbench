@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""Read one explicitly selected task and optional current project observations."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+from binding_runtime import BindingError, bound_reader, canonical_id, check
+from lookup import lookup
+
+
+READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError)
+ISSUE_URL = r'https://github\.com/([\w.-]+/[\w.-]+)/issues/([1-9][0-9]*)'
+ORIGIN_URL = r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+/[\w.-]+)'
+CHECKBOX = re.compile(r'^ {0,3}[-+*] +\[[ xX]\] +(.+?)\s*$')
+GIT_COMMIT = r'[0-9a-f]{40}(?:[0-9a-f]{24})?'
+
+
+def envelope(value):
+    return isinstance(value, dict) and type(value.get('schema_version')) is int and value['schema_version'] == 1
+
+
+def run(argv, env, timeout):
+    return subprocess.run(argv, capture_output=True, stdin=subprocess.DEVNULL,
+                          env=env, timeout=timeout, check=False)
+
+
+def nonnegative(value):
+    return type(value) is int and value >= 0
+
+
+def context_rows(context):
+    result = context['result']
+    arrays = [result['entries'], result['candidates'], result.get('pending_corrections', [])]
+    check(all(isinstance(items, list) for items in arrays), 'invalid_read_response')
+    return [row for items in arrays for row in items]
+
+
+def read_daily(argv, timeout, task_id, record_ids=()):
+    env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+    if record_ids:
+        with tempfile.TemporaryDirectory(prefix='aiwb-memory-read-', dir=Path('/tmp').resolve()) as directory:
+            request = Path(directory).resolve() / 'request.json'
+            with os.fdopen(os.open(request, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as stream:
+                json.dump({'record_ids': record_ids}, stream)
+            proc = run([*argv, '--request', str(request)], env, timeout)
+    else:
+        proc = run(argv, env, timeout)
+    check(len(proc.stdout) <= 262144, 'invalid_read_response')
+    value = json.loads(proc.stdout)
+    check(envelope(value) and (proc.returncode, value['status']) in
+          ((0, 'ok'), (3, 'incomplete'), (2, 'history_not_loaded')), 'invalid_read_response')
+    if value['status'] == 'history_not_loaded':
+        check(isinstance(value.get('code'), str) and 'context' not in value, 'invalid_read_response')
+        return value
+    context = value['context']
+    check(envelope(context) and context.get('status') == 'ok' and
+          nonnegative(context.get('revision')), 'invalid_read_response')
+    check(context['task_id'] == task_id, 'context_task_mismatch')
+    result = context['result']
+    check(result.get('truncated') is (value['status'] == 'incomplete')
+          and nonnegative(result.get('omitted_count'))
+          and result['truncated'] == (result['omitted_count'] > 0)
+          and nonnegative(result.get('candidate_count'))
+          and nonnegative(result.get('pending_correction_count', 0))
+          and isinstance(result.get('display_name'), str), 'invalid_read_response')
+    rows = context_rows(context)
+    ids = {canonical_id(row['id']) for row in rows}
+    check(len(ids) == len(rows) <= 20, 'invalid_read_response')
+    check(not record_ids or (ids.issubset(record_ids) and
+          len(rows) + result['omitted_count'] == len(record_ids)), 'record_scope_mismatch')
+    check(all(type(row.get('revision')) is int and 0 < row['revision'] <= context['revision']
+              and isinstance(row.get('kind'), str) and isinstance(row.get('trust'), str)
+              and (row['state'] not in ('retracted', 'stale') or
+                   ('text' not in row and 'evidence_refs' not in row)) for row in rows) and
+          len(result['display_name']) + sum(len(row.get('text', '')) for row in rows) <= 12000,
+          'invalid_read_response')
+    return value
+
+
+def unavailable(exc):
+    code = str(exc) if isinstance(exc, BindingError) else 'history_unavailable'
+    return {'status': 'history_not_loaded', 'code': code}
+
+
+def read_history(task, record_ids):
+    try:
+        binding, argv = bound_reader(task)
+        timeout = binding['timeout_seconds']
+        check(type(timeout) is int and 1 <= timeout <= 300, 'invalid_binding')
+        timeout = 2 * timeout + 5
+        history = read_daily(argv, timeout, task['task_id'])
+    except (BindingError, subprocess.TimeoutExpired, *READ_ERRORS) as exc:
+        return unavailable(exc), None
+    if not record_ids or history['status'] == 'history_not_loaded':
+        return history, None
+
+    context = history['context']
+    seen = {row['id'] for row in context_rows(context)}
+    missing = [item for item in record_ids if item not in seen]
+    if not missing:
+        return history, None
+    try:
+        supplement = read_daily(argv, timeout, task['task_id'], missing)
+    except (BindingError, subprocess.TimeoutExpired, *READ_ERRORS) as exc:
+        supplement = unavailable(exc)
+    if (supplement['status'] != 'history_not_loaded' and
+            supplement['context']['revision'] != context['revision']):
+        return {'status': 'incomplete', 'code': 'context_revision_changed'}, None
+    return history, supplement
+
+
+def decisions(history, supplement):
+    context = history.get('context')
+    if not context:
+        return []
+    result = context['result']
+    pending = result.get('pending_corrections', [])
+    if result.get('pending_correction_count', 0) > len(pending):
+        # The omitted branches could concern any visible decision.
+        return []
+    entries = result['entries']
+    if supplement and 'context' in supplement:
+        supplemental = supplement['context']['result']['entries']
+        entries = [*entries, *supplemental]
+        pending = [*pending, *(row for row in supplemental if row['state'] == 'pending_confirmation')]
+    disputed = set()
+    for row in pending:
+        if 'supersedes_id' in row:
+            disputed.add(row['supersedes_id'])
+        disputed.update(row.get('supersedes_ids', []))
+    return [row for row in entries if row['id'] not in disputed and row['state'] == 'current'
+            and row['kind'] in ('instruction', 'lesson') and row['trust'] == 'owner_confirmed']
+
+
+def read_json(path, code):
+    check(path.is_absolute() and path.is_file(), code)
+    with path.open('rb') as stream:
+        raw = stream.read(262145)
+    check(len(raw) <= 262144, code)
+    result = json.loads(raw)
+    check(isinstance(result, dict), code)
+    return result
+
+
+def git(root, *args):
+    env = {key: val for key, val in os.environ.items() if not key.startswith('GIT_')}
+    proc = run(['git', '--no-optional-locks', '-C', str(root), '-c', 'core.fsmonitor=false', *args], env, 10)
+    check(proc.returncode == 0, 'git_unavailable')
+    return proc.stdout.decode('utf-8', 'surrogateescape').rstrip('\n')
+
+
+def observe_project(root, issue_path):
+    check(root.is_absolute() and root.resolve() == Path(git(root, 'rev-parse', '--show-toplevel')).resolve(),
+          'project_root_mismatch')
+    origins = git(root, 'config', '--local', '--get-all', 'remote.origin.url').splitlines()
+    origin = re.fullmatch(ORIGIN_URL, origins[0]) if len(origins) == 1 else None
+    check(origin is not None, 'project_origin_unavailable')
+    repository = origin.group(1).removesuffix('.git').lower()
+    issue = read_json(issue_path, 'invalid_issue')
+    url = re.fullmatch(ISSUE_URL, issue['html_url'])
+    body = issue['body']
+    check(url is not None and type(issue.get('number')) is int and int(url.group(2)) == issue['number']
+          and isinstance(issue.get('title'), str) and issue['title'].strip()
+          and issue.get('state') in ('open', 'closed')
+          and (body is None or isinstance(body, str)), 'invalid_issue')
+    check(url.group(1).lower() == repository, 'issue_repository_mismatch')
+    body = body or ''
+    project = {'repository': repository, 'issue_url': issue['html_url'], 'issue_number': issue['number'],
+               'issue_body_sha256': hashlib.sha256(body.encode()).hexdigest(), 'issue_state': issue['state']}
+    goal = {'title': issue['title'], 'body': body, 'source_ref': project['issue_url']}
+    return project, goal
+
+
+def criteria(body):
+    found = {}
+    fence = ''
+    for line in body.splitlines():
+        marker = re.match(r'^ {0,3}(`{3,}|~{3,})(.*)$', line)
+        if marker:
+            if not fence:
+                fence = marker[1]
+            elif marker[1].startswith(fence) and not marker[2].strip():
+                fence = ''
+        match = CHECKBOX.fullmatch(line) if not fence else None
+        if match and (assertion := match[1].strip()):
+            key = hashlib.sha256(assertion.encode()).hexdigest()
+            found[key] = {'id': key, 'assertion': assertion, 'status': 'pending', 'evidence_refs': []}
+    return list(found.values())
+
+
+def machine_checks(path, task, project, goal, candidate):
+    if not candidate['clean']:
+        return {}, 'candidate_unverified'
+    if path is None:
+        return {}, 'machine_evidence_missing'
+    try:
+        value = read_json(path, 'invalid_machine_evidence')
+        check(envelope(value), 'invalid_machine_evidence')
+        check(value['task_id'] == task['task_id'] and value['issue_url'] == project['issue_url'],
+              'machine_scope_mismatch')
+        check(value['issue_body_sha256'] == project['issue_body_sha256'] and
+              value['issue_title'] == goal['title'], 'issue_contract_changed')
+        check(value['candidate'] == candidate['commit'], 'candidate_changed')
+        rows = value['checks']
+        check(isinstance(rows, list) and len(rows) <= 1000, 'invalid_machine_evidence')
+        checks = {}
+        for row in rows:
+            key, status, refs = row['id'], row['status'], row['evidence_refs']
+            check(isinstance(key, str) and re.fullmatch(r'[0-9a-f]{64}', key)
+                  and key not in checks and status in ('pass', 'fail')
+                  and isinstance(refs, list) and 1 <= len(refs) <= 20
+                  and all(isinstance(ref, str) and ref.strip() for ref in refs), 'invalid_machine_evidence')
+            checks[key] = {'status': status, 'evidence_refs': refs}
+        return checks, 'machine_check_missing'
+    except (BindingError, *READ_ERRORS) as exc:
+        return {}, str(exc) if isinstance(exc, BindingError) else 'invalid_machine_evidence'
+
+
+def observe_candidate(root):
+    args = ('rev-parse', '--verify', 'HEAD^{commit}')
+    first = git(root, *args)
+    status = git(root, 'status', '--porcelain=v1', '--untracked-files=normal', '--ignore-submodules=none')
+    last = git(root, *args)
+    check(re.fullmatch(GIT_COMMIT, last) is not None, 'git_unavailable')
+    return {'commit': last, 'clean': not status and first == last}
+
+
+def public_task(task):
+    return {key: task[key] for key in ('task_id', 'name', 'description')}
+
+
+def resume(args):
+    try:
+        reply = lookup(args.index, args.name)
+    except READ_ERRORS:
+        return {'status': 'error', 'code': 'task_index_unavailable_or_invalid'}
+    if reply['status'] == 'not_found':
+        return {key: reply[key] for key in ('status', 'matches', 'registered_names')}
+    matches = reply.get('matches', [])
+    if args.task_id:
+        matches = [task for task in matches if task['task_id'] == canonical_id(args.task_id)]
+    if len(matches) != 1:
+        return {'status': 'choose' if matches else 'not_found', 'matches': [public_task(task) for task in matches]}
+    task = matches[0]
+    result = {'task': public_task(task), 'verified': [], 'unresolved': [], 'decisions': []}
+    if args.project:
+        project, goal = observe_project(args.project, args.issue)
+        result.update(project=project, goal=goal)
+    history, supplement = read_history(task, args.record_id)
+    result['decisions'] = decisions(history, supplement)
+    status = history['status']
+    if supplement is not None:
+        result['supplement'] = supplement
+        if supplement['status'] != 'ok':
+            status = 'incomplete'
+    if args.project:
+        candidate = observe_candidate(args.project)
+        checks, pending_reason = machine_checks(args.checks, task, project, goal, candidate)
+        result['candidate'] = candidate
+        assertions = criteria(goal['body'])
+        if not assertions:
+            result['verification'] = 'issue_criteria_missing'
+        for item in assertions:
+            review = checks.get(item['id'], {'reason': pending_reason})
+            item.update(review)
+            result['verified' if item['status'] == 'pass' else 'unresolved'].append(item)
+    return {**result, 'status': status, 'history': history}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--name', required=True)
+    parser.add_argument('--task-id')
+    parser.add_argument('--index', type=Path, default=Path.home() / '.local/share/memorynexus/task-index.json')
+    parser.add_argument('--project', type=Path)
+    parser.add_argument('--issue', type=Path)
+    parser.add_argument('--checks', type=Path)
+    parser.add_argument('--record-id', action='append', default=[])
+    args = parser.parse_args()
+    if (args.project or args.issue or args.checks) and not (args.project and args.issue and args.task_id):
+        parser.error('--project, --issue and --task-id are required together for project resume')
+    try:
+        check(len(set(args.record_id)) == len(args.record_id) <= 20, 'invalid_record_ids')
+        for item in args.record_id:
+            canonical_id(item)
+        result = resume(args)
+    except (BindingError, subprocess.TimeoutExpired, *READ_ERRORS) as exc:
+        code = str(exc) if isinstance(exc, BindingError) else 'resume_input_unavailable_or_invalid'
+        result = {'status': 'error', 'code': code}
+    print(json.dumps({'schema_version': 1, **result}, ensure_ascii=True, separators=(',', ':')))
+    return {'error': 2, 'history_not_loaded': 2, 'incomplete': 3}.get(result['status'], 0)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
