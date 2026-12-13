@@ -1,15 +1,13 @@
 ---
-name: implement-batch
-description: 显式调用 implement-batch 的兼容入口，委托 deliver-spec 按规格交付；保留既有授权、计划、检查点与验收记录。
-author: blackfaced
 disable-model-invocation: true
+user-invocable: false
 ---
 
 Retired entry for `implement-batch`; retained only for saved documentation links, not installation or execution. Do not start or automatically delegate a run from this name. Use [deliver-spec](../deliver-spec/SKILL.md), the single maintained workflow, explicitly instead.
 
 When continuing through deliver-spec, preserve the existing spec, authorization, confirmed plan, selected models/review policy, checkpoint, candidate, acceptance document, run record and failure/retest history. Retirement grants no new commit, push, deployment, publication or external-effect authority, and does not reset or require re-approval of an unchanged authorized plan. Apply the canonical workflow's confirmation rules only to genuinely new or changed decisions.
 
-Existing links remain available under `references/`; their source is the corresponding deliver-spec resource. Preserve existing project record paths and IDs. Current environment profiles reject `--only implement-batch` before writes; default and deliver-spec installation do not reinstall this name. Existing client copies and historical backups are not deleted or rewritten by this change. A deliberately restored legacy backup may expose the old name again; inspect it before resuming. Refreshing clients or removing existing copies is a separate authorized operation. If deliver-spec is unavailable, report the incomplete installation and use its documented managed installation; do not execute this retired entry or reconstruct a competing workflow from memory.
+Existing links remain available under `references/`; their source is the corresponding deliver-spec resource. Preserve existing project record paths and IDs. Current environment profiles reject `--only implement-batch` before writes; default and deliver-spec installation do not reinstall this name. Existing client copies and historical backups are not deleted or rewritten by this change. A deliberately restored legacy backup may expose the old name again; inspect it before resuming. Refreshing clients or removing existing copies is a separate authorized operation. For a missing deliver-spec package, see the [project preparation and check](../README.md#preview-and-check-a-fixed-project-package).
 
 ## Legacy section links
 

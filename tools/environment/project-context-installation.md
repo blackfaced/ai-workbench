@@ -8,19 +8,23 @@ From the chosen, reviewed AIWB source revision:
 
 ```sh
 python3.11 tools/environment/install_project_context.py install --version <immutable-version>
-python3.11 tools/environment/install_project_context.py check --version <immutable-version>
+python3.11 tools/environment/install_project_context.py check
 ```
 
-The fixed entry is `~/.local/bin/setup-aiwb-context`. Releases and the installation ledger live in `~/.local/share/setup-aiwb-tools/releases/`. The entry resolves the ledger's active release and verifies its manifest and payload. The installer checks the proposed release before activating it. After migration to the fixed entry, ordinary upgrades and rollbacks update the ledger without rewriting the entry. The source commit, dirty flag and payload hashes identify each release.
+The fixed entry is `~/.local/bin/setup-aiwb-context`. Releases and the installation ledger live in `~/.local/share/setup-aiwb-tools/releases/`. The installer verifies the proposed release before activating it. The fixed entry verifies the selected release at startup. The CLI and its Git worktree preparation share the release selected when the CLI started, even if an upgrade activates another release in the meantime.
 
-For an upgrade use a new immutable version. To select a retained version:
+`check` verifies the executable entry and reports the active `version`, manifest `release_sha256`, available `startup_modes` and registered `previous` rollback candidate, if any. Add `--version <expected-version>` to make a different active version fail the check. The source commit, dirty flag and payload hashes identify each release.
+
+Use a new immutable version for an upgrade. Repeating an install of the active version with the same payload keeps the previous rollback candidate. To select a retained version, pass its name explicitly.
 
 ```sh
 python3.11 tools/environment/install_project_context.py rollback --version <retained-version>
 python3.11 tools/environment/install_project_context.py check --version <retained-version>
 ```
 
-An edited launcher, manifest or payload is refused. `check` also requires the stable entry to exist, be executable and successfully run `--help` with its pinned interpreter. Old releases are not deleted. This rolls back the tool entry, not applied project configuration, external software or model sessions. The installer is also retained inside each release.
+An edited launcher, manifest or payload is refused. After a process interruption, run `check` to identify the release that can start, then repeat the interrupted install or select a retained release. An interrupted first install can leave a verified release prepared with no executable entry. During migration from the old version-pinned launcher, `check` follows the launcher actually installed. Later upgrades and rollbacks switch the ledger atomically, keeping the launcher file in place.
+
+Existing version-pinned launchers and retained release manifests remain usable for migration and rollback. The fixed launcher exposes only the entry points present in its selected release. Keep version-pinned launcher recognition while an installation still uses that launcher or needs to migrate from it. Keep retained releases and the installer inside them for as long as they serve as rollback candidates. Tool rollback selects a release. Project settings have their own [snapshot restore](#worktrees-exclusions-and-restore). The owner handles external installer side effects and model sessions separately.
 
 ## Project-owned rules
 
@@ -61,6 +65,23 @@ Explicitly pass each new `--worktree <path>` before opening its native client; n
 Project ledger/backups: `<project>/.ai-workbench/project-context/`. Restore with `setup-aiwb-context --repo <project> --restore <backup-name> [--dry-run]`. It validates snapshot identity, paths, hashes, current managed blocks and trust-table content. New trust snapshots preserve other projects; legacy whole-file snapshots keep their strict whole-file drift guard. `--force` is restore-only and never bypasses apply ownership guards. Before a forced restore changes a target, it saves the current file and component ledger record in a new v2 snapshot and prints its `recovery backup` path. That snapshot can be restored with the same command; `--dry-run` creates no recovery snapshot. Reconcile conflicts before retrying; preserve backup material.
 
 TOML parser required on every write/check. Python 3.11+ supplies `tomllib`; older Python needs an explicitly provisioned `tomli`. No parser means refusal, not a placement-only PASS. Cooperating operations lock by ledger/native/trust resources; ordinary editor races are checked by a pre-replace digest but the final check/rename race cannot be eliminated portably. This is not a transaction across multiple files; an I/O failure can leave a backed-up applied prefix. Plans may create diagnostic lock files only, not project/trust configuration.
+
+## Inspect registered startup
+
+Use the same registry as the active startup entry and pass the directory from which the client would start.
+
+```sh
+setup-aiwb-context --startup-registry "$registry" --repo "$cwd"
+setup-aiwb-context --startup-registry "$registry" --repo "$cwd" --check
+```
+
+Both commands select the configuration by Git common directory and use the startup renderer's read-only plan. The output identifies the actual worktree, registered declaration, rules pin, verified installer identity and target owners. Git environment overrides that redirect the checkout or index cause a refusal. The plan returns `READY` when preparation is feasible. `--check` reports `CURRENT` for up-to-date configuration and `DRIFT` for pending changes. A refusal or an unregistered checkout exits nonzero.
+
+Preparation reserves both a file's path and its use as a parent of any other claimed path. Existing directory entries can distinguish case variants on a case-sensitive filesystem. When the filesystem offers no read-only evidence to distinguish case or Unicode normalization variants, treat them as conflicting. Before applying changes, preparation checks writability of the required project ledger, backup destination and startup receipt. A reusable verified receipt can still be read from a read-only destination. The inspector checks general receipt availability, and each launcher checks its own receipt destination before preparing a fresh receipt.
+
+In the pinned project declaration, `startupContext` optionally selects an `identityRef` and `memoryRef`. Use opaque references. A missing identity reference in this opt-in object blocks registered preparation. The project may record a `quota` observation of `available`, `insufficient` or `unknown` and a `quotaEvidenceRef`. An explicit `insufficient` observation blocks preparation for that project until the owner updates the pinned declaration. The report records reference presence and the supplied observation. Native clients retain authentication and authorization. For field presence checks in separately selected credential sources, use [managed preflight](managed-preflight.md).
+
+`configuration` describes file presence. `discovery` and `loading` can report `prior-probe` only with a matching startup receipt and time. The inspector launches no client. It can identify known Codex global instruction file slots from metadata and marks the remaining global scope `unknown`.
 
 ## Authorized Botmux startup integration
 

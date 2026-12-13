@@ -16,7 +16,9 @@ For client loading and worktree verification, use the [Kimi and MiniMax validati
 
 新 Skill 默认按[项目激活策略](../../skills/README.md#installation-policy)接入：AIWB 维护可复用正文、资源和固定来源版本；项目所有者可以直接准备项目包，也可以使用已有工作区管理器，后者不是前置依赖。`setup-aiwb` 的[独立准备与只读校验](../../skills/setup-aiwb/references/matt-project-baseline.md)不依赖管理器登记。本工具不新增项目激活管理器。
 
-**当前实现未迁移**：现有 Profile 仍声明用户全局目录，未过滤的 `bootstrap.sh --apply` 会安装其中的 Skill；不要把它当成项目安装命令。只维护工具或配置时，用 `env.py plan/apply/check --only ID` 明确选择相应组件。现有全局安装、安装记录、备份和 guarded restore 保持兼容；移除旧入口是另行授权的迁移动作，不由新建议自动触发。下文描述这些既有机制，不代表新安装推荐范围。
+**项目包预览与核验**使用显式的 `env.py plan/check --project <Git 根目录> --revision <完整 SHA> --profile NAME --only ID`。[命令与准备步骤](../../skills/README.md#preview-and-check-a-fixed-project-package)适用于 Profile 中有 shared 映射的第一方 Skill，目标位于项目的 `.agents/skills`。两条命令只读，使用固定提交中的文件映射和来源登记，检查项目包和已知 Codex 目录的同名副本。客户端可见性由新会话单独核验。
+
+**全局维护**继续使用现有 Profile。未过滤的 `bootstrap.sh --apply` 会安装 Profile 的 Skill。只维护指定工具或配置时，用 `env.py plan/apply/check --only ID` 选择组件。已有安装记录和受保护备份继续由 `restore` 处理。
 
 ## cc-dispatch 固定版本入口
 

@@ -1,6 +1,0 @@
-interface:
-  display_name: "Implement Batch (retired)"
-  short_description: "已退役的文档占位；请显式选择 deliver-spec"
-  default_prompt: "不要执行已退役的 $implement-batch；请显式选择 $deliver-spec，保留已有授权、计划和验收记录。"
-policy:
-  allow_implicit_invocation: false

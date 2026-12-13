@@ -39,6 +39,7 @@ auth_token 也可以用 `auth_token_env` 指定从环境变量读，避免明文
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -691,12 +692,25 @@ def delivery_notice_status(record: dict, message_id: str) -> str | None:
     return None
 
 
-def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict:
+def read_preflight_transcript(path: Path, message_id: str | None = None, *, after=None) -> dict:
     mode = cwd = notice = denial = None
     in_inbox = received = False
+    received_directories = set()
+    boundary, expected_prefix = after if after is not None else (0, None)
+    prefix = hashlib.sha256() if after is not None else None
+    offset = 0
+    prior_receipt = False
     try:
-        with path.open(encoding="utf-8", errors="replace") as stream:
-            for number, line in enumerate(stream, start=1):
+        with path.open("rb") as stream:
+            for number, raw in enumerate(stream, start=1):
+                if offset < boundary:
+                    if offset + len(raw) > boundary or not raw.endswith(b"\n"):
+                        raise DispatchError("消息回执边界不在完整记录之间")
+                    prefix.update(raw)
+                offset += len(raw)
+                if after is not None and not raw.endswith(b"\n"):
+                    continue
+                line = raw.decode("utf-8", errors="replace")
                 if (
                     '"permissionMode"' not in line and '"cwd"' not in line
                     and '"permissionDecision"' not in line
@@ -715,7 +729,8 @@ def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict
                 if isinstance(record_mode, str) and record.get("type") in ("permission-mode", "user"):
                     mode = record_mode
                 directory = record.get("cwd")
-                if isinstance(directory, str) and os.path.isabs(directory):
+                directory_observed = isinstance(directory, str) and os.path.isabs(directory)
+                if directory_observed:
                     cwd = directory
                 decision = record.get("permissionDecision")
                 if isinstance(decision, dict) and decision.get("decision") == "reject":
@@ -744,7 +759,12 @@ def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict
                         and origin.get("kind") == "peer"
                         and origin.get("msg_id") == message_id
                     ):
-                        received = True
+                        if offset <= boundary:
+                            prior_receipt = True
+                        else:
+                            received = True
+                            if directory_observed:
+                                received_directories.add(directory)
                 result = record.get("toolUseResult")
                 message = result.get("message") if isinstance(result, dict) else None
                 if (
@@ -759,12 +779,19 @@ def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict
     except OSError as exc:
         raise DispatchError(f"无法读取会话 {path.stem} 的 transcript") from exc
 
+    if prefix is not None and (offset < boundary or prefix.hexdigest() != expected_prefix):
+        raise DispatchError("消息回执边界与会话记录不符")
+    if prior_receipt:
+        received = False
+        received_directories.clear()
+
     # Plan can belong to either class depending on the running client's capabilities.
     permission_class = PERMISSION_CLASSES.get(mode, "未知")
     mode_label = mode if permission_class != "未知" or mode == "plan" else "未知"
     delivery = notice or (INBOX_RECEIPT if in_inbox else "未知（无可识别回执）")
     return {"cwd": cwd, "mode": mode_label, "class": permission_class,
-            "delivery": delivery, "denial": denial, "received": received}
+            "delivery": delivery, "denial": denial, "received": received,
+            "received_directories": sorted(received_directories)}
 
 
 def permission_classes_differ(first: str, second: str) -> bool:

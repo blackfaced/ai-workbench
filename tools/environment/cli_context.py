@@ -89,16 +89,6 @@ def launch_options(args, cwd, client="codex", native_requests=None):
     return directory, diagnostic, unsafe, False
 
 
-def registered_target(registry, cwd):
-    """Subdirectories use their checkout root; identity is never name/origin."""
-    p = subprocess.run(['git','-C',str(cwd),'rev-parse','--show-toplevel','--path-format=absolute','--git-common-dir'], capture_output=True, text=True, timeout=20)
-    if p.returncode:
-        return None
-    root, common = p.stdout.strip().splitlines()
-    entry = registry['projects'].get(str(Path(common).resolve()))
-    return (Path(root).resolve(), entry) if entry is not None else None
-
-
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--registry', required=True)
@@ -114,11 +104,11 @@ def main(argv=None):
     native_requests = []
     directory, diagnostic, unsafe, bypass = launch_options(args, cwd, a.client, native_requests)
     selected = Path(directory).resolve()
-    registration = None if bypass else registered_target(registry, selected)
     defaults = {}
     try:
+        registration = None if bypass else context.registered_target(registry, selected)
         if registration is not None:
-            target, entry = registration
+            target, _, entry = registration
             configured = entry.get('client_defaults', {})
             if not isinstance(configured, dict):
                 raise RuntimeError('invalid project client defaults')

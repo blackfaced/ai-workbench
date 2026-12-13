@@ -10,6 +10,7 @@ Python 3.9 imports are supported; writes require tomllib or tomli.
 import argparse
 import json
 import os
+from pathlib import Path
 import re
 import sys
 import hashlib
@@ -128,7 +129,7 @@ def load_state(repo):
     path = state_path(repo)
     if not os.path.exists(path):
         return {"components": {}}
-    context_io.guard(path)
+    context_io.guard(path, writable=False)
     state = json.loads(env.read_text(path))
     if not isinstance(state, dict) or not isinstance(state.get("components"), dict):
         raise RuntimeError("invalid ledger; refusing to discard ownership evidence")
@@ -148,7 +149,7 @@ class ProjectBackup(env.Backup):
 
     def _ensure_dir(self):
         if self.dir is None:
-            context_io.guard(self._root)
+            context_io.guard_write(self._root, directory=True)
             os.makedirs(self._root, exist_ok=True)
             import time
             self.dir = tempfile.mkdtemp(prefix=env.utc_stamp()+"-%020d-" % time.time_ns(), dir=self._root)
@@ -217,9 +218,7 @@ def guard_target(repo, rel):
         if st.st_uid != os.getuid():
             raise RuntimeError("refusing to write foreign-owned file %r (uid=%d, mine=%d)"
                                % (abs_path, st.st_uid, os.getuid()))
-        if not os.access(abs_path, os.W_OK):
-            raise RuntimeError("refusing to write read-only / non-writable target %r (ACL)" % abs_path)
-    context_io.guard(abs_path)
+    context_io.guard(abs_path, writable=False)
     return abs_path
 
 
@@ -271,12 +270,11 @@ def build_plan(repo, profile, pin, workenv, clients, worktrees, rules=None, nati
             try:
                 existing, _nl = _read_for_edit(abs_target)
                 validate_toml(existing, rel)
-                import subprocess
-                tracked = subprocess.run(["git", "-C", checkout, "ls-files", "--error-unmatch", "--", rel],
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                tracked = context_io.git_checkout(checkout, "ls-files", "--error-unmatch", "--", rel,
+                                                  capture_output=True)
                 if tracked.returncode == 0:
                     raise RuntimeError("native config is Git-tracked; private ownership reconciliation required")
-                observed_hash = context_io.fingerprint(abs_target)
+                observed_hash = context_io.fingerprint(abs_target, writable=False)
                 for managed in MANAGED_IDS:
                     begin_m, end_m = markers_for(managed)
                     if existing.count(begin_m) != existing.count(end_m) or existing.count(begin_m) > 1:
@@ -350,6 +348,11 @@ def build_plan(repo, profile, pin, workenv, clients, worktrees, rules=None, nati
                             "profile": profile, "begin": begin, "end": end,
                             "current": current,
                         }))
+    for cid, _, spec in plan["changes"]:
+        try:
+            context_io.guard_write(spec["abs"])
+        except RuntimeError as exc:
+            plan["blocked"].append((cid, str(exc)))
     return plan
 
 
@@ -573,7 +576,7 @@ def build_trust_plan(repo, clients, worktrees, manage_trust):
                 blocked.append((cid, "symlink global config"))
                 continue
             try:
-                context_io.guard(glob)
+                context_io.guard(glob, writable=False)
                 before, _nl = _read_for_edit(glob)
                 validate_toml(before, glob)
             except RuntimeError as exc:
@@ -596,6 +599,11 @@ def build_trust_plan(repo, clients, worktrees, manage_trust):
                         cleanups.append((cid + "::cleanup", {
                             "kind": "trust-cleanup", "client": client, "global": glob,
                             "abs": ck, "alias": alias}))
+    for cid, spec in changes + cleanups:
+        try:
+            context_io.guard_write(spec["global"])
+        except RuntimeError as exc:
+            blocked.append((cid, str(exc)))
     return changes, blocked, cleanups
 
 
@@ -765,6 +773,8 @@ def parse_args(argv):
     p = argparse.ArgumentParser(prog="project_context.py",
                                 description="render managed developer_instructions blocks")
     p.add_argument("--repo", default=REPO_ROOT_DEFAULT)
+    p.add_argument("--startup-registry", type=Path,
+                   help="inspect selection from this registry without preparing the checkout")
     p.add_argument("--declaration", help="path to .aiwb/project-context.json")
     p.add_argument("--profile", choices=PROFILES, default=None,
                    help="none | project | owned-full | legacy-only (overrides declaration)")
@@ -790,6 +800,11 @@ def parse_args(argv):
     p.add_argument("--restore", metavar="BACKUP", help="restore a snapshot by ts")
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args(argv)
+    if args.startup_registry and (args.declaration or args.profile or args.worktree or args.client
+                                  or args.manage_trust is not None or args.pin != DEFAULT_PIN
+                                  or args.workenv or args.activate_rules or args.managed_rules_revision
+                                  or args.apply or args.restore or args.force or args.dry_run):
+        p.error("--startup-registry only accepts --repo and --check")
     if args.activate_rules and (args.apply or args.check or args.restore or args.worktree or args.dry_run
                                 or args.managed_rules_revision or args.manage_trust):
         p.error("--activate-rules only updates the project rule source")
@@ -847,6 +862,12 @@ def _main(argv):
     manage_trust = args.manage_trust is True
     trust_changes, trust_blocked, trust_cleanups = build_trust_plan(
         repo, clients, args.worktree, manage_trust)
+    if plan["changes"] or trust_changes or trust_cleanups:
+        try:
+            context_io.guard_write(state_path(repo))
+            context_io.guard_write(backups_root(repo), directory=True)
+        except RuntimeError as exc:
+            plan["blocked"].append(("project bookkeeping", str(exc)))
 
     print("repo=%s profile=%s clients=%s trust=%s"
           % (repo, profile, ",".join(clients), manage_trust))
@@ -935,6 +956,20 @@ def _main(argv):
 
 def main(argv):
     args = parse_args(argv)
+    if args.startup_registry:
+        import subprocess
+        from context_startup import inspect_startup
+
+        try:
+            report = inspect_startup(args.startup_registry, args.repo, check=args.check)
+        except RuntimeError as exc:
+            report = {'status': 'BLOCKED', 'reason': str(exc)}
+        except (OSError, TypeError, ValueError, KeyError, subprocess.SubprocessError):
+            report = {'status': 'BLOCKED', 'reason': 'startup evidence unavailable or invalid'}
+        print(json.dumps(report, sort_keys=True))
+        return 0 if report['status'] in ('READY', 'CURRENT') else 1
+    if args.dry_run and not (args.restore or args.activate_rules or args.apply):
+        return _main(argv)
     resources = [state_path(os.path.realpath(args.repo))]
     if args.restore:
         if not re.fullmatch(r'[A-Za-z0-9_-]+', args.restore):

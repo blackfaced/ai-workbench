@@ -28,9 +28,7 @@ jobs:
       - name: Run MemoryNexus task-entry tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          python skills/memorynexus-task-entry/tests/test_lookup.py
-          python skills/memorynexus-task-entry/tests/test_sync.py
+        run: python -m unittest discover -s skills/memorynexus-task-entry/tests -v
 
   portability:
     name: portability (${{ matrix.os }}, Python ${{ matrix.python }})
@@ -61,6 +59,4 @@ jobs:
       - name: Run MemoryNexus task-entry tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          python skills/memorynexus-task-entry/tests/test_lookup.py
-          python skills/memorynexus-task-entry/tests/test_sync.py
+        run: python -m unittest discover -s skills/memorynexus-task-entry/tests -v
