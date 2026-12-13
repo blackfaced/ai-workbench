@@ -694,6 +694,7 @@ def delivery_notice_status(record: dict, message_id: str) -> str | None:
 def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict:
     mode = cwd = notice = denial = None
     in_inbox = received = False
+    received_directories = set()
     try:
         with path.open(encoding="utf-8", errors="replace") as stream:
             for number, line in enumerate(stream, start=1):
@@ -745,6 +746,8 @@ def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict
                         and origin.get("msg_id") == message_id
                     ):
                         received = True
+                        if cwd is not None:
+                            received_directories.add(cwd)
                 result = record.get("toolUseResult")
                 message = result.get("message") if isinstance(result, dict) else None
                 if (
@@ -764,7 +767,8 @@ def read_preflight_transcript(path: Path, message_id: str | None = None) -> dict
     mode_label = mode if permission_class != "未知" or mode == "plan" else "未知"
     delivery = notice or (INBOX_RECEIPT if in_inbox else "未知（无可识别回执）")
     return {"cwd": cwd, "mode": mode_label, "class": permission_class,
-            "delivery": delivery, "denial": denial, "received": received}
+            "delivery": delivery, "denial": denial, "received": received,
+            "received_directories": sorted(received_directories)}
 
 
 def permission_classes_differ(first: str, second: str) -> bool:
