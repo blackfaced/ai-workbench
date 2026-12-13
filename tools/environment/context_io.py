@@ -77,7 +77,7 @@ def locks(paths):
 _UNSET = object()
 
 
-def atomic_write(path, data, expected=_UNSET):
+def atomic_write(path, data, expected=_UNSET, *, mode=None):
     """Unique same-directory temp, fsync, guard + digest before replace.
 
     No portable filesystem API provides CAS against non-cooperating editors. The
@@ -90,9 +90,11 @@ def atomic_write(path, data, expected=_UNSET):
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix='.aiwb-context-', dir=parent)
     try:
-        if os.path.isfile(path):
-            os.fchmod(fd, stat.S_IMODE(os.stat(path).st_mode))
         with os.fdopen(fd, 'wb') as h:
+            if mode is not None:
+                os.fchmod(h.fileno(), mode)
+            elif os.path.isfile(path):
+                os.fchmod(h.fileno(), stat.S_IMODE(os.stat(path).st_mode))
             h.write(data if isinstance(data, bytes) else data.encode('utf-8'))
             h.flush()
             os.fsync(h.fileno())
