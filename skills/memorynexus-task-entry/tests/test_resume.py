@@ -125,7 +125,8 @@ class ResumeTest(unittest.TestCase):
                                'binary': str(binary), 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
                                'ledger': str(ledger), 'state_root': str(state), 'client': 'codex', 'copies': []})
             tasks.append({'task_id': task_id, 'name': f'Task {label}', 'aliases': ['Both'],
-                          'description': f'Project {label}', 'binding': str(bind)})
+                          'description': f'Project {label}', 'binding': str(bind),
+                          'issue_url': f'https://github.com/example/service-{label.lower()}/issues/42'})
             write_json(bind.with_suffix('').with_suffix('.read.json'), daily_reply(
                 task_id, [row(f'Current decision {label}', 1),
                           row('OLD REPORT: all checks passed', 2, kind='execution')]))
@@ -242,6 +243,45 @@ class ResumeTest(unittest.TestCase):
         wrong_task = self.invoke('--name', 'Task A', code=2)
         self.assertEqual(wrong_task['history']['code'], 'context_task_mismatch')
         self.assertNotIn('Foreign body', json.dumps(wrong_task))
+
+    def test_task_catalog_binds_project_and_issue_before_opening_history(self):
+        repo, issue = self.project('A')
+        mismatched = self.invoke(*self.args('B', repo, issue), code=2)
+        self.assertEqual(mismatched['code'], 'task_project_mismatch')
+        self.assertEqual(self.calls('B'), [])
+        wrong_issue = json.loads(issue.read_bytes())
+        wrong_issue.update(number=43, html_url=wrong_issue['html_url'].replace('/42', '/43'))
+        alternate = write_json(self.home / 'alternate.issue.json', wrong_issue)
+        mismatched = self.invoke(*self.args('A', repo, alternate), code=2)
+        self.assertEqual(mismatched['code'], 'task_project_mismatch')
+        self.assertEqual(self.calls('A'), [])
+
+        catalog = json.loads(self.index.read_bytes())
+        for invalid in (None, 'https://example.invalid/service-a/issues/42'):
+            with self.subTest(association=invalid):
+                task = catalog['tasks'][0]
+                if invalid:
+                    task['issue_url'] = invalid
+                else:
+                    task.pop('issue_url')
+                write_json(self.index, catalog)
+                blocked = self.invoke(*self.args('A', repo, issue), code=2)
+                self.assertEqual(blocked['code'], 'task_project_association_unavailable')
+                self.assertEqual(self.calls('A'), [])
+        catalog['tasks'][0].pop('issue_url')
+        write_json(self.index, catalog)
+        self.assertEqual(self.invoke('--name', 'Task A')['decisions'][0]['text'], 'Current decision A')
+
+    def test_exact_pending_correction_keeps_the_disputed_instruction_out_of_decisions(self):
+        disputed = row('Disputed instruction', 3)
+        confirmed = row('Unrelated confirmed instruction', 4)
+        proposal = row('Pending instruction', 5, state='pending_confirmation')
+        proposal['supersedes_id'] = disputed['id']
+        self.response('A', daily_reply(A, [disputed, confirmed], omitted=1))
+        self.response('A', daily_reply(A, [], pending=[proposal]), exact=True)
+        resumed = self.invoke('--name', 'Task A', '--record-id', proposal['id'], code=3)
+        self.assertEqual([item['id'] for item in resumed['decisions']], [confirmed['id']])
+        self.assertEqual(resumed['supplement']['context']['result']['pending_corrections'], [proposal])
 
     def test_bounded_read_keeps_corrections_and_withdrawals_distinct(self):
         current = row('Corrected decision', 3)

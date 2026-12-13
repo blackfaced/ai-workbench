@@ -175,6 +175,116 @@ class Startup(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b'# owner-kept bytes\n')
         self.assertFalse((self.repo/'.codex').exists())
         self.assertFalse((self.home/'.codex').exists())
+    def test_nested_companion_write_claim_blocks_startup_before_config_or_trust(self):
+        registry = json.loads(self.registry.read_text())
+        entry = registry['projects'][str(self.repo/'.git')]
+        companion = {'source': str(self.doc), 'sha256': entry['companions'][str(self.doc)]}
+        with (self.repo/'.git/info/exclude').open('a') as exclusions:
+            exclusions.write('/.codex/bundle\n')
+        for paths in (('.codex/bundle', '.codex/bundle/child'),
+                      ('.codex/bundle/child', '.codex/bundle')):
+            with self.subTest(paths=paths):
+                entry['native_companions'] = dict.fromkeys(paths, companion)
+                self.registry.write_text(json.dumps(registry))
+                planned = self.read_only_startup(self.wt)
+                self.assertEqual(planned.returncode, 1, planned.stdout + planned.stderr)
+                reason = json.loads(planned.stdout)['reason']
+                self.assertIn('write ownership conflict', reason)
+                for path in paths:
+                    self.assertIn(path, reason)
+                startup = self.run_gate('--check-cwd', str(self.wt))
+                self.assertEqual(startup.returncode, 78, startup.stderr)
+                self.assertIn(reason, startup.stderr)
+                self.assertFalse((self.wt/'.codex').exists())
+                self.assertFalse((self.repo/'.codex').exists())
+                self.assertFalse((self.home/'.codex').exists())
+
+    def test_read_only_config_directory_blocks_only_when_a_write_is_needed(self):
+        directory = self.wt/'.codex'
+        directory.mkdir()
+        directory.chmod(0o500)
+        try:
+            planned = self.read_only_startup(self.wt)
+            self.assertEqual(planned.returncode, 1, planned.stdout + planned.stderr)
+            self.assertEqual(json.loads(planned.stdout)['status'], 'BLOCKED')
+            startup = self.run_gate('--check-cwd', str(self.wt))
+            self.assertEqual(startup.returncode, 78, startup.stderr)
+            self.assertFalse((directory/'config.toml').exists())
+            self.assertFalse((self.repo/'.codex').exists())
+            self.assertFalse((self.home/'.codex').exists())
+            directory.chmod(0o700)
+            startup = self.run_gate('--check-cwd', str(self.wt))
+            self.assertEqual(startup.returncode, 0, startup.stderr)
+            config = directory/'config.toml'
+            expected = config.read_bytes()
+            config.chmod(0o400)
+            directory.chmod(0o500)
+            trust = self.home/'.codex/config.toml'
+            trust_expected = trust.read_bytes()
+            trust.chmod(0o400)
+            checked = self.read_only_startup(self.wt, '--check')
+            self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+            self.assertEqual(json.loads(checked.stdout)['status'], 'CURRENT')
+            startup = self.run_gate('--check-cwd', str(self.wt))
+            self.assertEqual(startup.returncode, 0, startup.stderr)
+            self.assertEqual(config.read_bytes(), expected)
+            self.assertEqual(trust.read_bytes(), trust_expected)
+        finally:
+            directory.chmod(0o700)
+
+    def test_filesystem_aliases_cannot_reserve_a_companion_and_its_child(self):
+        registry = json.loads(self.registry.read_text())
+        entry = registry['projects'][str(self.repo/'.git')]
+        companion = {'source': str(self.doc), 'sha256': entry['companions'][str(self.doc)]}
+        with (self.repo/'.git/info/exclude').open('a') as exclusions:
+            exclusions.write('/.codex/\n')
+        for parent, alias in (('bundle', 'BUNDLE'), ('café', 'cafe\u0301')):
+            probe = self.root/parent
+            probe.write_bytes(b'filesystem probe')
+            aliases = (self.root/alias).exists()
+            probe.unlink()
+            for paths in ((f'.codex/{parent}', f'.codex/{alias}/child'),
+                          (f'.codex/{alias}/child', f'.codex/{parent}')):
+                with self.subTest(paths=paths, filesystem_aliases=aliases):
+                    entry['native_companions'] = dict.fromkeys(paths, companion)
+                    self.registry.write_text(json.dumps(registry))
+                    plan = self.read_only_startup(self.wt)
+                    if not aliases and parent == 'bundle':
+                        self.assertEqual(json.loads(plan.stdout)['status'], 'READY')
+                        continue
+                    self.assertEqual(plan.returncode, 1, plan.stdout + plan.stderr)
+                    reason = json.loads(plan.stdout)['reason']
+                    self.assertIn('write ownership conflict', reason)
+                    for path in paths:
+                        self.assertIn(path, reason)
+                    startup = self.run_gate('--check-cwd', str(self.wt))
+                    self.assertEqual(startup.returncode, 78, startup.stderr)
+                    self.assertIn(reason, startup.stderr)
+                    self.assertFalse((self.wt/'.codex').exists())
+                    self.assertFalse((self.repo/'.codex').exists())
+                    self.assertFalse((self.home/'.codex').exists())
+                    self.assertEqual(self.doc.read_bytes(), b'maintained project convention')
+
+    def test_read_only_bookkeeping_blocks_startup_before_provisioning(self):
+        for blocked in (self.wt/'.ai-workbench/project-context',
+                        self.repo/'.ai-workbench/project-context',
+                        self.repo/'.ai-workbench/project-context/backups'):
+            with self.subTest(blocked=blocked):
+                blocked.mkdir(parents=True, exist_ok=True)
+                blocked.chmod(0o500)
+                try:
+                    planned = self.read_only_startup(self.wt)
+                    self.assertEqual(planned.returncode, 1, planned.stdout + planned.stderr)
+                    self.assertEqual(json.loads(planned.stdout)['status'], 'BLOCKED')
+                    startup = self.run_gate('--check-cwd', str(self.wt))
+                    self.assertEqual(startup.returncode, 78, startup.stderr)
+                    self.assertFalse((self.wt/'.codex/config.toml').exists())
+                    self.assertFalse((self.repo/'.codex/config.toml').exists())
+                    self.assertFalse((self.home/'.codex/config.toml').exists())
+                    self.assertFalse((self.repo/'.ai-workbench/project-context/state.json').exists())
+                finally:
+                    blocked.chmod(0o700)
+
     def test_private_skill_parent_symlink_is_reported_and_never_followed(self):
         package = self.root/'synthetic-skill'
         package.mkdir()
@@ -243,7 +353,14 @@ print(json.dumps(receipt))
         self.assertIn(str(self.wt), (self.home / '.codex/config.toml').read_text())
         self.assertIn(str(self.wt), (self.home / '.trae/traecli.toml').read_text())
         self.assertEqual(first['status'],'PASS');stamp=receipt.stat().st_mtime_ns
-        second=self.prepare_cli_receipt()
+        receipt.chmod(0o400)
+        receipt.parent.chmod(0o500)
+        try:
+            checked = self.read_only_startup(self.wt, '--check')
+            self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+            second=self.prepare_cli_receipt()
+        finally:
+            receipt.parent.chmod(0o700)
         self.assertEqual(receipt.stat().st_mtime_ns,stamp,'unchanged checkout must not be re-verified')
         self.assertEqual(second['verified_at'],first['verified_at'])
     def test_cli_launch_reverifies_after_client_update(self):

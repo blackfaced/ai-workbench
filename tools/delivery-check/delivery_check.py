@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import stat
 import subprocess
 
 
@@ -58,9 +59,9 @@ def observe_checkout(repository, root):
     first = git(root, *head)
     status = git(root, "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
     last = git(root, *head)
-    if not re.fullmatch(COMMIT, last) or first != last or status:
-        raise ValueError("unstable or dirty checkout")
-    return {"commit": last, "checkout": str(root.resolve())}
+    if not re.fullmatch(COMMIT, last) or first != last:
+        raise ValueError("unstable checkout")
+    return {"commit": last, "checkout": str(root.resolve()), "clean": not status}
 
 
 def observe_repositories(repositories):
@@ -138,6 +139,42 @@ def observe_check(check, repositories):
     return {"candidate": candidate, "files": files, "consumed": consumed}
 
 
+def tracked_input(candidate, name):
+    root = Path(candidate["checkout"])
+    if Path(name).as_posix() != name:
+        raise ValueError("input_closure_unknown")
+    entry = git(root, "ls-tree", "-z", candidate["commit"], "--", f":(literal){name}")
+    tracked = re.fullmatch(r"(100644|100755) blob (" + COMMIT + r")\t" + re.escape(name) + "\0", entry)
+    if not tracked:
+        raise ValueError("closure_input_untracked")
+    if bool((root / name).stat().st_mode & stat.S_IXUSR) != (tracked[1] == "100755"):
+        raise ValueError("closure_input_mode_mismatch")
+    return tracked.groups()
+
+
+def snapshot_inputs(check, identity):
+    candidate = identity["candidate"]
+    closure = check["input_closure"]
+    if (not isinstance(closure, dict) or closure.get("complete") is not True
+            or not strings(closure.get("paths"))):
+        raise ValueError("input_closure_unknown")
+    root = Path(candidate["checkout"])
+    files = dict(identity["files"])
+    for name in closure["paths"]:
+        files[name] = file_digest(root, name)
+    tracked = {name: [sha, tracked_input(candidate, name)] for name, sha in files.items()}
+    consumed = []
+    for artifact in identity["consumed"]:
+        producer = artifact["producer"]
+        consumed.append({
+            **artifact,
+            "producer": producer["checkout"],
+            "versions": [tracked_input(producer, artifact["export"]),
+                         tracked_input(candidate, artifact["input"])],
+        })
+    return {"checkout": candidate["checkout"], "files": tracked, "consumed": consumed}
+
+
 def assess(record, repositories):
     checks = record["checks"]
     results = active_results(record["results"])
@@ -175,7 +212,14 @@ def assess(record, repositories):
                     item["reason"] = "dependency_unknown"
                 else:
                     snapshots = {key: value["snapshot"] for key, value in prerequisite.items()}
-                    item["snapshot"] = digest_json([scope, name, check, identity, snapshots])
+                    inputs = identity
+                    if name in final:
+                        if any(value is None for value in repositories.values()):
+                            raise ValueError("checkout_unverified")
+                        inputs = {**identity, "integration_candidates": repositories}
+                    elif "input_closure" in check:
+                        inputs = snapshot_inputs(check, identity)
+                    item["snapshot"] = digest_json([scope, name, check, inputs, snapshots])
                     result = results.get((name, item["snapshot"]))
                     if any(result["status"] != "pass" for result in prerequisite.values()):
                         item["reason"] = "dependency_not_passed"
@@ -185,7 +229,7 @@ def assess(record, repositories):
                             item["assertion"] = result["assertion"]
                     else:
                         item["reason"] = "current_check_unexecuted"
-            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
                 item["reason"] = str(exc) if isinstance(exc, ValueError) else "check_conditions_unknown"
         else:
             item["reason"] = "dependency_unknown"
@@ -240,31 +284,57 @@ def observe_message(record, repositories):
         event for event in matching if event["kind"] == "executed" and event["session"] == recipient
         and strings(event.get("evidence_refs"), nonempty=True)
     ]
+    submissions = [
+        event for event in matching if event["kind"] == "submitted" and event["session"] == sender
+    ]
     result = {
         **unknown,
-        "submitted": any(event["kind"] == "submitted" and event["session"] == sender for event in matching),
+        "submitted": bool(submissions),
     }
     if len(executions) == 1:
         result["execution"] = "reported"
-    if effect := message.get("effect"):
+    if len(submissions) != 1:
+        return result
+    submission = submissions[0]
+    effect = message.get("effect")
+    before = submission.get("effect_before")
+    if (isinstance(effect, dict) and isinstance(before, dict)
+            and before.get("path") == effect.get("path") and "sha256" in before
+            and (before["sha256"] is None or isinstance(before["sha256"], str)
+                 and re.fullmatch(DIGEST, before["sha256"]))
+            and before["sha256"] != effect.get("sha256")):
         try:
             observed = file_digest(Path(candidate["checkout"]), effect["path"])
             if observed == effect["sha256"]:
                 result["effect"] = "present"
-        except (OSError, ValueError, RuntimeError):
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError):
             pass
-    if path := message.get("destination_transcript"):
+    reused = any(
+        event["kind"] == "submitted" and event["identity"] != expected
+        and event["identity"].get("message_id") == message_id
+        for event in message.get("events", [])
+    )
+    boundary = submission.get("destination_boundary")
+    path = message.get("destination_transcript")
+    if (not reused and isinstance(path, str) and isinstance(boundary, dict)
+            and boundary.get("path") == path and type(boundary.get("offset")) is int
+            and boundary["offset"] >= 0 and isinstance(boundary.get("sha256"), str)
+            and re.fullmatch(DIGEST, boundary["sha256"])):
         log = Path(path)
         source = Path(__file__).resolve().parents[1] / "cc-dispatch/cc_dispatch.py"
-        if log.is_absolute() and log.name == f"{recipient}.jsonl" and log.is_file() and source.is_file():
+        if source.is_file():
             dispatch = runpy.run_path(str(source))
             try:
-                transcript = dispatch["read_preflight_transcript"](log, message_id)
-                result["received"] = any(
-                    Path(cwd).resolve() == Path(candidate["checkout"])
-                    for cwd in transcript["received_directories"]
-                )
-            except (dispatch["DispatchError"], OSError, RuntimeError):
+                if (log.is_absolute() and log.name == f"{recipient}.jsonl"
+                        and log.resolve() == log and log.is_file()):
+                    transcript = dispatch["read_preflight_transcript"](
+                        log, message_id, after=(boundary["offset"], boundary["sha256"]),
+                    )
+                    result["received"] = any(
+                        Path(cwd) == Path(candidate["checkout"])
+                        for cwd in transcript["received_directories"]
+                    )
+            except (dispatch["DispatchError"], OSError, RuntimeError, ValueError):
                 pass
     return result
 
@@ -314,11 +384,15 @@ def main():
         record = read_json(args.record)
         record["project"] = select_scope(record)
         repositories = observe_repositories(record["repositories"])
-        result = assess(record, repositories)
+        candidates = {
+            name: {key: value[key] for key in ("commit", "checkout")} if value and value["clean"] else None
+            for name, value in repositories.items()
+        }
+        result = assess(record, candidates)
         if "message" in record:
             result["message"] = observe_message(record, repositories)
         if args.resume:
-            result["repair"] = repair_input(args.resume, record, repositories)
+            result["repair"] = repair_input(args.resume, record, candidates)
         if observe_repositories(record["repositories"]) != repositories:
             result = {"status": "pending", "reason": "checkout_changed_during_observation"}
     except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):

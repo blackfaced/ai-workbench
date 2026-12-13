@@ -87,6 +87,8 @@ def arm(registry_path, target, entry, options, client, *, rules_revision=None):
 def prepare(registry_path, target, options=None, desktop=False, *, rules_revision=None):
     target=Path(target).resolve(strict=True)
     _disarm_shim_path(context.read_json(registry_path))
+    output = target/'.ai-workbench/project-context/native-worktree-startup.json'
+    context_io.guard_write(output)
     receipt=context.prepare(registry_path,target,receipt_name='native-worktree-startup.json',native_cwd=target,
                             client_options=options,persist_receipt=False,rules_revision=rules_revision)
     if receipt['status']!='PASS':raise RuntimeError('native worktree repository is not registered')
@@ -108,7 +110,7 @@ def prepare(registry_path, target, options=None, desktop=False, *, rules_revisio
             checks['private_skills'] = context.verify_private_skills(entry, target, binary)
         receipt['checks']['desktop']=checks
         receipt['verified_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    context_io.atomic_write(target/'.ai-workbench/project-context/native-worktree-startup.json',json.dumps(receipt,indent=2)+'\n')
+    context_io.atomic_write(output,json.dumps(receipt,indent=2)+'\n')
     return receipt
 
 

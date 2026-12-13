@@ -19,7 +19,7 @@ SKILL_SLOTS = ('.agents/skills', '.claude/skills')
 
 
 def digest(path):
-    return context_io.fingerprint(path)
+    return context_io.fingerprint(path, writable=False)
 
 
 def git(root, *args):
@@ -30,7 +30,7 @@ def git(root, *args):
 
 
 def read_json(path):
-    context_io.guard(path)
+    context_io.guard(path, writable=False)
     return json.loads(Path(path).read_text())
 
 
@@ -88,7 +88,7 @@ def private_skill_links(entry, target):
         for discovery in SKILL_SLOTS:
             rel = f'{discovery}/{name}'
             dest = target / rel
-            context_io.guard(dest.parent)
+            context_io.guard(dest.parent, writable=False)
             if git(target, 'ls-files', '--', rel) or context_io.git_checkout(
                     target, 'check-ignore', '-q', '--', rel, capture_output=True).returncode:
                 raise RuntimeError('private skill entry must be untracked and excluded: ' + rel)
@@ -96,6 +96,7 @@ def private_skill_links(entry, target):
                 continue
             if dest.exists() or dest.is_symlink():
                 raise RuntimeError('private skill entry conflict: ' + rel)
+            context_io.guard_write(dest)
             links[dest] = source
     return links
 
@@ -211,7 +212,7 @@ def project_trust_digest(source, target, clients):
     try:
         for client in clients:
             path = Path(global_trust_path(client))
-            context_io.guard(path)
+            context_io.guard(path, writable=False)
             try:
                 text = path.read_text(encoding='utf-8')
             except FileNotFoundError:
@@ -279,9 +280,9 @@ def inspect_startup(registry_path, cwd, *, check=False):
 
 def inspection(command, source, target, selected, report, fingerprint, *, check, pending):
     current = {}
+    receipt_paths = [target / '.ai-workbench/project-context' / name for name in RECEIPTS]
     if fingerprint['project_trust_sha256'] is not None and not pending:
-        for name in RECEIPTS:
-            path = target / '.ai-workbench/project-context' / name
+        for path in receipt_paths:
             candidate = reusable_receipt(path, fingerprint, selected)
             if candidate and candidate['verified_at'] > current.get('verified_at', ''):
                 current = candidate
@@ -307,7 +308,19 @@ def inspection(command, source, target, selected, report, fingerprint, *, check,
     plan = subprocess.run([*command, '--dry-run'], **options)
     if plan.returncode:
         report.update(status='BLOCKED', reason='renderer_refused_plan')
-    elif check:
+        return report
+    if not current:
+        reason = None
+        for path in receipt_paths:
+            try:
+                context_io.guard_write(path)
+                break
+            except RuntimeError as exc:
+                reason = str(exc)
+        else:
+            report.update(status='BLOCKED', reason=reason)
+            return report
+    if check:
         result = subprocess.run([*command, '--check', '--dry-run'], **options)
         report['status'] = 'DRIFT' if result.returncode or pending else 'CURRENT'
     return report
@@ -392,19 +405,28 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
         # Existing common-dir exclusions are shared by all worktrees. Never
         # add a broad ignore or trust a parent directory at startup.
         for rel in CLIENTS.values():
-            context_io.guard(target / rel)
+            context_io.guard(target / rel, writable=False)
             if context_io.git_checkout(target, 'check-ignore', '-q', rel, capture_output=True).returncode:
                 raise RuntimeError('private native path is not locally excluded')
         skill_links = private_skill_links(entry, target)
-        write_targets = {checkout / CLIENTS[client]: 'project-context:' + client
-                         for checkout in {source, target} for client in declared_clients}
-        write_targets.update({Path(global_trust_path(client)): 'project-context:trust:' + client
-                              for client in declared_clients})
+        write_targets = {}
+
+        def claim(path, owner):
+            for claimed, claimant in write_targets.items():
+                if context_io.write_claims_overlap(path, claimed):
+                    raise RuntimeError(f'write ownership conflict: {path} ({owner}), {claimed} ({claimant})')
+            write_targets[path] = owner
+
+        for client in declared_clients:
+            for checkout in dict.fromkeys((source, target)):
+                claim(checkout / CLIENTS[client], 'project-context:' + client)
+            claim(Path(global_trust_path(client)), 'project-context:trust:' + client)
         if entry.get('private_team_guidance') is True:
-            write_targets[team_path] = 'startup registry:private_team_guidance'
-        write_targets.update({target / slot / name: 'startup registry:private_skills'
-                              for slot in SKILL_SLOTS for name in entry.get('private_skills', {})})
-        copies = []
+            claim(team_path, 'startup registry:private_team_guidance')
+        for slot in SKILL_SLOTS:
+            for name in entry.get('private_skills', {}):
+                claim(target / slot / name, 'startup registry:private_skills')
+        companions = []
         for rel, artifact in entry.get('native_companions', {}).items():
             if artifact.get('worktrees_only') is True and target == source:
                 continue
@@ -414,11 +436,12 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
                 raise RuntimeError('invalid native companion target')
             owner = 'startup registry:native_companions:' + rel
             rel, dest = relative.as_posix(), target / relative
-            if dest in write_targets:
-                raise RuntimeError(f'write ownership conflict: {dest} ({write_targets[dest]}, {owner})')
+            claim(dest, owner)
             if rel in CLIENTS.values():
                 raise RuntimeError('invalid native companion target')
-            write_targets[dest] = owner
+            companions.append((rel, dest, artifact))
+        copies = []
+        for rel, dest, artifact in companions:
             src = Path(artifact['source'])
             current = digest(dest)
             pinned(src, artifact['sha256'])
@@ -428,7 +451,11 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
                 raise RuntimeError('native companion is not locally excluded: ' + rel)
             if current is not None and current != artifact['sha256'] and artifact.get('seed_only') is not True:
                 raise RuntimeError('native companion conflict; preserve existing file: ' + rel)
+            if current is None:
+                context_io.guard_write(dest)
             copies.append((src, dest, current))
+        if team_copy:
+            context_io.guard_write(team_path)
         command = [*renderer, '--repo', str(source), '--declaration',
                    str(declaration), '--profile', 'project', '--pin', rule_pin,
                    '--workenv', entry['workenv']]
@@ -478,6 +505,9 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
                 verify_private_skills(entry, target, registry['clients']['codex'])
                 if project_trust_digest(source, target, registry['clients']) == trust_sha:
                     return prior
+        output = target / '.ai-workbench/project-context' / receipt_name
+        if persist_receipt:
+            context_io.guard_write(output)
         renderer_environment = context_io.checkout_environment()
         run(command + ['--apply'], source, environment=renderer_environment)
         # The renderer may provision missing trust. Observe it before checking
@@ -490,7 +520,7 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
             if current is None:
                 context_io.atomic_write(dest, src.read_bytes(), expected=None)
         for dest, package in skill_links.items():
-            context_io.guard(dest.parent)
+            context_io.guard_write(dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.symlink_to(package, target_is_directory=True)
         instructions = expected_project_instructions(decl, source, rule_pin, entry['workenv'], managed_text)
@@ -531,7 +561,6 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
                                                              registry['clients'], copies, installer_identity,
                                                              client_options_sha256=options_sha,
                                                              project_trust_sha256=trust_sha, rule_pin=rule_pin)
-        output = target / '.ai-workbench/project-context' / receipt_name
         if persist_receipt:
             context_io.atomic_write(output, json.dumps(receipt, indent=2)+'\n')
         # Verified upgrades and normal branch changes remain visible in the

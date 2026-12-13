@@ -118,16 +118,18 @@ def decisions(history, supplement):
     context = history.get('context')
     if not context:
         return []
-    result = context['result']
-    pending = result.get('pending_corrections', [])
-    if result.get('pending_correction_count', 0) > len(pending):
-        # The omitted branches could concern any visible decision.
-        return []
-    entries = result['entries']
+    results = [context['result']]
     if supplement and 'context' in supplement:
-        supplemental = supplement['context']['result']['entries']
-        entries = [*entries, *supplemental]
-        pending = [*pending, *(row for row in supplemental if row['state'] == 'pending_confirmation')]
+        results.append(supplement['context']['result'])
+    entries, pending = [], []
+    for result in results:
+        corrections = result.get('pending_corrections', [])
+        if result.get('pending_correction_count', 0) > len(corrections):
+            # The omitted branches could concern any visible decision.
+            return []
+        entries.extend(result['entries'])
+        pending.extend(corrections)
+        pending.extend(row for row in result['entries'] if row['state'] == 'pending_confirmation')
     disputed = set()
     for row in pending:
         if 'supersedes_id' in row:
@@ -236,7 +238,7 @@ def public_task(task):
 
 def resume(args):
     try:
-        reply = lookup(args.index, args.name)
+        reply = lookup(args.index, args.name, include_project=args.project is not None)
     except READ_ERRORS:
         return {'status': 'error', 'code': 'task_index_unavailable_or_invalid'}
     if reply['status'] == 'not_found':
@@ -250,6 +252,11 @@ def resume(args):
     result = {'task': public_task(task), 'verified': [], 'unresolved': [], 'decisions': []}
     if args.project:
         project, goal = observe_project(args.project, args.issue)
+        issue_url = task.get('issue_url')
+        association = re.fullmatch(ISSUE_URL, issue_url) if isinstance(issue_url, str) else None
+        check(association is not None, 'task_project_association_unavailable')
+        check((association[1].lower(), int(association[2])) ==
+              (project['repository'], project['issue_number']), 'task_project_mismatch')
         result.update(project=project, goal=goal)
     history, supplement = read_history(task, args.record_id)
     result['decisions'] = decisions(history, supplement)

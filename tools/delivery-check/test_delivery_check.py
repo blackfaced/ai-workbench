@@ -41,7 +41,8 @@ class DeliveryCheckTest(unittest.TestCase):
         self.write(PRODUCER, "fixture.txt", "fixture")
         self.write(PRODUCER, "exported.py", 'import json\nassert "ok" in json.load(open("export.json")).values()')
         self.write(PRODUCER, "unrelated.py", "assert 2 + 2 == 4")
-        self.write(CONSUMER, ".gitignore", "effect.txt\nfixture-local.txt\nreceived.json\n")
+        self.write(CONSUMER, ".gitignore", "fixture-local.txt\nreceived.json\n")
+        self.write(CONSUMER, "effect.txt", "")
         self.write(CONSUMER, "input-version.txt", "original")
         self.write(CONSUMER, "received.json", '{"original": "ok"}')
         self.write(CONSUMER, "imported.py", 'import json\nassert json.load(open("received.json"))["original"] == "ok"')
@@ -60,7 +61,8 @@ class DeliveryCheckTest(unittest.TestCase):
             "repositories": {name: str(cwd) for name, cwd in self.repos.items()},
             "checks": {
                 "exported": self.check(PRODUCER, "exported.py", fixtures=["fixture.txt", "export.json"]),
-                "unrelated": self.check(PRODUCER, "unrelated.py"),
+                "unrelated": self.check(PRODUCER, "unrelated.py",
+                                        input_closure={"complete": True, "paths": []}),
                 "imported": self.check(
                     CONSUMER, "imported.py", requires=["exported"],
                     consumes=[{"repository": PRODUCER, "export": "export.json", "input": "received.json"}],
@@ -128,11 +130,13 @@ class DeliveryCheckTest(unittest.TestCase):
         exported = '{"replacement": "ok"}'
         self.write(PRODUCER, "export.json", exported)
         self.commit(PRODUCER)
+        renamed = self.observe()
+        self.assertEqual(renamed["checks"]["unrelated"]["attempt_id"], "unrelated-1")
+        self.assertEqual(renamed["rerun"], ["exported", "imported", "integration"])
         self.write(CONSUMER, "received.json", exported)
         self.write(CONSUMER, "input-version.txt", "replacement")
         self.commit(CONSUMER)
         self.execute("exported", self.observe())
-        self.execute("unrelated", self.observe())
         self.execute("imported", self.observe(), "KeyError: 'original'")
         failed = self.observe()
         self.assertEqual(failed["checks"]["exported"]["status"], "pass")
@@ -143,15 +147,73 @@ class DeliveryCheckTest(unittest.TestCase):
         self.write(CONSUMER, "imported.py", 'import json\nassert json.load(open("received.json"))["replacement"] == "ok"')
         self.commit(CONSUMER)
         repaired = self.observe()
-        self.assertEqual(repaired["checks"]["unrelated"]["attempt_id"], "unrelated-5")
+        self.assertEqual(repaired["checks"]["unrelated"]["attempt_id"], "unrelated-1")
         self.assertEqual(repaired["checks"]["imported"]["status"], "pending")
         self.assertEqual(repaired["rerun"], ["imported", "integration"])
         self.execute("imported", repaired)
         self.assertEqual(self.observe()["rerun"], ["integration"])
         self.execute("integration", self.observe())
         self.assertEqual(self.observe()["status"], "checks_passed")
-        self.assertEqual(self.record["results"][6]["status"], "fail")
+        self.assertEqual(self.record["results"][5]["status"], "fail")
 
+    def test_complete_closure_observes_tracked_inputs_and_keeps_final_integration_candidate_bound(self):
+        self.record["checks"]["exported"]["input_closure"] = {"complete": True, "paths": []}
+        self.git(CONSUMER, "add", "-f", "received.json")
+        self.commit(CONSUMER)
+        self.record["checks"]["imported"]["input_closure"] = {"complete": True, "paths": []}
+        for check in ("exported", "unrelated", "imported", "integration"):
+            self.execute(check, self.observe())
+        base = self.observe()
+        self.write(PRODUCER, "notes.txt", "unrelated change")
+        self.commit(PRODUCER)
+        changed = self.observe()
+        self.assertEqual(changed["rerun"], ["integration"])
+        self.assertEqual(changed["checks"]["imported"]["attempt_id"], "imported-2")
+        self.assertNotEqual(changed["checks"]["integration"]["snapshot"],
+                            base["checks"]["integration"]["snapshot"])
+        self.write(PRODUCER, "fixture.txt", "different fixture")
+        self.commit(PRODUCER)
+        self.assertEqual(self.observe()["rerun"], ["exported", "imported", "integration"])
+        closure = self.record["checks"]["unrelated"]["input_closure"]
+        self.write(PRODUCER, ".gitignore", "local-input.txt\n")
+        self.commit(PRODUCER)
+        self.write(PRODUCER, "local-input.txt", "untracked fixture")
+        closure["paths"] = ["local-input.txt"]
+        self.assertIsNone(self.observe()["checks"]["unrelated"]["snapshot"])
+
+    def test_receipt_requires_an_attempt_bound_transcript_boundary_and_its_own_cwd(self):
+        target = self.repos[CONSUMER]
+        log = self.root / f"{RECIPIENT}.jsonl"
+        unrelated = {"type": "user", "sessionId": RECIPIENT, "cwd": str(target)}
+        log.write_text(json.dumps(unrelated) + "\n")
+        prefix = log.read_bytes()
+        assignment = {
+            "attempt_id": "receipt-attempt", "repository": CONSUMER, "checkout": str(target),
+            "candidate": self.git(CONSUMER, "rev-parse", "HEAD"),
+            "sender": SENDER, "recipient": RECIPIENT, "message_id": MESSAGE,
+        }
+        identity = {**assignment, "run_id": self.record["run_id"], "task_id": self.record["task_id"],
+                    "contract": self.record["project"]["issue_body_sha256"]}
+        submitted = {"id": "send", "kind": "submitted", "session": SENDER, "identity": identity}
+        self.record["message"] = {"assignment": assignment, "destination_transcript": str(log),
+                                  "events": [submitted]}
+        receipt = {"type": "attachment", "sessionId": RECIPIENT,
+                   "attachment": {"type": "queued_command", "origin": {"kind": "peer", "msg_id": MESSAGE}}}
+        with log.open("a") as stream:
+            stream.write(json.dumps(receipt) + "\n")
+        self.assertFalse(self.observe()["message"]["received"])
+        submitted["destination_boundary"] = {
+            "path": str(log), "offset": len(prefix), "sha256": hashlib.sha256(prefix).hexdigest()}
+        self.assertFalse(self.observe()["message"]["received"])
+        receipt["cwd"] = str(target)
+        with log.open("a") as stream:
+            stream.write(json.dumps(receipt) + "\n")
+        self.assertTrue(self.observe()["message"]["received"])
+        submitted["destination_boundary"]["sha256"] = "f" * 64
+        self.assertFalse(self.observe()["message"]["received"])
+        submitted["destination_boundary"]["sha256"] = hashlib.sha256(prefix).hexdigest()
+        self.record["project"]["issue_body_sha256"] = "1" * 64
+        self.assertFalse(self.observe()["message"]["received"])
 
     def test_uncertain_delivery_reads_actual_destination_before_replay(self):
         target = self.repos[CONSUMER]
@@ -173,7 +235,10 @@ class DeliveryCheckTest(unittest.TestCase):
             "destination_transcript": str(log),
             "effect": {"path": "effect.txt", "sha256": hashlib.sha256(effect.encode()).hexdigest()},
             "events": [
-                {"id": "send", "kind": "submitted", "session": SENDER, "identity": identity},
+                {"id": "send", "kind": "submitted", "session": SENDER, "identity": identity,
+                 "destination_boundary": {"path": str(log), "offset": 0,
+                                          "sha256": hashlib.sha256(b"").hexdigest()},
+                 "effect_before": {"path": "effect.txt", "sha256": hashlib.sha256(b"").hexdigest()}},
                 {"id": "sender-repeats", "kind": "executed", "session": SENDER, "identity": identity,
                  "evidence_refs": ["sender report"]},
                 {"id": "old", "kind": "executed", "session": RECIPIENT,
@@ -197,6 +262,7 @@ class DeliveryCheckTest(unittest.TestCase):
                 stream.write(effect)
 
         append_effect()  # The synthetic executor committed the side effect and its response was lost.
+        self.assertEqual(self.git(CONSUMER, "status", "--porcelain"), "M effect.txt")
         if self.observe()["message"]["effect"] != "present":
             append_effect()  # A second append would prove unsafe replay in this fixture.
         self.assertEqual((target / "effect.txt").read_text(), effect)
@@ -206,7 +272,8 @@ class DeliveryCheckTest(unittest.TestCase):
                  "attachment": {"type": "queued_command", "origin": {"kind": "peer", "msg_id": MESSAGE}}}
         wrong = {**event, "cwd": str(self.repos[PRODUCER])}
         log.write_text(json.dumps(wrong) + "\n" +
-                       json.dumps({"type": "user", "sessionId": RECIPIENT, "cwd": str(target)}) + "\n")
+                       json.dumps({"type": "user", "sessionId": RECIPIENT, "cwd": str(target)}) + "\n" +
+                       json.dumps(event) + "\n")
         self.assertFalse(self.observe()["message"]["received"])
         event["cwd"] = str(target)
         with log.open("a") as stream:
@@ -224,6 +291,23 @@ class DeliveryCheckTest(unittest.TestCase):
         self.assertEqual(checked, self.observe())
         self.assertEqual((target / "effect.txt").read_text(), effect)
 
+        self.commit(CONSUMER)
+        self.assertEqual(self.observe()["message"]["effect"], "unknown")
+        assignment.update(attempt_id="new-attempt", candidate=self.git(CONSUMER, "rev-parse", "HEAD"))
+        new_identity = {**identity, **assignment}
+        new_submission = {"id": "new", "kind": "submitted", "session": SENDER, "identity": new_identity}
+        self.record["message"]["events"].append(new_submission)
+        new_result = self.observe()["message"]
+        self.assertTrue(new_result["submitted"])
+        self.assertFalse(new_result["received"])
+        self.assertEqual(new_result["effect"], "unknown")
+        prefix = log.read_bytes()
+        new_submission["destination_boundary"] = {
+            "path": str(log), "offset": len(prefix), "sha256": hashlib.sha256(prefix).hexdigest()}
+        self.assertFalse(self.observe()["message"]["received"])
+        with log.open("a") as stream:
+            stream.write(json.dumps(event) + "\n")  # A delayed duplicate UUID is ambiguous too.
+        self.assertFalse(self.observe()["message"]["received"])
 
     def test_required_conditions_change_the_snapshot_or_leave_check_pending(self):
         check_id = "imported"
