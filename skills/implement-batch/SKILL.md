@@ -1,8 +1,6 @@
 ---
-name: implement-batch
-description: 显式调用 implement-batch 的兼容入口，委托 deliver-spec 按规格交付；保留既有授权、计划、检查点与验收记录。
-author: blackfaced
 disable-model-invocation: true
+user-invocable: false
 ---
 
 Retired entry for `implement-batch`; retained only for saved documentation links, not installation or execution. Do not start or automatically delegate a run from this name. Use [deliver-spec](../deliver-spec/SKILL.md), the single maintained workflow, explicitly instead.

@@ -65,10 +65,11 @@ def observe(root, fault):
     box.profile(base_profile(components))
 
     alias = Path(box.repo) / "skills/implement-batch/SKILL.md"
-    # Reconstruct the historical split fixture from today's canonical header.
-    header = alias.read_text(encoding="utf-8").split("---", 2)[1]
-    (alias.parent / "clients/shared.frontmatter.md").write_text(
-        "---" + header + "---\n", encoding="utf-8")
+    # Recreate the historical split entry independently of today's retirement notice.
+    legacy_header = ("---\nname: implement-batch\ndescription: Historical delegation fixture.\n"
+                     "disable-model-invocation: true\n---\n")
+    (alias.parent / "clients").mkdir(exist_ok=True)
+    (alias.parent / "clients/shared.frontmatter.md").write_text(legacy_header, encoding="utf-8")
     alias.write_text("Compatibility entry for implement-batch. Read and follow "
                      "[deliver-spec](../deliver-spec/SKILL.md), the single maintained workflow.\n",
                      encoding="utf-8")

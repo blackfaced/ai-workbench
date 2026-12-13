@@ -22,15 +22,13 @@ if [ -z "$PY" ]; then
 fi
 
 VERB=plan
-ARGS=""
-for arg in "$@"; do
+for arg do
+  shift
   case "$arg" in
     --apply) VERB=apply ;;
     --check) VERB=check ;;
-    # lazy: 参数原样拼接后交给 shell 拆词，够用 —— profile 名与组件 id 都不含空格。
-    *) ARGS="$ARGS $arg" ;;
+    *) set -- "$@" "$arg" ;;
   esac
 done
 
-# shellcheck disable=SC2086
-exec "$PY" "$HERE/env.py" "$VERB" $ARGS
+exec "$PY" "$HERE/env.py" "$VERB" "$@"
