@@ -2,7 +2,7 @@
 
 Use the project's existing Issue as the acceptance entry: keep the current summary and coverage in its description, and append identified attempts, first failures and retests in comments. Keep reusable case designs/fixtures in the repository and raw receipts in controlled attachments or artifact storage. Do not create a per-run report file or report-only PR by default. Produce a separate export only when the user explicitly requests it; link the same authoritative results. Link the parent Issue and repository integration guide. The parent agent owns expected results; the execution agent fills observations and status.
 
-Apply [test-design](../../test-design/SKILL.md) to review the existing design before adding cases. Reuse still-valid coverage with its applicability basis; preserve stable IDs, design revisions and failure/retry history. Fill gaps in this same acceptance record, using the case fields below rather than creating another full matrix. Record design readiness and unresolved criteria/data/permissions with their checked sources and resume conditions; readiness does not change execution status or authorize tests.
+Apply [test-design](../../test-design/SKILL.md) to review the existing design before adding cases. Reuse still-valid coverage with its applicability basis; preserve stable IDs, design revisions and failure/retry history. Fill gaps in this same acceptance record, using the case guidance below rather than creating another full matrix. Record design readiness and unresolved criteria/data/permissions with their checked sources and resume conditions; readiness does not change execution status or authorize tests.
 
 ## Scope and coverage
 
@@ -13,7 +13,7 @@ Apply [test-design](../../test-design/SKILL.md) to review the existing design be
 
 ## Backward-compatibility coverage
 
-When existing callers or stored/configured behavior may be affected, map **old observable contract → affected callers/modules → before/after action → assertion → evidence** before implementation. Backward compatibility outranks maintainability, deduplication and code cleanliness unless the approved requirement explicitly authorizes a named migration or breaking change.
+When existing callers or stored/configured behavior may be affected, map **old observable contract → affected callers/modules → before/after action → assertion → evidence** before implementation. Link the project-owned interface contract and verification steps. Record the compatibility strategy and what triggers the project's rollback procedure. Backward compatibility outranks maintainability, deduplication and code cleanliness unless the approved requirement explicitly authorizes a named migration or breaking change.
 
 Cover applicable boundaries rather than only touched files:
 
@@ -40,14 +40,7 @@ Identify the evidence level per case: source inspection, production-function tes
 
 ## Case <stable ID>: <behavior>
 
-- Requirement: parent criterion and related child Issues, source revision and existing coverage references.
-- Invariant / boundary: target error this case must detect, applicable behavior-sequence and backward-compatibility mapping, affected caller/module classes, evidence level, and mocked dependencies.
-- Preconditions: environment, account role, data source/required properties and verified availability, candidate identity, permissions; identify unavailable prerequisites without inventing inputs.
-- Steps: executable command reference or repeatable browser/API actions.
-- Expected: observable behavior/assertions and independent oracle source, including cleanup effects where relevant.
-- Evidence: what response/assertion/log/artifact proves this result; sanitize sensitive data.
-- Cleanup: run-owned resources/data to remove, and actions that need separate authority.
-- Initial status for a new case: NOT_RUN; preserve existing outcomes when reusing a case.
+Use the project's existing case design or the [test-design template](../../test-design/assets/design-template.md) for its fields. Link the parent criterion, related child Issues and applicable compatibility or behavior-sequence rows by stable Case ID. Reference the target repository's guide for execution prerequisites and steps. Include any run-owned cleanup and separate authority needed. Start a new case at NOT_RUN and preserve the outcomes of reused cases.
 
 ## Execution record
 

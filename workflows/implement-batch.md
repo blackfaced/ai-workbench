@@ -49,19 +49,11 @@ Use `setup-aiwb` in a target repository to establish or refresh its integration-
 
 > 使用 setup-aiwb skill 维护当前仓库的集成测试手册，先检查现有环境和命令，只询问缺失项。
 
-`deliver-spec` includes this setup when needed. After execution-plan confirmation and before dispatch, the parent applies [test-design](../skills/test-design/SKILL.md) to review existing coverage and fill only the gaps. Use the existing spec Issue description for the current acceptance scope, case coverage and verdict. Preserve stable case IDs, prior expectations and failure/retry history. The parent reviews assertions, data readiness and evidence boundaries without adding a tester role or approval step. Missing method, oracle, data or permissions block only dependent work; they cannot be skipped or recorded as PASS. After all batches, a fresh executor using the confirmed low-cost model executes the cases and returns PASS / FAIL / BLOCKED / NOT_RUN, actual results and evidence to the parent. The parent owns case expectations and final acceptance.
-
-Design readiness is separate from execution. Approved expectation or relevant candidate changes invalidate affected evidence while retaining original outcomes and the change reason; unchanged evidence needs a documented reuse basis. The acceptance record owns design and results, and self-test-report uses the same case IDs to summarize/index them. It retains the distinction between developer self-test, independent QA and final acceptance.
+Use the [spec acceptance outline](../skills/deliver-spec/references/spec-acceptance.md) to record coverage and verdict in the spec Issue description and append checks in Issue comments identified by run ID and attempt ID. For changes to an existing contract, follow the outline's [compatibility coverage](../skills/deliver-spec/references/spec-acceptance.md#backward-compatibility-coverage).
 
 For a single requirement, select and activate only `test-design` through the project's chosen activation method, then invoke `$test-design` against the project's existing acceptance document. Review or extend its design and continue using that project's implementation and test workflow; no batch, delivery agent or execution is started by the design Skill.
 
-For state, retry snapshots and human-edit synchronization, the [acceptance outline](../skills/deliver-spec/references/spec-acceptance.md#behavior-sequence-coverage) maps invariants to action sequences and observable assertions. It distinguishes production-function, mocked-browser and real-integration evidence and omits irrelevant categories with reasons. Static screens or helper tests alone do not prove the full behavior.
-
-Every delivery links the [self-test report entry](../skills/deliver-spec/references/spec-acceptance.md#self-test-report-and-delivery) in the corresponding Issue. It distinguishes developer self-test, independent QA and final acceptance; names the candidate and unverified boundaries; and includes UI evidence when applicable. Report reader access and publication separately. If tracker access or write authority is missing, retain a controlled draft for that Issue and report the pending update. Worked [synthetic scenarios](implement-batch-examples.md) illustrate handoffs, coverage, decisions and report gaps; they do not replace a real project trial.
-
-A frontend guide must verify its actual dev/test command and API routing; a Kubernetes/Helm backend guide must verify the mono-repo/chart entry, isolated test resources, candidate image, readiness and access route. Those examples are not preconfigured deployment instructions. Each repository owns its guide; cross-repository specs link them and identify every tested version.
-
-Report writing, update and evidence-review details are maintained in [self-test-report](../skills/self-test-report/SKILL.md), which can also be invoked independently without running implementation. Select `setup-aiwb` and `deliver-spec` with their design/reporting companions through the same project-owned activation path; installation/update and target discovery need their own verification. Other-machine activation is separate. No real service deployment or billable API test is performed by installing these Skills.
+Use the [report and delivery instructions](../skills/deliver-spec/references/spec-acceptance.md#self-test-report-and-delivery) when handing off results. The [worked examples](implement-batch-examples.md) show case design, repair and evidence reuse.
 
 ## Recovery and verification cost
 
@@ -73,7 +65,7 @@ For cross-system work, verify the smallest public contract needed by dependent i
 
 ## Run records and review experiments
 
-For each confirmed run, the parent records attempts in the spec Issue comments, preserving first failures and retests. Identify each entry by run ID and attempt ID, link its evidence, and reference it from the existing checkpoint. Use the [record outline](../skills/deliver-spec/references/run-record.md) to capture actual models, review findings and dispositions, repairs, checks and available usage evidence from agent handoffs. This also covers ordinary single-review runs used as a baseline for a later staged-review experiment.
+Use the [run record outline](../skills/deliver-spec/references/run-record.md) for attempts, repair evidence and usage. Keep the ordinary single-review record when using it as a baseline for a staged-review experiment.
 
 Ask a later analysis to compare named run records, including total elapsed time, repair overhead, confirmed versus rejected findings and later-stage discoveries. Missing costs remain unknown, parallel attempt durations are not summed as elapsed time, and partial usage is not total spend. Records are instruction-driven and require execution evidence; this change does not provide automatic client telemetry or reconstruct unrecorded historical measurements. Only generic formats live in AIWB; project logs stay in their owning repositories.
 
