@@ -5,8 +5,20 @@ import hashlib
 import os
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import fcntl
+
+GIT_CHECKOUT_ENV = {'GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'}
+
+
+def checkout_environment():
+    return {key: value for key, value in os.environ.items() if key not in GIT_CHECKOUT_ENV}
+
+
+def git_checkout(root, *args, **options):
+    """Run a Git observation against the selected directory and its own index."""
+    return subprocess.run(['git', '-C', str(root), *args], env=checkout_environment(), timeout=20, **options)
 
 
 def guard(path):

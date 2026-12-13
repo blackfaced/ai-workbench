@@ -44,6 +44,174 @@ class Startup(unittest.TestCase):
         subprocess.run(['git','-C',str(root),*args],check=True,env=self.env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     def run_gate(self,*args):
         return subprocess.run([sys.executable,str(TOOLS/'botmux_context.py'),'--registry',str(self.registry),*args],env=self.env,text=True,capture_output=True)
+    def read_only_startup(self, checkout, *args):
+        return subprocess.run(
+            [sys.executable, '-B', str(TOOLS/'project_context.py'), '--startup-registry',
+             str(self.registry), '--repo', str(checkout), *args],
+            env=self.env, text=True, capture_output=True,
+        )
+    def test_registered_preflight_and_check_share_worktree_selection_without_writing(self):
+        main = self.read_only_startup(self.repo)
+        self.assertEqual(main.returncode, 0, main.stderr)
+        worktree = self.read_only_startup(self.wt)
+        self.assertEqual(worktree.returncode, 0, worktree.stderr)
+        a, b = json.loads(main.stdout), json.loads(worktree.stdout)
+        self.assertEqual(a['cwd'], str(self.repo))
+        self.assertEqual(b['cwd'], str(self.wt))
+        for key in ('source', 'common_dir', 'registry_sha256', 'declaration_sha256', 'pin'):
+            self.assertEqual(a[key], b[key], key)
+        self.assertEqual(b['clients']['codex']['configuration'], 'missing')
+        self.assertEqual(b['clients']['codex']['discovery'], 'unknown')
+        self.assertEqual(b['clients']['codex']['loading'], 'unknown')
+        drift = self.read_only_startup(self.wt, '--check')
+        self.assertEqual(drift.returncode, 1, drift.stderr)
+        self.assertEqual(json.loads(drift.stdout)['status'], 'DRIFT')
+        self.assertFalse((self.wt/'.codex').exists())
+        self.assertFalse((self.repo/'.codex').exists())
+        self.assertFalse((self.home/'.codex').exists())
+        self.assertFalse((self.home/'.local').exists())
+        launched = self.run_gate('--check-cwd', str(self.wt))
+        self.assertEqual(launched.returncode, 0, launched.stderr)
+        checked = self.read_only_startup(self.wt, '--check')
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        prepared = json.loads(checked.stdout)
+        self.assertEqual(prepared['clients']['codex']['configuration'], 'present')
+        self.assertEqual(prepared['clients']['codex']['loading'], 'prior-probe')
+        global_file = self.home/'.codex/AGENTS.override.md'
+        global_file.write_text('synthetic global instruction text')
+        scoped = self.read_only_startup(self.wt, '--check')
+        self.assertEqual(scoped.returncode, 0, scoped.stderr)
+        codex = json.loads(scoped.stdout)['clients']['codex']
+        self.assertEqual(codex['global_injection']['observed_instruction_files'], ['AGENTS.override.md'])
+        self.assertEqual(codex['global_injection']['remaining_scope'], 'unknown')
+        self.assertEqual(codex['loading'], 'unknown')
+        self.assertNotIn('synthetic global instruction text', scoped.stdout + scoped.stderr)
+    def test_same_name_checkouts_keep_selected_identity_and_refuse_stale_or_unavailable_binding(self):
+        other = self.root/'elsewhere'/self.repo.name
+        other.parent.mkdir()
+        subprocess.run(['git', 'clone', '-q', str(self.repo), str(other)], check=True, env=self.env)
+        (other/'.git/info/exclude').write_bytes((self.repo/'.git/info/exclude').read_bytes())
+        registry = json.loads(self.registry.read_text())
+        entries = registry['projects']
+        entry_a = entries[str(self.repo/'.git')]
+        other_decl = other/'declaration.json'
+        entry_b = dict(entry_a, repo=str(other), declaration=str(other_decl), pin='project-b-pin',
+                       companions={})
+        entries[str(other/'.git')] = entry_b
+
+        def select(path, entry, bindings, instructions):
+            path.write_text(json.dumps({'instructions': instructions, 'startupContext': bindings}))
+            entry['declaration_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.registry.write_text(json.dumps(registry))
+
+        bindings_a = {'identityRef': 'identity-a', 'memoryRef': 'memory-a', 'quota': 'available'}
+        bindings_b = {'identityRef': 'identity-b', 'memoryRef': 'memory-b', 'quota': 'available'}
+        select(self.decl, entry_a, bindings_a, 'private instructions A')
+        select(other_decl, entry_b, bindings_b, 'private instructions B')
+        self.env['NATIVE_SESSION_NAME'] = self.repo.name
+        self.env['EXAMPLE_SECRET'] = 'synthetic credential must stay private'
+        for checkout, own, foreign, pin in ((self.repo, bindings_a, bindings_b, 'fixture-pin'),
+                                             (self.wt, bindings_a, bindings_b, 'fixture-pin'),
+                                             (other, bindings_b, bindings_a, 'project-b-pin')):
+            with self.subTest(checkout=checkout):
+                result = self.read_only_startup(checkout)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual(report['pin'], pin)
+                self.assertEqual(report['binding']['identity']['ref'], own['identityRef'])
+                self.assertEqual(report['binding']['memory']['ref'], own['memoryRef'])
+                for value in (foreign['identityRef'], foreign['memoryRef'], self.env['EXAMPLE_SECRET'],
+                              'private instructions'):
+                    self.assertNotIn(value, result.stdout + result.stderr)
+        self.env.update(GIT_DIR=str(other/'.git'), GIT_WORK_TREE=str(self.repo))
+        redirected = self.read_only_startup(self.repo)
+        self.assertEqual(redirected.returncode, 1, redirected.stdout + redirected.stderr)
+        self.assertIn('Git environment', json.loads(redirected.stdout)['reason'])
+        self.assertNotIn(bindings_b['identityRef'], redirected.stdout + redirected.stderr)
+        blocked = self.run_gate('--check-cwd', str(self.repo))
+        self.assertEqual(blocked.returncode, 78, blocked.stdout + blocked.stderr)
+        self.assertIn('Git environment', blocked.stderr)
+        self.assertFalse((self.repo/'.codex').exists())
+        self.env.pop('GIT_DIR')
+        self.env.pop('GIT_WORK_TREE')
+        for case in ('stale', 'missing', 'insufficient'):
+            with self.subTest(case=case):
+                selected = dict(bindings_a)
+                if case == 'missing':
+                    selected.pop('identityRef')
+                elif case == 'insufficient':
+                    selected['quota'] = case
+                select(self.decl, entry_a, selected, 'private instructions A')
+                if case == 'stale':
+                    self.decl.write_text('{}')
+                inspected = self.read_only_startup(self.wt)
+                self.assertEqual(inspected.returncode, 1, inspected.stderr)
+                self.assertEqual(json.loads(inspected.stdout)['status'], 'BLOCKED')
+                self.assertNotIn(bindings_b['identityRef'], inspected.stdout + inspected.stderr)
+                launched = self.run_gate('--check-cwd', str(self.wt))
+                self.assertEqual(launched.returncode, 78, launched.stderr)
+                self.assertFalse((self.wt/'.codex').exists())
+                self.assertEqual(self.read_only_startup(other).returncode, 0)
+    def test_aliased_native_companion_conflicts_with_renderer_before_writing(self):
+        registry = json.loads(self.registry.read_text())
+        entry = registry['projects'][str(self.repo/'.git')]
+        entry['native_companions'] = {'.codex//./config.toml': {
+            'source': str(self.doc), 'sha256': entry['companions'][str(self.doc)],
+        }}
+        self.registry.write_text(json.dumps(registry))
+        target = self.wt/'.codex/config.toml'
+        target.parent.mkdir()
+        target.write_bytes(b'# owner-kept bytes\n')
+        result = self.read_only_startup(self.wt)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        reason = json.loads(result.stdout)['reason']
+        self.assertIn('write ownership conflict', reason)
+        self.assertIn(str(target), reason)
+        self.assertIn('project-context', reason)
+        self.assertIn('native_companions', reason)
+        startup = self.run_gate('--check-cwd', str(self.wt))
+        self.assertEqual(startup.returncode, 78, startup.stderr)
+        self.assertIn(reason, startup.stderr)
+        self.assertEqual(target.read_bytes(), b'# owner-kept bytes\n')
+        self.assertFalse((self.repo/'.codex').exists())
+        self.assertFalse((self.home/'.codex').exists())
+    def test_private_skill_parent_symlink_is_reported_and_never_followed(self):
+        package = self.root/'synthetic-skill'
+        package.mkdir()
+        skill = package/'SKILL.md'
+        skill.write_text('---\nname: fixture-skill\ndescription: Synthetic example.\n---\n')
+        registry = json.loads(self.registry.read_text())
+        registry['projects'][str(self.repo/'.git')]['private_skills'] = {
+            'fixture-skill': {'source': str(package), 'files': {
+                'SKILL.md': hashlib.sha256(skill.read_bytes()).hexdigest(),
+            }},
+        }
+        self.registry.write_text(json.dumps(registry))
+        exclude = self.repo/'.git/info/exclude'
+        with exclude.open('a') as stream:
+            stream.write('/.agents/skills/fixture-skill\n/.claude/skills/fixture-skill\n')
+        outside = self.root/'external-skill-directory'
+        outside.mkdir()
+        marker = outside/'unrelated.md'
+        marker.write_bytes(b'user data\n')
+        for parent in ('.agents', '.claude'):
+            with self.subTest(parent=parent):
+                link = self.wt/parent/'skills'
+                link.parent.mkdir()
+                link.symlink_to(outside, target_is_directory=True)
+                result = self.read_only_startup(self.wt)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                reason = json.loads(result.stdout)['reason']
+                self.assertIn('symlink refused', reason)
+                self.assertIn(str(link), reason)
+                startup = self.run_gate('--check-cwd', str(self.wt))
+                self.assertEqual(startup.returncode, 78, startup.stderr)
+                self.assertIn(reason, startup.stderr)
+                self.assertEqual(list(outside.iterdir()), [marker])
+                self.assertEqual(marker.read_bytes(), b'user data\n')
+                self.assertFalse((self.wt/'.codex').exists())
+                self.assertFalse((self.home/'.codex').exists())
+                link.unlink()
     def test_worktree_provision_trust_native_and_repeat(self):
         r=self.run_gate('--check-cwd',str(self.wt));self.assertEqual(r.returncode,0,r.stderr)
         result=json.loads(r.stdout);self.assertEqual(result['status'],'PASS');self.assertEqual(result['analysis']['status'],'CURRENT');self.assertTrue(all(all(x.values()) for x in result['checks'].values()))
@@ -109,6 +277,14 @@ print(json.dumps(receipt))
         self.assertEqual(r.stderr,'')
         self.assertTrue(result['warnings'])
         self.assertEqual(before,self.registry.read_bytes())
+        inspected = subprocess.run(
+            [str(self.installer), '--startup-registry', str(self.registry), '--repo', str(self.wt), '--check'],
+            env=self.env, text=True, capture_output=True,
+        )
+        self.assertEqual(inspected.returncode, 0, inspected.stdout + inspected.stderr)
+        report = json.loads(inspected.stdout)
+        self.assertEqual(report['installer']['version'], 'upgrade-fixture')
+        self.assertEqual(report['clients']['codex']['loading'], 'prior-probe')
     def test_botmux_verified_upgrade_and_branch_change_execute_shell_quietly(self):
         self.managed_installer_upgrade()
         self.git(self.wt,'commit','--allow-empty','-qm','parallel branch')

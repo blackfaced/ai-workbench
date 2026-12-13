@@ -1,4 +1,5 @@
 """Prepare registered checkouts before native client startup."""
+from contextlib import nullcontext
 import datetime
 import hashlib
 import json
@@ -13,14 +14,16 @@ import context_io
 from context_release import ENTRY_ENV, LAUNCHER_FORMAT, read_release, release_command
 from project_context import CLIENTS, global_trust_path, instruction_text, trust_statuses
 
+RECEIPTS = ('botmux-startup.json', 'cli-startup.json', 'native-worktree-startup.json')
+SKILL_SLOTS = ('.agents/skills', '.claude/skills')
+
 
 def digest(path):
     return context_io.fingerprint(path)
 
 
 def git(root, *args):
-    r = subprocess.run(['git', '-C', str(root), *args], capture_output=True,
-                       text=True, timeout=20)
+    r = context_io.git_checkout(root, *args, capture_output=True, text=True)
     if r.returncode:
         raise RuntimeError('Git identity check failed')
     return r.stdout.strip()
@@ -34,6 +37,30 @@ def read_json(path):
 def pinned(path, sha):
     if not sha or digest(path) != sha:
         raise RuntimeError('registered source drift: ' + str(path))
+
+
+def registered_target(registry, cwd):
+    """Use actual checkout and Git common-dir identity, including from a subdirectory."""
+    if registry.get('version') != 1:
+        raise RuntimeError('unsupported startup registry')
+    cwd = Path(cwd).resolve()
+    arguments = ('rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--git-path', 'index')
+    try:
+        selection = git(cwd, *arguments)
+        root, common, _ = selection.splitlines()
+    except RuntimeError:
+        if (cwd / '.git').exists():
+            raise RuntimeError('checkout Git identity is unavailable')
+        return None
+    common = str(Path(common).resolve(strict=True))
+    entry = registry['projects'].get(common)
+    if entry is not None and context_io.GIT_CHECKOUT_ENV.intersection(os.environ):
+        effective = subprocess.run(['git', '-C', str(cwd), *arguments], capture_output=True, text=True, timeout=20)
+        paths = tuple(Path(path).resolve() for path in selection.splitlines())
+        effective_paths = tuple(Path(path).resolve() for path in effective.stdout.splitlines())
+        if effective.returncode or effective_paths != paths:
+            raise RuntimeError('Git environment redirects the selected checkout or index')
+    return (Path(root).resolve(), common, entry) if entry is not None else None
 
 
 def private_skill_links(entry, target):
@@ -58,13 +85,12 @@ def private_skill_links(entry, target):
                 files[path.relative_to(source).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
         if 'SKILL.md' not in files or files != package.get('files'):
             raise RuntimeError('private skill package differs from registration: ' + name)
-        for discovery in ('.agents/skills', '.claude/skills'):
+        for discovery in SKILL_SLOTS:
             rel = f'{discovery}/{name}'
             dest = target / rel
             context_io.guard(dest.parent)
-            if git(target, 'ls-files', '--', rel) or subprocess.run(
-                ['git', '-C', str(target), 'check-ignore', '-q', '--', rel]
-            ).returncode:
+            if git(target, 'ls-files', '--', rel) or context_io.git_checkout(
+                    target, 'check-ignore', '-q', '--', rel, capture_output=True).returncode:
                 raise RuntimeError('private skill entry must be untracked and excluded: ' + rel)
             if dest == source or (dest.is_symlink() and dest.resolve() == source):
                 continue
@@ -137,8 +163,9 @@ def installer_status(path, expected):
     return {'status': 'UPGRADED', 'version': version, 'expected': expected, 'actual': actual}, [str(path)]
 
 
-def run(command, cwd):
-    r = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+def run(command, cwd, *, environment=None):
+    r = subprocess.run(command, cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=60)
     if r.returncode:
         # Renderer diagnostics can contain private instruction text. Keep them
         # out of both the TUI and receipt; identify the failed phase instead.
@@ -181,9 +208,17 @@ def launch_identity(path):
     try:
         resolved = Path(path).resolve(strict=True)
         st = resolved.stat()
-    except OSError:
+    except (OSError, RuntimeError):
         return None
     return {'path': str(resolved), 'size': st.st_size, 'mtime_ns': st.st_mtime_ns}
+
+
+def global_instructions(client):
+    """Observe known instruction file slots without opening them."""
+    if client != 'codex':
+        return {}
+    root = Path(os.environ.get('CODEX_HOME') or Path.home()/'.codex')
+    return {name: launch_identity(root/name) for name in ('AGENTS.md', 'AGENTS.override.md')}
 
 
 def project_trust_digest(source, target, clients):
@@ -218,6 +253,7 @@ def verified_fingerprint(registry_path, declaration, target, head, team_hash, cl
         'team_sha256': team_hash,
         'native_configs': {rel: digest(target / rel) for rel in ['.codex/config.toml', '.trae/traecli.toml']},
         'clients': {name: launch_identity(path) for name, path in clients.items()},
+        'global_instructions': {name: global_instructions(name) for name in clients},
         'client_options_sha256': client_options_sha256,
         'project_trust_sha256': project_trust_sha256,
         'companions': {str(dest.relative_to(target)): digest(dest) for src, dest, current in companions},
@@ -230,11 +266,15 @@ def reusable_receipt(path, fingerprint, native_cwd):
         prior = read_json(path)
     except (OSError, ValueError, RuntimeError):
         return None
-    if prior.get('status') != 'PASS':
+    if (not isinstance(prior, dict) or prior.get('status') != 'PASS'
+            or not isinstance(prior.get('verified_at'), str)):
         return None
     if prior.get('launch_fingerprint') != fingerprint:
         return None
     if prior.get('native_cwd') != str(native_cwd):
+        return None
+    checks = prior.get('checks')
+    if not isinstance(checks, dict) or any(not isinstance(checks.get(client), dict) for client in fingerprint['clients']):
         return None
     return prior
 
@@ -249,26 +289,59 @@ def expected_project_instructions(decl, source, rule_pin, workenv, managed_text=
     return instruction_text(rule_pin, workenv, rules).strip('\n')
 
 
+def inspect_startup(registry_path, cwd, *, check=False):
+    """Report current preparation evidence without applying or probing a client."""
+    return prepare(registry_path, cwd, receipt_name=None, inspect=True, check=check)
+
+
+def inspection(command, source, target, selected, report, fingerprint, *, check, pending):
+    current = {}
+    if fingerprint['project_trust_sha256'] is not None and not pending:
+        for name in RECEIPTS:
+            path = target / '.ai-workbench/project-context' / name
+            candidate = reusable_receipt(path, fingerprint, selected)
+            if candidate and candidate['verified_at'] > current.get('verified_at', ''):
+                current = candidate
+                report['native_observation'] = {'receipt': str(path), 'verified_at': candidate['verified_at']}
+    report['clients'] = {}
+    for client, binary in fingerprint['clients'].items():
+        config = fingerprint['native_configs'][CLIENTS[client]]
+        observed = current.get('checks', {}).get(client, {})
+        report['clients'][client] = {
+            'binary': binary,
+            'configuration': 'present' if config else 'missing',
+            'discovery': 'prior-probe' if observed.get('private_skills') else 'unknown',
+            'loading': 'prior-probe' if observed.get('project_instructions') else 'unknown',
+            'global_injection': {
+                'observed_instruction_files': [name for name, entry in
+                                               fingerprint['global_instructions'][client].items() if entry],
+                'remaining_scope': 'unknown',
+            },
+        }
+    report['status'] = 'READY'
+    options = dict(cwd=source, env=context_io.checkout_environment(), stdin=subprocess.DEVNULL,
+                   capture_output=True, timeout=60)
+    plan = subprocess.run([*command, '--dry-run'], **options)
+    if plan.returncode:
+        report.update(status='BLOCKED', reason='renderer_refused_plan')
+    elif check:
+        result = subprocess.run([*command, '--check', '--dry-run'], **options)
+        report['status'] = 'DRIFT' if result.returncode or pending else 'CURRENT'
+    return report
+
+
 def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options=None,
-            reuse=False, persist_receipt=True, rules_revision=None):
+            reuse=False, persist_receipt=True, rules_revision=None, inspect=False, check=False):
     """Prepare a registered checkout and return its native startup receipt."""
     registry_hash = digest(registry_path)
     registry = read_json(registry_path)
-    if registry.get('version') != 1:
-        raise RuntimeError('unsupported startup registry')
-    target = Path(cwd).resolve(strict=True)
+    selected = Path(cwd).resolve(strict=True)
     # Only an exact Git common-dir registration grants project/trust writes.
-    try:
-        common = str(Path(git(target, 'rev-parse', '--path-format=absolute',
-                              '--git-common-dir')).resolve(strict=True))
-    except RuntimeError:
-        if (target / '.git').exists():
-            raise RuntimeError('checkout Git identity is unavailable')
-        return {'status': 'unregistered', 'cwd': str(target)}
-    entry = registry['projects'].get(common)
-    if entry is None:
-        return {'status': 'unregistered', 'cwd': str(target)}
-    if git(target, 'rev-parse', '--show-toplevel') != str(target):
+    registration = registered_target(registry, selected)
+    if registration is None:
+        return {'status': 'unregistered', 'cwd': str(selected)}
+    target, common, entry = registration
+    if target != selected and not inspect:
         raise RuntimeError('registered startup requires the checkout root')
     source = Path(entry['repo'])
     if source.resolve() != source:
@@ -280,7 +353,8 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
     # Serialize preparation across entry points and older pinned releases,
     # which use this same lock key. Renderer locks protect shared trust files.
     warnings = []
-    with context_io.locks([str(source / '.ai-workbench/botmux-startup')]):
+    lock = nullcontext() if inspect else context_io.locks([str(source / '.ai-workbench/botmux-startup')])
+    with lock:
         pinned(registry_path, registry_hash)
         installed, renderer = installer_status(installer, registry['installer'].get('sha256'))
         installer_identity = installed.get('release_sha256', installed['actual'])
@@ -288,7 +362,13 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
             warnings.append('verified installer version differs from startup registration: ' + installed['version'])
         pinned(declaration, entry['declaration_sha256'])
         decl = read_json(declaration)
-        context_declaration.validate(decl, CLIENTS)
+        declared_clients = context_declaration.validate(decl, CLIENTS)
+        binding, blocked_binding = context_declaration.startup_binding(decl)
+        if blocked_binding:
+            if inspect:
+                return {'status': 'BLOCKED', 'reason': blocked_binding, 'binding': binding,
+                        'source': str(source), 'cwd': str(target), 'common_dir': common}
+            raise RuntimeError(blocked_binding)
         rules_directory = context_declaration.managed_rule_directory(decl, source)
         if rules_directory is None:
             rule_pin, managed_text = entry['pin'], None
@@ -304,9 +384,9 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
             # this explicitly registered artifact, never a tracked team file.
             pinned(source / 'AGENTS.md', entry['team_sha256'])
             for root in {source, target}:
-                if subprocess.run(['git','-C',str(root),'ls-files','--error-unmatch','--','AGENTS.md'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                if context_io.git_checkout(root, 'ls-files', '--error-unmatch', '--', 'AGENTS.md', capture_output=True).returncode == 0:
                     raise RuntimeError('private guidance is Git-tracked')
-                if subprocess.run(['git','-C',str(root),'check-ignore','-q','AGENTS.md']).returncode:
+                if context_io.git_checkout(root, 'check-ignore', '-q', 'AGENTS.md', capture_output=True).returncode:
                     raise RuntimeError('private guidance is not locally excluded')
             team_copy = digest(team_path) is None
         team_hash = entry['team_sha256'] if team_copy else digest(team_path)
@@ -314,7 +394,7 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
         if not team:
             raise RuntimeError('team guidance is empty')
         if team_hash != entry['team_sha256']:
-            tracked = subprocess.run(['git','-C',str(target),'ls-files','--error-unmatch','--','AGENTS.md'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+            tracked = context_io.git_checkout(target, 'ls-files', '--error-unmatch', '--', 'AGENTS.md', capture_output=True).returncode == 0
             if entry.get('private_team_guidance') is True or not tracked:
                 raise RuntimeError('private team guidance requires refresh')
             # Tracked guidance belongs to the selected checkout, including its
@@ -322,28 +402,47 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
         for client, executable in registry['clients'].items():
             if client not in ['codex', 'trae'] or not Path(executable).is_absolute():
                 raise RuntimeError('unsupported client registration')
+            if not Path(executable).is_file() or not os.access(executable, os.X_OK):
+                raise RuntimeError('registered client executable unavailable: ' + client)
         if set(registry['clients']) != {'codex', 'trae'}:
             raise RuntimeError('both native clients must be verified')
         # Existing common-dir exclusions are shared by all worktrees. Never
         # add a broad ignore or trust a parent directory at startup.
-        for rel in ['.codex/config.toml', '.trae/traecli.toml']:
-            if subprocess.run(['git','-C',str(target),'check-ignore','-q',rel]).returncode:
+        for rel in CLIENTS.values():
+            context_io.guard(target / rel)
+            if context_io.git_checkout(target, 'check-ignore', '-q', rel, capture_output=True).returncode:
                 raise RuntimeError('private native path is not locally excluded')
         skill_links = private_skill_links(entry, target)
+        write_targets = {checkout / CLIENTS[client]: 'project-context:' + client
+                         for checkout in {source, target} for client in declared_clients}
+        write_targets.update({Path(global_trust_path(client)): 'project-context:trust:' + client
+                              for client in declared_clients})
+        if entry.get('private_team_guidance') is True:
+            write_targets[team_path] = 'startup registry:private_team_guidance'
+        write_targets.update({target / slot / name: 'startup registry:private_skills'
+                              for slot in SKILL_SLOTS for name in entry.get('private_skills', {})})
         copies = []
         for rel, artifact in entry.get('native_companions', {}).items():
             if artifact.get('worktrees_only') is True and target == source:
                 continue
-            parts = Path(rel).parts
-            if len(parts) < 2 or parts[0] not in ['.trae','.codex'] or '..' in parts or rel in ['.codex/config.toml','.trae/traecli.toml']:
+            relative = Path(rel)
+            parts = relative.parts
+            if len(parts) < 2 or parts[0] not in ['.trae','.codex'] or '..' in parts:
                 raise RuntimeError('invalid native companion target')
-            src, dest = Path(artifact['source']), target / rel
-            pinned(src, artifact['sha256'])
-            if subprocess.run(['git','-C',str(target),'ls-files','--error-unmatch','--',rel], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-                raise RuntimeError('native companion is Git-tracked: ' + rel)
-            if subprocess.run(['git','-C',str(target),'check-ignore','-q',rel]).returncode:
-                raise RuntimeError('native companion is not locally excluded: ' + rel)
+            owner = 'startup registry:native_companions:' + rel
+            rel, dest = relative.as_posix(), target / relative
+            if dest in write_targets:
+                raise RuntimeError(f'write ownership conflict: {dest} ({write_targets[dest]}, {owner})')
+            if rel in CLIENTS.values():
+                raise RuntimeError('invalid native companion target')
+            write_targets[dest] = owner
+            src = Path(artifact['source'])
             current = digest(dest)
+            pinned(src, artifact['sha256'])
+            if context_io.git_checkout(target, 'ls-files', '--error-unmatch', '--', rel, capture_output=True).returncode == 0:
+                raise RuntimeError('native companion is Git-tracked: ' + rel)
+            if context_io.git_checkout(target, 'check-ignore', '-q', rel, capture_output=True).returncode:
+                raise RuntimeError('native companion is not locally excluded: ' + rel)
             if current is not None and current != artifact['sha256'] and artifact.get('seed_only') is not True:
                 raise RuntimeError('native companion conflict; preserve existing file: ' + rel)
             copies.append((src, dest, current))
@@ -357,14 +456,27 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
         # Registry installation is explicit owner authorization for the exact
         # checkout selected within this registered Git repository.
         command += ['--manage-trust']
-        if receipt_name not in ['botmux-startup.json', 'cli-startup.json', 'native-worktree-startup.json']:
+        if not inspect and receipt_name not in RECEIPTS:
             raise RuntimeError('unsupported receipt name')
         probe_options = {
             client: list((client_options or {}).get(client, ()))
             for client in registry['clients']
         }
         options_sha = hashlib.sha256(json.dumps(probe_options, sort_keys=True).encode()).hexdigest()
-        trust_sha = project_trust_digest(source, target, registry['clients']) if reuse else None
+        trust_sha = project_trust_digest(source, target, registry['clients']) if reuse or inspect else None
+        if inspect:
+            fingerprint = verified_fingerprint(registry_path, declaration, target,
+                                               analysis['target_revision'], team_hash, registry['clients'],
+                                               copies, installer_identity, client_options_sha256=options_sha,
+                                               project_trust_sha256=trust_sha, rule_pin=rule_pin)
+            project = {'cwd': str(target), 'native_cwd': str(selected), 'source': str(source),
+                       'common_dir': common, 'target_head': analysis['target_revision'], 'pin': rule_pin,
+                       'registry_sha256': registry_hash, 'declaration_sha256': fingerprint['declaration_sha256'],
+                       'installer': installed, 'private_guidance_pending': team_copy,
+                       'declaration': str(declaration), 'binding': binding, 'declared_clients': declared_clients,
+                       'write_targets': {str(path): owner for path, owner in write_targets.items()}}
+            pending = bool(skill_links or team_copy or any(current is None for _, _, current in copies))
+            return inspection(command, source, target, selected, project, fingerprint, check=check, pending=pending)
         if trust_sha is not None:
             # A direct CLI launch repeats this preflight many times a day; rerun
             # the expensive apply/check/native-loading path only when something
@@ -383,11 +495,12 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
                 verify_private_skills(entry, target, registry['clients']['codex'])
                 if project_trust_digest(source, target, registry['clients']) == trust_sha:
                     return prior
-        run(command + ['--apply'], source)
+        renderer_environment = context_io.checkout_environment()
+        run(command + ['--apply'], source, environment=renderer_environment)
         # The renderer may provision missing trust. Observe it before checking
         # and probing so a later edit cannot become part of this PASS.
         trust_sha = project_trust_digest(source, target, registry['clients'])
-        run(command + ['--check'], source)
+        run(command + ['--check'], source, environment=renderer_environment)
         if team_copy:
             context_io.atomic_write(team_path, (source / 'AGENTS.md').read_bytes(), expected=None)
         for src, dest, current in copies:
@@ -423,10 +536,9 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
                    'cwd':str(target), 'source':str(source), 'common_dir':common,
                    'target_head':analysis['target_revision'], 'pin':rule_pin,
                    'analysis':analysis, 'team_guidance':{'sha256':team_hash, 'differs_from_registration':team_hash != entry['team_sha256']},
+                   'binding':binding,
                    'registry_sha256':digest(registry_path), 'declaration_sha256':digest(declaration),
                    'installer':installed, 'checks':checks, 'warnings':warnings, 'native_companions': {str(dest.relative_to(target)): {'sha256':digest(dest), 'source':str(src), 'created':current is None} for src,dest,current in copies}}
-        if receipt_name not in ['botmux-startup.json', 'cli-startup.json', 'native-worktree-startup.json']:
-            raise RuntimeError('unsupported receipt name')
         receipt['native_cwd'] = str(native_cwd or target)
         receipt['private_guidance_created'] = team_copy
         # Re-read after the writes above: the next launch compares against what

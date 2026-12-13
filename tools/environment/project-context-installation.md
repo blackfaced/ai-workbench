@@ -62,6 +62,21 @@ Project ledger/backups: `<project>/.ai-workbench/project-context/`. Restore with
 
 TOML parser required on every write/check. Python 3.11+ supplies `tomllib`; older Python needs an explicitly provisioned `tomli`. No parser means refusal, not a placement-only PASS. Cooperating operations lock by ledger/native/trust resources; ordinary editor races are checked by a pre-replace digest but the final check/rename race cannot be eliminated portably. This is not a transaction across multiple files; an I/O failure can leave a backed-up applied prefix. Plans may create diagnostic lock files only, not project/trust configuration.
 
+## Inspect registered startup
+
+Use the same registry as the active startup entry and pass the directory from which the client would start.
+
+```sh
+setup-aiwb-context --startup-registry "$registry" --repo "$cwd"
+setup-aiwb-context --startup-registry "$registry" --repo "$cwd" --check
+```
+
+Both commands select the configuration by Git common directory and use the startup renderer's read-only plan. The output identifies the actual worktree, registered declaration, rules pin, verified installer identity and target owners. Git environment overrides that redirect the checkout or index cause a refusal. The plan returns `READY` when preparation is feasible. `--check` reports `CURRENT` for up-to-date configuration and `DRIFT` for pending changes. A refusal or an unregistered checkout exits nonzero.
+
+In the pinned project declaration, `startupContext` optionally selects an `identityRef` and `memoryRef`. Use opaque references. A missing identity reference in this opt-in object blocks registered preparation. The project may record a `quota` observation of `available`, `insufficient` or `unknown` and a `quotaEvidenceRef`. An explicit `insufficient` observation blocks preparation for that project until the owner updates the pinned declaration. The report records reference presence and the supplied observation. Native clients retain authentication and authorization. For field presence checks in separately selected credential sources, use [managed preflight](managed-preflight.md).
+
+`configuration` describes file presence. `discovery` and `loading` can report `prior-probe` only with a matching startup receipt and time. The inspector launches no client. It can identify known Codex global instruction file slots from metadata and marks the remaining global scope `unknown`.
+
 ## Authorized Botmux startup integration
 
 The installed release also carries `botmux_context.py`. Its opt-in [startup gate](../../skills/setup-aiwb/references/botmux-startup.md) uses Botmux's existing local launch-shell slot to call this renderer before native client exec. Project/trust writes remain limited to registered Git common-dir identities and the exact selected checkout. It does not install a Git hook or create an agent loop.
