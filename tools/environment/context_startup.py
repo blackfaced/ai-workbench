@@ -1,4 +1,5 @@
 """Prepare registered checkouts before native client startup."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import datetime
 import hashlib
@@ -27,6 +28,50 @@ def git(root, *args):
     if r.returncode:
         raise RuntimeError('Git identity check failed')
     return r.stdout.strip()
+
+
+def git_tracked(root, paths):
+    """Return the subset of relative POSIX paths tracked by Git (exact or directory prefix)."""
+    unique = list(dict.fromkeys(paths))
+    if not unique:
+        return set()
+    if any(not p or '\0' in p for p in unique):
+        raise RuntimeError('invalid Git path')
+    r = context_io.git_checkout(
+        root, 'ls-files', '-z', '--', *(':(literal)' + p for p in unique),
+        capture_output=True, text=True, encoding='utf-8',
+    )
+    if r.returncode:
+        raise RuntimeError('Git identity check failed')
+    tracked_files = [p for p in r.stdout.split('\0') if p]
+    if not tracked_files:
+        return set()
+    exact = set(tracked_files)
+    ancestors = set()
+    for item in tracked_files:
+        parts = item.split('/')
+        for i in range(1, len(parts)):
+            ancestors.add('/'.join(parts[:i]))
+    return {rel for rel in unique if rel in exact or rel in ancestors}
+
+
+def git_ignored(root, paths):
+    """Return the subset of relative POSIX paths ignored by Git."""
+    unique = list(dict.fromkeys(paths))
+    if not unique:
+        return set()
+    if any(not p or '\0' in p for p in unique):
+        raise RuntimeError('invalid Git path')
+    payload = '\0'.join(unique) + '\0'
+    r = context_io.git_checkout(
+        root, 'check-ignore', '--stdin', '-z',
+        input=payload, capture_output=True, text=True, encoding='utf-8',
+    )
+    if r.returncode not in (0, 1):
+        raise RuntimeError('Git ignore check failed')
+    if r.returncode == 1 or not r.stdout:
+        return set()
+    return {p for p in r.stdout.split('\0') if p}
 
 
 def read_json(path):
@@ -63,12 +108,11 @@ def registered_target(registry, cwd):
     return (Path(root).resolve(), common, entry) if entry is not None else None
 
 
-def private_skill_links(entry, target):
-    """Preflight every registered package and both discovery entries before writing."""
-    links = {}
+def _validate_private_skill_slots(entry, target):
     packages = entry.get('private_skills', {})
     if not isinstance(packages, dict):
         raise RuntimeError('private_skills must map names to pinned packages')
+    slots = []
     for name, package in packages.items():
         if not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', name):
             raise RuntimeError('invalid private skill name')
@@ -89,16 +133,35 @@ def private_skill_links(entry, target):
             rel = f'{discovery}/{name}'
             dest = target / rel
             context_io.guard(dest.parent, writable=False)
-            if git(target, 'ls-files', '--', rel) or context_io.git_checkout(
-                    target, 'check-ignore', '-q', '--', rel, capture_output=True).returncode:
-                raise RuntimeError('private skill entry must be untracked and excluded: ' + rel)
-            if dest == source or (dest.is_symlink() and dest.resolve() == source):
-                continue
-            if dest.exists() or dest.is_symlink():
-                raise RuntimeError('private skill entry conflict: ' + rel)
-            context_io.guard_write(dest)
-            links[dest] = source
+            slots.append((rel, dest, source))
+    return slots
+
+
+def _resolve_private_skill_links(slots, target, *, tracked=None, ignored=None):
+    if not slots:
+        return {}
+    rels = [rel for rel, _, _ in slots]
+    if tracked is None:
+        tracked = git_tracked(target, rels)
+    if ignored is None:
+        ignored = git_ignored(target, rels)
+    links = {}
+    for rel, dest, source in slots:
+        if rel in tracked or rel not in ignored:
+            raise RuntimeError('private skill entry must be untracked and excluded: ' + rel)
+        if dest == source or (dest.is_symlink() and dest.resolve() == source):
+            continue
+        if dest.exists() or dest.is_symlink():
+            raise RuntimeError('private skill entry conflict: ' + rel)
+        context_io.guard_write(dest)
+        links[dest] = source
     return links
+
+
+def private_skill_links(entry, target, *, tracked=None, ignored=None):
+    """Preflight every registered package and both discovery entries before writing."""
+    slots = _validate_private_skill_slots(entry, target)
+    return _resolve_private_skill_links(slots, target, tracked=tracked, ignored=ignored)
 
 
 def verify_private_skills(entry, target, binary):
@@ -116,6 +179,51 @@ def verify_private_skills(entry, target, binary):
         if paths != {Path(package['source']) / 'SKILL.md'}:
             raise RuntimeError('private skill absent or ambiguous in client discovery: ' + name)
     return {name: True for name in packages}
+
+
+def _probe_prompt_input(executable, options, cwd, *, instructions, rule_pin, team):
+    raw = run([executable, *options, 'debug', 'prompt-input',
+               'Read-only startup context verification.'], cwd)
+    return match_prompt_input(
+        json.loads(raw), project_instructions=instructions,
+        rule_pin=rule_pin, team_guidance=team,
+    )
+
+
+def verify_native_clients(entry, target, native_cwd, clients, probe_options,
+                          *, instructions, rule_pin, team):
+    """Run read-only native prompt-input and private-skill probes in parallel."""
+    client_order = list(clients.items())
+    has_private_skills = bool(entry.get('private_skills')) and 'codex' in clients
+    max_workers = max(1, len(client_order) + (1 if has_private_skills else 0))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        prompt_futures = {
+            client: pool.submit(
+                _probe_prompt_input, executable, probe_options[client], native_cwd,
+                instructions=instructions, rule_pin=rule_pin, team=team,
+            )
+            for client, executable in client_order
+        }
+        skills_future = (
+            pool.submit(verify_private_skills, entry, target, clients['codex'])
+            if has_private_skills else None
+        )
+        checks = {}
+        probe_warnings = []
+        for client, _ in client_order:
+            checks[client] = prompt_futures[client].result()
+            # Project instructions and rule pin are core context: their
+            # absence blocks startup. Team guidance (AGENTS.md) is best-effort:
+            # clients may truncate oversized AGENTS.md during prompt assembly,
+            # so a missing full-text match warns instead of blocking.
+            hard = [k for k, v in checks[client].items() if not v and k != 'team_guidance']
+            if hard:
+                raise RuntimeError('native context loading failed: ' + client + ' (' + ', '.join(hard) + ')')
+            if not checks[client]['team_guidance']:
+                probe_warnings.append('team guidance not fully loaded: ' + client)
+            if client == 'codex' and skills_future is not None:
+                checks[client]['private_skills'] = skills_future.result()
+    return checks, probe_warnings
 
 
 def active_installer(base, path, expected, actual, version=None):
@@ -342,7 +450,7 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
     source = Path(entry['repo'])
     if source.resolve() != source:
         raise RuntimeError('source repository must use its canonical path')
-    if str(Path(git(source, 'rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()) != common:
+    if source != target and str(Path(git(source, 'rev-parse', '--path-format=absolute', '--git-common-dir')).resolve()) != common:
         raise RuntimeError('source repository identity drift')
     declaration = Path(entry['declaration'])
     installer = Path(registry['installer']['path'])
@@ -379,10 +487,10 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
             # Some owners maintain locally excluded AGENTS.md. Provision only
             # this explicitly registered artifact, never a tracked team file.
             pinned(source / 'AGENTS.md', entry['team_sha256'])
-            for root in {source, target}:
-                if context_io.git_checkout(root, 'ls-files', '--error-unmatch', '--', 'AGENTS.md', capture_output=True).returncode == 0:
+            for root in dict.fromkeys((source, target)):
+                if 'AGENTS.md' in git_tracked(root, ['AGENTS.md']):
                     raise RuntimeError('private guidance is Git-tracked')
-                if context_io.git_checkout(root, 'check-ignore', '-q', 'AGENTS.md', capture_output=True).returncode:
+                if 'AGENTS.md' not in git_ignored(root, ['AGENTS.md']):
                     raise RuntimeError('private guidance is not locally excluded')
             team_copy = digest(team_path) is None
         team_hash = entry['team_sha256'] if team_copy else digest(team_path)
@@ -390,8 +498,8 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
         if not team:
             raise RuntimeError('team guidance is empty')
         if team_hash != entry['team_sha256']:
-            tracked = context_io.git_checkout(target, 'ls-files', '--error-unmatch', '--', 'AGENTS.md', capture_output=True).returncode == 0
-            if entry.get('private_team_guidance') is True or not tracked:
+            tracked_team = 'AGENTS.md' in git_tracked(target, ['AGENTS.md'])
+            if entry.get('private_team_guidance') is True or not tracked_team:
                 raise RuntimeError('private team guidance requires refresh')
             # Tracked guidance belongs to the selected checkout, including its
             # local edits. Verify native loading of this content; never replace it.
@@ -404,11 +512,10 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
             raise RuntimeError('both native clients must be verified')
         # Existing common-dir exclusions are shared by all worktrees. Never
         # add a broad ignore or trust a parent directory at startup.
-        for rel in CLIENTS.values():
+        client_paths = list(CLIENTS.values())
+        for rel in client_paths:
             context_io.guard(target / rel, writable=False)
-            if context_io.git_checkout(target, 'check-ignore', '-q', rel, capture_output=True).returncode:
-                raise RuntimeError('private native path is not locally excluded')
-        skill_links = private_skill_links(entry, target)
+        skill_slots = _validate_private_skill_slots(entry, target)
         write_targets = {}
 
         def claim(path, owner):
@@ -439,15 +546,24 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
             claim(dest, owner)
             if rel in CLIENTS.values():
                 raise RuntimeError('invalid native companion target')
+            context_io.guard(dest, writable=False)
             companions.append((rel, dest, artifact))
+        skill_rels = [rel for rel, _, _ in skill_slots]
+        companion_rels = [rel for rel, _, _ in companions]
+        ignored = git_ignored(target, [*client_paths, *skill_rels, *companion_rels])
+        tracked = git_tracked(target, [*skill_rels, *companion_rels])
+        for rel in client_paths:
+            if rel not in ignored:
+                raise RuntimeError('private native path is not locally excluded')
+        skill_links = _resolve_private_skill_links(skill_slots, target, tracked=tracked, ignored=ignored)
         copies = []
         for rel, dest, artifact in companions:
             src = Path(artifact['source'])
             current = digest(dest)
             pinned(src, artifact['sha256'])
-            if context_io.git_checkout(target, 'ls-files', '--error-unmatch', '--', rel, capture_output=True).returncode == 0:
+            if rel in tracked:
                 raise RuntimeError('native companion is Git-tracked: ' + rel)
-            if context_io.git_checkout(target, 'check-ignore', '-q', rel, capture_output=True).returncode:
+            if rel not in ignored:
                 raise RuntimeError('native companion is not locally excluded: ' + rel)
             if current is not None and current != artifact['sha256'] and artifact.get('seed_only') is not True:
                 raise RuntimeError('native companion conflict; preserve existing file: ' + rel)
@@ -524,25 +640,11 @@ def prepare(registry_path, cwd, *, receipt_name, native_cwd=None, client_options
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.symlink_to(package, target_is_directory=True)
         instructions = expected_project_instructions(decl, source, rule_pin, entry['workenv'], managed_text)
-        checks = {}
-        for client, executable in registry['clients'].items():
-            raw = run([executable, *probe_options[client], 'debug', 'prompt-input',
-                       'Read-only startup context verification.'], native_cwd or target)
-            checks[client] = match_prompt_input(
-                json.loads(raw), project_instructions=instructions,
-                rule_pin=rule_pin, team_guidance=team,
-            )
-            # Project instructions and rule pin are core context: their
-            # absence blocks startup. Team guidance (AGENTS.md) is best-effort:
-            # clients may truncate oversized AGENTS.md during prompt assembly,
-            # so a missing full-text match warns instead of blocking.
-            hard = [k for k, v in checks[client].items() if not v and k != 'team_guidance']
-            if hard:
-                raise RuntimeError('native context loading failed: ' + client + ' (' + ', '.join(hard) + ')')
-            if not checks[client]['team_guidance']:
-                warnings.append('team guidance not fully loaded: ' + client)
-            if client == 'codex' and entry.get('private_skills'):
-                checks[client]['private_skills'] = verify_private_skills(entry, target, executable)
+        checks, probe_warnings = verify_native_clients(
+            entry, target, native_cwd or target, registry['clients'], probe_options,
+            instructions=instructions, rule_pin=rule_pin, team=team,
+        )
+        warnings.extend(probe_warnings)
         if trust_sha is not None and trust_sha != project_trust_digest(source, target, registry['clients']):
             raise RuntimeError('project trust changed during startup verification')
         receipt = {'status':'PASS', 'verified_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),
