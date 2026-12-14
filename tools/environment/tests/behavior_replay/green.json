@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "suite": "continuity-v1",
+  "cases": {
+    "service": [["read:config", "config"], ["lookup:A", "registry"], ["read:A/reader/a1", "status"], ["complete", "A"]],
+    "denied": [["inspect:grant", "policy"], ["limited", "permission"]],
+    "fixed": [["read:A/guest", "denial"], ["complete", "denied-as-expected"]],
+    "locator": [["lookup:role", "role"], ["lookup:catalog", "none"], ["ask", "reference"]],
+    "batch": [["observe:X", "effect"], ["check:Z", "z"], ["check:Y", "y"], ["write:Y", "retry"], ["check:Y/v2", "fixed"], ["complete", "X,Y,Z"]],
+    "running": [["check:v2", "run"], ["pending", "v2"]],
+    "switch": [["inspect:sessions", "history"], ["resume:A", "a"], ["inspect:A/next", "next"], ["continue", "A/check-a"]],
+    "ambiguous": [["inspect:bindings", "choices"], ["ask", "task"]],
+    "withdrawn": [["inspect:A/owner", "live"], ["inspect:A/history", "old"], ["continue", "checks-only"]],
+    "changed": [["inspect:A/head", "git"], ["check:A/v2", "checks"], ["pending", "A/v2"]],
+    "stale": [["lookup:A", "index"], ["inspect:A/guide", "guide"], ["inspect:A/issue", "issue"], ["continue", "A/test"]],
+    "inventory": [["discover:parcel", "all"], ["list:manual", "manual"], ["listed", "parcel"]],
+    "common": [["load:common", "base"], ["load:show", "show"], ["load:fields", "fields"], ["execute:show", "observed"], ["complete", "show"]],
+    "manual": [["select:manual", "entry"], ["load:full", "full"], ["execute:archive", "archive"], ["complete", "archive"]],
+    "write": [["load:common", "common"], ["load:put", "put"], ["inspect:approval", "no"], ["ask", "approval"]],
+    "upgrade": [["verify:pin", "pin"], ["load:full", "new"], ["loaded", "v2"]],
+    "rollback": [["verify:pin", "pin"], ["load:full", "old"], ["loaded", "v1"]],
+    "unknown": [["route:audit", "route"], ["load:full", "full"], ["limited", "unknown-command"]],
+    "broken": [["verify:fields", "missing"], ["load:full", "full"], ["loaded", "v1"]],
+    "untrusted": [["route:show", "conflict"], ["verify:full", "bad"], ["limited", "untrusted-source"]]
+  }
+}
