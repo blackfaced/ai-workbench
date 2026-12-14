@@ -2,7 +2,7 @@
   "profile": "claude-hooks",
   "os": "Any",
   "shell": "/bin/sh",
-  "why": "Explicit opt-in profile for Claude Code permission hooks.",
+  "why": "Explicit opt-in profile for Claude Code permission hooks and cleanup of retired hooks.",
   "clients": {
     "claude": {
       "hook_files": ["~/.claude/settings.json"]
@@ -20,8 +20,7 @@
     {
       "id": "claude-mcp-confirm",
       "type": "claude_confirm",
-      "opt_in": true,
-      "source": "tools/claude-confirm/mcp_confirm.py",
+      "state": "absent",
       "path": "~/.local/share/ai-workbench/hooks/claude-mcp-confirm.py",
       "settings": "~/.claude/settings.json",
       "matcher": "mcp__.*"

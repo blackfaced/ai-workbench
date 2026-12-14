@@ -85,7 +85,7 @@ Profile（`profiles/*.json`）声明以下组件：
 | `tool` | 一个受管可执行文件的**归属与身份** | 缺失且 Profile 登记了已验证的 `install_cmd` → 装；版本低于 `min_version` 且登记了 `update_cmd` → 更新，装完/更新完**重新探测版本**再判定；`install_via` 表示它由本次计划里的某个 installer 兜底；三者都没有就报「无已验证渠道」，交给人。不做渠道迁移、不承诺降级 |
 | `skill` | 第一方 Skill 的完整 `SKILL.md` 真源（YAML 头 + 正文，可带 `files` 附带文件） | `body` 指向完整文件时原样分发、不配置 `frontmatter`；历史分离格式仍支持 `frontmatter` + 正文，双头配置明确报错；`files` 携带客户端专属界面/策略（如将 `clients/openai.yaml` 分发为 `agents/openai.yaml`）；依赖不满足就跳过并说明原因；`stale_copies` 见下 |
 | `installer` | 包住一个已存在的安装器 | v1 只有 macOS 的 `brew bundle`，`--no-upgrade`：只保证「装了」，不隐式升级 |
-| `claude_confirm` | 一个受管确认脚本和 Claude 设置中的单条 `PreToolUse` hook | 显式选择才安装；保留其他 JSON 字段与 hook，拒绝无归属、重复或修改过的同名注册 |
+| `claude_confirm` | 一个受管确认脚本和 Claude 设置中的单条 `PreToolUse` hook | 显式选择才安装（支持 `state: "absent"` 清理退役组件）；保留其他 JSON 字段与 hook，拒绝无归属、重复或修改过的同名注册 |
 
 ### Claude 命令确认 hook
 
@@ -97,7 +97,7 @@ python3 tools/environment/env.py apply --profile claude-hooks --only claude-conf
 python3 tools/environment/env.py check --profile claude-hooks --only claude-confirm
 ```
 
-Bash hook 对识别出的 Python 测试、文件检查、配置的只读查询和直接脚本文件调用返回 `allow`。它也支持 Git 检查、常规 fetch 和 push、分支和工作树创建，以及 Helm 检查、本地模板渲染和查询。其他调用由 Claude Code 的权限模式、规则和其他 hook 决定。通用 Profile 也提供独立的 `claude-mcp-confirm` 组件。它保留既有 MCP hook 的注册兼容性，消息和提及仍由 Claude Code 处理。
+Bash hook 对识别出的 Python 测试、文件检查、配置的只读查询和直接脚本文件调用返回 `allow`。它也支持 Git 检查、常规 fetch 和 push、分支和工作树创建，以及 Helm 检查、本地模板渲染和查询。其他调用由 Claude Code 的权限模式、规则和其他 hook 决定。通用 Profile 中的 `claude-mcp-confirm` 已退役（`state: "absent"`）：新安装不再注册 MCP `PreToolUse` hook，已有安装可通过 `--profile claude-hooks --only claude-mcp-confirm`（或默认 `--profile claude-hooks`）在证明归属后安全移除并支持 `restore` 回滚，消息和提及仍由 Claude Code 或其他 hook 处理。
 
 安装会在用户数据目录写入脚本，并向 Claude 用户设置追加受管 hook 组。JSON 会重新排版，其他字段和 hook 保持原值。设置文件无效、存在重复键、目标为符号链接或注册冲突时，安装会报错。备份目录权限为 `0700`，Claude 设置备份为 `0600`。记录 `apply` 输出的备份名，用于预览和执行回滚。
 

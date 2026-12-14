@@ -42,24 +42,33 @@ class ClaudeConfirmLifecycle(unittest.TestCase):
         return self.box.latest_backup()
 
     def configure_both_hooks(self):
-        source = Path(__file__).resolve().parents[2] / 'claude-confirm' / 'mcp_confirm.py'
-        shutil.copy2(source, Path(self.box.repo) / 'tools/claude-confirm/mcp_confirm.py')
-        profile = Path(__file__).resolve().parents[1] / 'profiles/claude-hooks.json'
-        self.box.profile(json.loads(profile.read_text()))
-        return Path(self.box.home) / '.local/share/ai-workbench/hooks/claude-mcp-confirm.py'
+        extra_src = Path(self.box.repo) / 'tools/claude-confirm/extra_confirm.py'
+        extra_src.write_text('#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n')
+        extra_component = {
+            'id': 'claude-extra-confirm',
+            'type': 'claude_confirm',
+            'opt_in': True,
+            'source': 'tools/claude-confirm/extra_confirm.py',
+            'path': '~/.local/share/ai-workbench/hooks/claude-extra-confirm.py',
+            'settings': '~/.claude/settings.json',
+            'matcher': 'Read',
+        }
+        self.box.profile(base_profile([self.component, extra_component], clients={
+            'claude': {'hook_files': ['~/.claude/settings.json']}}))
+        return Path(self.box.home) / '.local/share/ai-workbench/hooks/claude-extra-confirm.py'
 
     def test_both_hooks_install_check_and_restore_in_one_run(self):
-        mcp_script = self.configure_both_hooks()
-        selection = ('--only', 'claude-confirm', '--only', 'claude-mcp-confirm')
+        extra_script = self.configure_both_hooks()
+        selection = ('--only', 'claude-confirm', '--only', 'claude-extra-confirm')
         rc, out = self.run_env('plan', *selection)
         self.assertEqual(rc, 0, out)
         rc, out = self.run_env('apply', *selection)
         self.assertEqual(rc, 0, out)
         backup = self.box.latest_backup()
         groups = json.loads(self.settings.read_text())['hooks']['PreToolUse']
-        self.assertEqual([g['matcher'] for g in groups], ['Bash|PowerShell', 'mcp__.*'])
+        self.assertEqual([g['matcher'] for g in groups], ['Bash|PowerShell', 'Read'])
         self.assertTrue(self.script.is_file())
-        self.assertTrue(mcp_script.is_file())
+        self.assertTrue(extra_script.is_file())
         rc, out = self.run_env('check', *selection)
         self.assertEqual(rc, 0, out)
         rc, out = self.run_env('apply', *selection)
@@ -68,15 +77,15 @@ class ClaudeConfirmLifecycle(unittest.TestCase):
         rc, out = self.box.run('restore', '--backup', backup)
         self.assertEqual(rc, 0, out)
         self.assertFalse(self.script.exists())
-        self.assertFalse(mcp_script.exists())
+        self.assertFalse(extra_script.exists())
         self.assertFalse(self.settings.exists())
 
     def test_both_hooks_restore_existing_settings_and_unrelated_edits(self):
-        mcp_script = self.configure_both_hooks()
+        extra_script = self.configure_both_hooks()
         before = {'theme': 'light', 'hooks': {'PreToolUse': [
-            {'matcher': 'Read', 'hooks': [{'type': 'command', 'command': 'existing-hook'}]}]}}
+            {'matcher': 'Write', 'hooks': [{'type': 'command', 'command': 'existing-hook'}]}]}}
         self.settings.write_text(json.dumps(before))
-        selection = ('--only', 'claude-confirm', '--only', 'claude-mcp-confirm')
+        selection = ('--only', 'claude-confirm', '--only', 'claude-extra-confirm')
         rc, out = self.run_env('apply', *selection)
         self.assertEqual(rc, 0, out)
         backup = self.box.latest_backup()
@@ -89,10 +98,10 @@ class ClaudeConfirmLifecycle(unittest.TestCase):
         before['theme'] = 'dark'
         self.assertEqual(json.loads(self.settings.read_text()), before)
         self.assertFalse(self.script.exists())
-        self.assertFalse(mcp_script.exists())
+        self.assertFalse(extra_script.exists())
 
     def test_both_hooks_reject_external_edit_between_registrations(self):
-        mcp_script = self.configure_both_hooks()
+        extra_script = self.configure_both_hooks()
         path = Path(self.box.env_dir) / 'env.py'
         spec = importlib.util.spec_from_file_location('environment_shared_settings', path)
         module = importlib.util.module_from_spec(spec)
@@ -111,12 +120,12 @@ class ClaudeConfirmLifecycle(unittest.TestCase):
             with mock.patch.object(module, 'write_claude_settings', side_effect=external_edit):
                 with contextlib.redirect_stdout(output):
                     rc = module.main(['apply', '--profile', 'harness', '--only', 'claude-confirm',
-                                      '--only', 'claude-mcp-confirm'])
+                                      '--only', 'claude-extra-confirm'])
         self.assertNotEqual(rc, 0)
         self.assertIn('changed after planning', output.getvalue())
         self.assertEqual(json.loads(self.settings.read_text())['theme'], 'external edit')
         self.assertTrue(self.script.is_file())
-        self.assertFalse(mcp_script.exists())
+        self.assertFalse(extra_script.exists())
 
     def test_opt_in_first_install_check_and_restore(self):
         rc, out = self.run_env('plan')
@@ -139,42 +148,379 @@ class ClaudeConfirmLifecycle(unittest.TestCase):
         self.assertFalse(self.settings.exists())
         self.assertNotIn('claude-confirm:registration', self.box.state()['components'])
 
-    def test_mcp_component_install_check_and_restore_preserves_bash_hook(self):
-        self.install()
-        before = json.loads(self.settings.read_text())
-        source = Path(__file__).resolve().parents[2] / 'claude-confirm' / 'mcp_confirm.py'
-        copied = Path(self.box.repo) / 'tools/claude-confirm/mcp_confirm.py'
-        shutil.copy2(source, copied)
-        target = Path(self.box.home) / '.local/share/ai-workbench/hooks/claude-mcp-confirm.py'
+    def load_portable_hooks_profile(self):
         profile_path = Path(__file__).resolve().parents[1] / 'profiles/claude-hooks.json'
         portable = json.loads(profile_path.read_text())
-        self.assertEqual(portable['os'], 'Any')
-        self.assertEqual(portable['components'][0], self.component)
-        self.assertEqual(portable['components'][1]['matcher'], 'mcp__.*')
-        self.assertTrue(all(item['opt_in'] for item in portable['components']))
         self.box.profile(portable)
+        return portable
+
+    def install_legacy_mcp_hook(self, script_text='#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n'):
+        legacy_source = Path(self.box.repo) / 'tools/claude-confirm/legacy_mcp_confirm.py'
+        legacy_source.write_text(script_text)
+        legacy_mcp = {
+            'id': 'claude-mcp-confirm',
+            'type': 'claude_confirm',
+            'opt_in': True,
+            'source': 'tools/claude-confirm/legacy_mcp_confirm.py',
+            'path': '~/.local/share/ai-workbench/hooks/claude-mcp-confirm.py',
+            'settings': '~/.claude/settings.json',
+            'matcher': 'mcp__.*',
+        }
+        self.box.profile(base_profile([self.component, legacy_mcp], clients={
+            'claude': {'hook_files': ['~/.claude/settings.json']}}))
         rc, out = self.run_env('apply', '--only', 'claude-mcp-confirm')
         self.assertEqual(rc, 0, out)
         backup = self.box.latest_backup()
+        return Path(self.box.home) / '.local/share/ai-workbench/hooks/claude-mcp-confirm.py', backup
+
+    def test_fresh_install_does_not_register_retired_mcp_hook(self):
+        portable = self.load_portable_hooks_profile()
+        self.assertEqual(portable['os'], 'Any')
+        self.assertEqual(portable['components'][0], self.component)
+        mcp_comp = portable['components'][1]
+        self.assertEqual(mcp_comp['id'], 'claude-mcp-confirm')
+        self.assertEqual(mcp_comp['state'], 'absent')
+        self.assertEqual(mcp_comp['matcher'], 'mcp__.*')
+        self.assertNotIn('source', mcp_comp)
+        mcp_target = Path(self.box.home) / '.local/share/ai-workbench/hooks/claude-mcp-confirm.py'
+        for args in ((), ('--only', 'claude-mcp-confirm')):
+            with self.subTest(args=args):
+                rc, out = self.run_env('plan', *args)
+                self.assertEqual(rc, 0, out)
+                self.assertIn('retired hook is already absent', out)
+                rc, out = self.run_env('apply', *args)
+                self.assertEqual(rc, 0, out)
+                self.assertIn('无变更', out)
+                rc, out = self.run_env('check', *args)
+                self.assertEqual(rc, 0, out)
+                self.assertFalse(self.settings.exists())
+                self.assertFalse(mcp_target.exists())
+        rc, out = self.run_env('apply', '--only', 'claude-confirm')
+        self.assertEqual(rc, 0, out)
         groups = json.loads(self.settings.read_text())['hooks']['PreToolUse']
-        self.assertEqual(groups[0], before['hooks']['PreToolUse'][0])
-        self.assertEqual(groups[1]['matcher'], 'mcp__.*')
-        self.assertTrue(target.is_file())
-        for tool, payload, expected in [('mcp__lark__send_message', {'text': 'hello'}, None),
-                                        ('mcp__tracker__comment_create', {'body': '@someone'}, None),
-                                        ('mcp__tracker__search', {'query': 'hello'}, None)]:
-            event = {'tool_name': tool, 'tool_input': payload}
-            result = subprocess.run([sys.executable, str(target)], input=json.dumps(event),
-                                    text=True, capture_output=True, check=True)
-            decision = json.loads(result.stdout)['hookSpecificOutput']['permissionDecision'] if result.stdout else None
-            self.assertEqual(decision, expected)
+        self.assertEqual([g['matcher'] for g in groups], ['Bash|PowerShell'])
+        self.assertFalse(mcp_target.exists())
+
+    def test_retired_mcp_hook_migration_and_restore_preserves_bash_and_unrelated_hooks(self):
+        unrelated_read = {'matcher': 'Read', 'hooks': [{'type': 'command', 'command': 'existing-hook'}]}
+        unrelated_mcp = {'matcher': 'mcp__other__.*', 'hooks': [{'type': 'command', 'command': 'custom-mcp-hook'}]}
+        self.settings.write_text(json.dumps({
+            'theme': 'light',
+            'hooks': {'PreToolUse': [unrelated_read]},
+        }))
+        self.install()
+        mcp_script, legacy_backup = self.install_legacy_mcp_hook()
+        original_script_bytes = mcp_script.read_bytes()
+        # Append an unrelated MCP hook after the managed one so index restoration is verified too.
+        before_migration = json.loads(self.settings.read_text())
+        before_migration['hooks']['PreToolUse'].append(unrelated_mcp)
+        self.settings.write_text(json.dumps(before_migration))
+        self.assertEqual(
+            [g['matcher'] for g in before_migration['hooks']['PreToolUse']],
+            ['Read', 'Bash|PowerShell', 'mcp__.*', 'mcp__other__.*'],
+        )
+        self.load_portable_hooks_profile()
+
+        rc, out = self.run_env('check')
+        self.assertNotEqual(rc, 0, out)
+        rc, out = self.run_env('plan', '--only', 'claude-mcp-confirm')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('remove retired Claude PreToolUse hook', out)
+        self.assertIn('remove retired hook script', out)
+        self.assertIn('需要人处理 0 项', out)
+
+        rc, out = self.run_env('apply', '--only', 'claude-mcp-confirm')
+        self.assertEqual(rc, 0, out)
+        migration_backup = self.box.latest_backup()
+        self.assertNotEqual(migration_backup, legacy_backup)
+
+        after = json.loads(self.settings.read_text())
+        self.assertEqual(after['theme'], 'light')
+        self.assertEqual(
+            [g['matcher'] for g in after['hooks']['PreToolUse']],
+            ['Read', 'Bash|PowerShell', 'mcp__other__.*'],
+        )
+        self.assertFalse(mcp_script.exists())
+        self.assertTrue(self.script.is_file())
+        state_components = self.box.state()['components']
+        self.assertNotIn('claude-mcp-confirm:registration', state_components)
+        self.assertNotIn('claude-mcp-confirm:script', state_components)
+        self.assertIn('claude-confirm:registration', state_components)
+        self.assertIn('claude-confirm:script', state_components)
+
+        backup_dir = Path(self.box.home) / '.ai-workbench/environment/backups' / migration_backup
+        self.assertEqual(backup_dir.stat().st_mode & 0o777, 0o700)
+        manifest = json.loads((backup_dir / 'manifest.json').read_text())
+        hook_entry = next(e for e in manifest['entries'] if e['kind'] == 'json_hook')
+        self.assertEqual(hook_entry['json_hook']['action'], 'remove')
+        self.assertEqual((backup_dir / hook_entry['backup_file']).stat().st_mode & 0o777, 0o600)
+
+        rc, out = self.run_env('check')
+        self.assertEqual(rc, 0, out)
+        rc, out = self.run_env('apply', '--only', 'claude-mcp-confirm')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('无变更', out)
+
+        # User edits settings after migration; restore must preserve those edits.
+        after['theme'] = 'dark'
+        after['hooks']['PreToolUse'].append({'matcher': 'Write', 'hooks': []})
+        self.settings.write_text(json.dumps(after))
+
+        rc, out = self.box.run('restore', '--backup', migration_backup, '--dry-run')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('恢复被移除的受管 hook 条目', out)
+
+        rc, out = self.box.run('restore', '--backup', migration_backup)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(mcp_script.is_file())
+        self.assertEqual(mcp_script.read_bytes(), original_script_bytes)
+        restored = json.loads(self.settings.read_text())
+        self.assertEqual(restored['theme'], 'dark')
+        self.assertEqual(
+            [g['matcher'] for g in restored['hooks']['PreToolUse']],
+            ['Read', 'Bash|PowerShell', 'mcp__.*', 'mcp__other__.*', 'Write'],
+        )
+        restored_state = self.box.state()['components']
+        self.assertIn('claude-mcp-confirm:registration', restored_state)
+        self.assertIn('claude-mcp-confirm:script', restored_state)
+
+        # Ownership is restored, so plan can cleanly propose migration again.
+        rc, out = self.run_env('plan', '--only', 'claude-mcp-confirm')
+        self.assertEqual(rc, 0, out)
+        self.assertIn('需要人处理 0 项', out)
+        self.assertIn('remove retired Claude PreToolUse hook', out)
+
+    def test_retired_mcp_hook_migration_when_only_hook_and_restore(self):
+        mcp_script, _legacy_backup = self.install_legacy_mcp_hook()
+        before = json.loads(self.settings.read_text())
+        self.load_portable_hooks_profile()
+
+        rc, out = self.run_env('apply')
+        self.assertEqual(rc, 0, out)
+        migration_backup = self.box.latest_backup()
+        self.assertFalse(mcp_script.exists())
+        self.assertEqual(json.loads(self.settings.read_text()), {})
+        rc, out = self.run_env('check')
+        self.assertEqual(rc, 0, out)
+
+        rc, out = self.box.run('restore', '--backup', migration_backup)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(mcp_script.is_file())
+        self.assertEqual(json.loads(self.settings.read_text()), before)
+
+    def test_retired_mcp_hook_combined_with_claude_confirm_install_and_restore(self):
+        mcp_script, _legacy_backup = self.install_legacy_mcp_hook()
+        before = json.loads(self.settings.read_text())
+        self.load_portable_hooks_profile()
+
+        selection = ('--only', 'claude-confirm', '--only', 'claude-mcp-confirm')
+        rc, out = self.run_env('apply', *selection)
+        self.assertEqual(rc, 0, out)
+        combined_backup = self.box.latest_backup()
+        self.assertTrue(self.script.is_file())
+        self.assertFalse(mcp_script.exists())
+        self.assertEqual(
+            [g['matcher'] for g in json.loads(self.settings.read_text())['hooks']['PreToolUse']],
+            ['Bash|PowerShell'],
+        )
+        rc, out = self.run_env('check', *selection)
+        self.assertEqual(rc, 0, out)
+
+        rc, out = self.box.run('restore', '--backup', combined_backup)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(self.script.exists())
+        self.assertTrue(mcp_script.is_file())
+        self.assertEqual(json.loads(self.settings.read_text()), before)
+
+    def test_retired_mcp_hook_preserves_user_edits_and_unowned_without_force(self):
+        # Case A: user customized the installed MCP hook script.
+        mcp_script, _ = self.install_legacy_mcp_hook()
+        mcp_script.write_text('#!/usr/bin/env python3\n# custom user logic\n')
+        before_settings = self.settings.read_text()
+        self.load_portable_hooks_profile()
+        rc, out = self.run_env('apply', '--only', 'claude-mcp-confirm')
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn('安装后被改过', out)
+        self.assertEqual(self.settings.read_text(), before_settings)
+        self.assertEqual(mcp_script.read_text(), '#!/usr/bin/env python3\n# custom user logic\n')
+
+        # Case B: user customized timeout on the MCP hook registration.
+        mcp_script.write_text('#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n')
+        data = json.loads(self.settings.read_text())
+        data['hooks']['PreToolUse'][0]['hooks'][0]['timeout'] = 15
+        self.settings.write_text(json.dumps(data))
+        rc, out = self.run_env('apply', '--only', 'claude-mcp-confirm')
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn('ambiguous or modified hook registration', out)
+        self.assertTrue(mcp_script.is_file())
+        self.assertEqual(json.loads(self.settings.read_text())['hooks']['PreToolUse'][0]['hooks'][0]['timeout'], 15)
+
+        # Case C: user added a sibling hook into the same group; blocked even with --force.
+        data['hooks']['PreToolUse'][0]['hooks'].append({'type': 'command', 'command': 'keep-sibling'})
+        self.settings.write_text(json.dumps(data))
+        rc, out = self.run_env('apply', '--only', 'claude-mcp-confirm', '--force')
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn('sharing group with other hooks', out)
+        self.assertTrue(mcp_script.is_file())
+        self.assertEqual(len(json.loads(self.settings.read_text())['hooks']['PreToolUse'][0]['hooks']), 2)
+
+        # Case D: unowned matching registration and unowned script (no state.json record).
+        state_path = Path(self.box.home) / '.ai-workbench/environment/state.json'
+        state_path.write_text(json.dumps({'components': {}}))
+        data['hooks']['PreToolUse'][0]['hooks'] = [data['hooks']['PreToolUse'][0]['hooks'][0]]
+        data['hooks']['PreToolUse'][0]['hooks'][0]['timeout'] = 5
+        self.settings.write_text(json.dumps(data))
+        unowned_settings = self.settings.read_text()
+        rc, out = self.run_env('apply', '--only', 'claude-mcp-confirm')
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn('not owned by AIWB', out)
+        self.assertEqual(self.settings.read_text(), unowned_settings)
+        self.assertTrue(mcp_script.is_file())
+
+    def test_retired_mcp_hook_force_removes_user_edits_and_restore_recovers_exact_edits(self):
+        mcp_script, _ = self.install_legacy_mcp_hook()
+        custom_script = '#!/usr/bin/env python3\n# user custom MCP hook\n'
+        mcp_script.write_text(custom_script)
+        data = json.loads(self.settings.read_text())
+        data['hooks']['PreToolUse'][0]['hooks'][0]['timeout'] = 15
+        self.settings.write_text(json.dumps(data))
+        self.load_portable_hooks_profile()
+
+        rc, out = self.run_env('apply', '--only', 'claude-mcp-confirm', '--force')
+        self.assertEqual(rc, 0, out)
+        force_backup = self.box.latest_backup()
+        self.assertFalse(mcp_script.exists())
+        self.assertEqual(json.loads(self.settings.read_text()), {})
+
+        rc, out = self.box.run('restore', '--backup', force_backup)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(mcp_script.read_text(), custom_script)
+        restored = json.loads(self.settings.read_text())
+        self.assertEqual(restored['hooks']['PreToolUse'][0]['hooks'][0]['timeout'], 15)
+
+    def test_retired_mcp_hook_restore_guards_against_recreated_script_and_readded_hook(self):
+        mcp_script, _ = self.install_legacy_mcp_hook()
+        self.load_portable_hooks_profile()
+        rc, out = self.run_env('apply', '--only', 'claude-mcp-confirm')
+        self.assertEqual(rc, 0, out)
+        migration_backup = self.box.latest_backup()
+
+        # Recreating a new file at the script path must prevent restore from re-attaching the hook.
+        mcp_script.write_text('brand new user file')
+        rc, out = self.box.run('restore', '--backup', migration_backup)
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn('受管 hook 脚本未恢复', out)
+        self.assertEqual(mcp_script.read_text(), 'brand new user file')
+        self.assertEqual(json.loads(self.settings.read_text()), {})
+
+        # Remove the conflicting file, then re-add the hook manually -> restore refuses to duplicate it.
+        mcp_script.unlink()
+        import shlex
+        readded = {'hooks': {'PreToolUse': [{'matcher': 'mcp__.*', 'hooks': [
+            {'type': 'command', 'command': 'python3 ' + shlex.quote(str(mcp_script)), 'timeout': 5}]}]}}
+        self.settings.write_text(json.dumps(readded))
+        rc, out = self.box.run('restore', '--backup', migration_backup, '--force')
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn('re-added after removal', out)
+        self.assertEqual(len(json.loads(self.settings.read_text())['hooks']['PreToolUse']), 1)
+
+    def test_retired_mcp_hook_partial_and_stale_state_cleanup_and_legacy_backup_restore(self):
+        # 1. Legacy v2 add backup (without action key) still restores cleanly.
+        mcp_script, legacy_backup = self.install_legacy_mcp_hook()
+        legacy_manifest_path = (
+            Path(self.box.home) / '.ai-workbench/environment/backups' / legacy_backup / 'manifest.json'
+        )
+        legacy_manifest = json.loads(legacy_manifest_path.read_text())
+        legacy_hook = next(e for e in legacy_manifest['entries'] if e['kind'] == 'json_hook')
+        self.assertNotIn('action', legacy_hook['json_hook'])
+        rc, out = self.box.run('restore', '--backup', legacy_backup)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(mcp_script.exists())
+        self.assertFalse(self.settings.exists())
+
+        # 2. Script manually deleted while owned registration remains -> migration cleans registration & state.
+        mcp_script, _ = self.install_legacy_mcp_hook()
+        mcp_script.unlink()
+        self.load_portable_hooks_profile()
+        rc, out = self.run_env('apply', '--only', 'claude-mcp-confirm')
+        self.assertEqual(rc, 0, out)
+        reg_only_backup = self.box.latest_backup()
+        self.assertEqual(json.loads(self.settings.read_text()), {})
+        self.assertNotIn('claude-mcp-confirm:registration', self.box.state()['components'])
+        self.assertNotIn('claude-mcp-confirm:script', self.box.state()['components'])
+        rc, out = self.box.run('restore', '--backup', reg_only_backup)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(json.loads(self.settings.read_text())['hooks']['PreToolUse']), 1)
+        self.assertIn('claude-mcp-confirm:registration', self.box.state()['components'])
+        self.assertIn('claude-mcp-confirm:script', self.box.state()['components'])
+
+        # 3. Registration manually removed while owned script remains -> migration cleans script & state.
+        self.settings.unlink()
+        (Path(self.box.home) / '.ai-workbench/environment/state.json').write_text(json.dumps({'components': {}}))
+        mcp_script, _ = self.install_legacy_mcp_hook()
+        self.settings.write_text('{}')
+        self.load_portable_hooks_profile()
+        rc, out = self.run_env('apply', '--only', 'claude-mcp-confirm')
+        self.assertEqual(rc, 0, out)
+        script_only_backup = self.box.latest_backup()
+        self.assertFalse(mcp_script.exists())
+        self.assertNotIn('claude-mcp-confirm:registration', self.box.state()['components'])
+        self.assertNotIn('claude-mcp-confirm:script', self.box.state()['components'])
+        rc, out = self.box.run('restore', '--backup', script_only_backup)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(mcp_script.is_file())
+        self.assertIn('claude-mcp-confirm:script', self.box.state()['components'])
+
+        # 4. Both manually removed while stale state remains -> apply clears stale state and check passes.
+        mcp_script.unlink()
+        rc, out = self.run_env('check', '--only', 'claude-mcp-confirm')
+        self.assertNotEqual(rc, 0, out)
+        rc, out = self.run_env('apply', '--only', 'claude-mcp-confirm')
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn('claude-mcp-confirm:registration', self.box.state()['components'])
+        self.assertNotIn('claude-mcp-confirm:script', self.box.state()['components'])
         rc, out = self.run_env('check', '--only', 'claude-mcp-confirm')
         self.assertEqual(rc, 0, out)
-        rc, out = self.box.run('restore', '--backup', backup)
+
+    def test_retired_mcp_hook_symlink_boundaries_block_even_with_force(self):
+        mcp_script, _ = self.install_legacy_mcp_hook()
+        target_settings = Path(self.box.home) / 'foreign-settings.json'
+        target_settings.write_text(self.settings.read_text())
+        self.settings.unlink()
+        self.settings.symlink_to(target_settings)
+        before_foreign = target_settings.read_text()
+        self.load_portable_hooks_profile()
+
+        rc, out = self.run_env('apply', '--only', 'claude-mcp-confirm', '--force')
+        self.assertNotEqual(rc, 0, out)
+        self.assertTrue(self.settings.is_symlink())
+        self.assertEqual(target_settings.read_text(), before_foreign)
+        self.assertTrue(mcp_script.is_file())
+
+        # Restore regular settings without the hook, and replace script with a symlink.
+        self.settings.unlink()
+        self.settings.write_text('{}')
+        foreign_script = Path(self.box.home) / 'foreign-script.py'
+        foreign_script.write_text('keep foreign target')
+        mcp_script.unlink()
+        mcp_script.symlink_to(foreign_script)
+
+        rc, out = self.run_env('apply', '--only', 'claude-mcp-confirm')
+        self.assertNotEqual(rc, 0, out)
+        self.assertTrue(mcp_script.is_symlink())
+        self.assertEqual(foreign_script.read_text(), 'keep foreign target')
+
+        rc, out = self.run_env('apply', '--only', 'claude-mcp-confirm', '--force')
         self.assertEqual(rc, 0, out)
-        self.assertEqual(json.loads(self.settings.read_text()), before)
-        self.assertFalse(target.exists())
-        self.assertTrue(self.script.exists())
+        link_backup = self.box.latest_backup()
+        self.assertFalse(mcp_script.exists())
+        self.assertEqual(foreign_script.read_text(), 'keep foreign target')
+
+        rc, out = self.box.run('restore', '--backup', link_backup)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(mcp_script.is_symlink())
+        self.assertEqual(os.readlink(mcp_script), str(foreign_script))
+        self.assertEqual(foreign_script.read_text(), 'keep foreign target')
 
     def test_supported_profiles_declare_the_same_opt_in_component(self):
         profiles = Path(__file__).resolve().parents[1] / 'profiles'

@@ -1595,15 +1595,6 @@ def _subsuite_specs():
             "sub_jobs": 1,
         },
         {
-            "slug": "claude-mcp-confirm-hook",
-            "log": "claude-mcp-confirm-hook.log",
-            "label": "Claude MCP 确认 hook：消息和提及决策",
-            "dir": claude_dir,
-            "script": os.path.join(claude_dir, "test_mcp_confirm.py"),
-            "shards": 1,
-            "sub_jobs": 1,
-        },
-        {
             "slug": "test-cc-dispatch",
             "log": "test_cc_dispatch.py.log",
             "label": "cc-dispatch: test_cc_dispatch.py",
