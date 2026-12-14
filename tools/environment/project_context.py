@@ -8,16 +8,15 @@ Python 3.9 imports are supported; writes require tomllib or tomli.
 """
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
-import hashlib
 import tempfile
 import context_io
-
-import env  # same directory: the environment installer whose primitives we reuse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT_DEFAULT = os.getcwd()
@@ -114,7 +113,7 @@ def instruction_text(pin, workenv, rules):
 
 
 # --------------------------------------------------------------------------
-# Project-scoped state / backup (reuse env.Backup, redirect the root)
+# Project-scoped state / backup (v2 snapshot manifest inside the repo checkout)
 # --------------------------------------------------------------------------
 
 def state_dir(repo):
@@ -130,7 +129,7 @@ def load_state(repo):
     if not os.path.exists(path):
         return {"components": {}}
     context_io.guard(path, writable=False)
-    state = json.loads(env.read_text(path))
+    state = json.loads(context_io.read_text(path))
     if not isinstance(state, dict) or not isinstance(state.get("components"), dict):
         raise RuntimeError("invalid ledger; refusing to discard ownership evidence")
     return state
@@ -140,11 +139,12 @@ def save_state(repo, state):
     context_io.atomic_write(state_path(repo), json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
 
 
-class ProjectBackup(env.Backup):
-    """An env.Backup whose snapshot root lives inside the repo checkout."""
+class ProjectBackup(object):
+    """Guarded v2 snapshot backup whose root lives inside the repo checkout."""
 
     def __init__(self, repo):
-        super(ProjectBackup, self).__init__()
+        self.dir = None
+        self.entries = []
         self._root = os.path.join(state_dir(repo), "backups")
 
     def _ensure_dir(self):
@@ -152,17 +152,89 @@ class ProjectBackup(env.Backup):
             context_io.guard_write(self._root, directory=True)
             os.makedirs(self._root, exist_ok=True)
             import time
-            self.dir = tempfile.mkdtemp(prefix=env.utc_stamp()+"-%020d-" % time.time_ns(), dir=self._root)
+            self.dir = tempfile.mkdtemp(prefix=context_io.utc_stamp()+"-%020d-" % time.time_ns(), dir=self._root)
         return self.dir
 
     def _flush(self):
         context_io.atomic_write(os.path.join(self.dir, "manifest.json"),
-            json.dumps({"version": env.MANIFEST_VERSION, "created_at": env.utc_iso(),
+            json.dumps({"version": context_io.MANIFEST_VERSION, "created_at": context_io.utc_iso(),
                         "entries": self.entries}, ensure_ascii=False, indent=2)+"\n")
+
+    def save(self, path, component=None, kind="file", block=None, created_dir=None,
+             created_dirs=None, state_before=None, backup_mode=None):
+        """Record pre-write state (including absent targets for clean rollback)."""
+        self._ensure_dir()
+        abs_path = os.path.abspath(path)
+        context_io.guard(abs_path, writable=False)
+        entry = {
+            "component": component,
+            "kind": kind,
+            "original_path": path,
+            "existed": False,
+            "backup_file": None,
+            "sha256": None,
+            "mtime": None,
+            "link_target": None,
+            "created_dir": created_dir,
+            "created_dirs": list(created_dirs) if created_dirs else ([created_dir] if created_dir else []),
+            "block": block,
+            "sha256_after_apply": None,
+            "link_after": None,
+            "state_before": state_before or {},
+        }
+        raw_bytes = None
+        src_st = None
+        try:
+            fd = os.open(abs_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            entry["existed"] = False
+        else:
+            with os.fdopen(fd, "rb") as handle:
+                src_st = os.fstat(handle.fileno())
+                if not stat.S_ISREG(src_st.st_mode):
+                    raise RuntimeError("target is not a regular file: %s" % abs_path)
+                raw_bytes = handle.read()
+            entry["existed"] = True
+        if raw_bytes is not None:
+            flat = "%03d_%s" % (len(self.entries), path.lstrip("/").replace("/", "_"))
+            target_mode = backup_mode if backup_mode is not None else stat.S_IMODE(src_st.st_mode)
+            context_io.atomic_write(
+                os.path.join(self.dir, flat),
+                raw_bytes,
+                expected=None,
+                mode=target_mode,
+                utime_ns=(src_st.st_atime_ns, src_st.st_mtime_ns),
+            )
+            entry["backup_file"] = flat
+            entry["sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+            entry["mtime"] = context_io.utc_iso(src_st.st_mtime)
+        self.entries.append(entry)
+        self._flush()
+        return entry
+
+    def mark_written(self, entry):
+        """Record post-write digest and applied block body for restore guards."""
+        abs_path = os.path.abspath(entry["original_path"])
+        context_io.guard(abs_path, writable=False)
+        try:
+            fd = os.open(abs_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except FileNotFoundError:
+            pass
+        else:
+            with os.fdopen(fd, "rb") as handle:
+                st = os.fstat(handle.fileno())
+                if stat.S_ISREG(st.st_mode):
+                    raw_bytes = handle.read()
+                    entry["sha256_after_apply"] = hashlib.sha256(raw_bytes).hexdigest()
+                    if entry.get("block"):
+                        entry["block"]["applied_body"] = context_io.extract_block(
+                            raw_bytes.decode("utf-8"), entry["block"]["begin"], entry["block"]["end"])
+        self._flush()
+        return entry
 
 
 class Ctx(object):
-    """Minimal context exposing exactly what env.write_block / the guard need."""
+    """Minimal context exposing exactly what overwrite_guard and backups need."""
 
     def __init__(self, repo, force=False):
         self.repo = repo
@@ -170,7 +242,7 @@ class Ctx(object):
         self.backup = ProjectBackup(repo)
         self.force = force
 
-    # mirrors env.Context.backup_save: record state_before for rollback
+    # record state_before for rollback
     def backup_save(self, path, component=None, state_keys=None, **kwargs):
         components = self.state.get("components", {})
         before = {}
@@ -180,7 +252,7 @@ class Ctx(object):
         return self.backup.save(path, component=component, state_before=before, **kwargs)
 
     def record(self, cid, entry):
-        entry["applied_at"] = env.utc_iso()
+        entry["applied_at"] = context_io.utc_iso()
         entry["backup_dir"] = self.backup.dir
         self.state.setdefault("components", {})[cid] = entry
 
@@ -246,11 +318,11 @@ def build_plan(repo, profile, pin, workenv, clients, worktrees, rules=None, nati
     ledger = load_state(repo).get("components", {})
 
     def foreign(cid_key, current):
-        """Mirror env.overwrite_guard for planning: block foreign/stale blocks."""
+        """Mirror context_io.overwrite_guard for planning: block foreign/stale blocks."""
         recorded = ledger.get(cid_key, {}).get("sha256_after_apply")
         if recorded is None:
             return "块存在但非本入口安装（不是我写的），不接管；需要人工协调声明与现有归属"
-        if recorded != env.sha256_text(current):
+        if recorded != context_io.sha256_text(current):
             return "块与安装记录不一致（安装后被改过），不覆盖；需要人工协调声明与现有归属"
         return None
 
@@ -287,7 +359,7 @@ def build_plan(repo, profile, pin, workenv, clients, worktrees, rules=None, nati
             # each intermediate file has at most one developer_instructions key.
             for mid in sorted(MANAGED_IDS, key=lambda mid: mid == desired):
                 begin, end = markers_for(mid)
-                current = env.extract_block(existing, begin, end)
+                current = context_io.extract_block(existing, begin, end)
                 cid = "%s::%s::%s" % (os.path.relpath(checkout, repo), client, mid)
 
                 if mid == desired:
@@ -413,7 +485,7 @@ def execute_change(ctx, spec):
     # Foreign-edit guard: a managed block that exists but no longer matches what
     # WE last wrote was touched by someone else. Refuse (fail-closed; no force).
     if spec.get("current") is not None:
-        reason = env.overwrite_guard(ctx, cid, abs_target, spec["current"])
+        reason = context_io.overwrite_guard(ctx, cid, abs_target, spec["current"])
         if reason:
             raise RuntimeError(reason)
 
@@ -440,7 +512,7 @@ def execute_change(ctx, spec):
         validate_toml(new_text, spec["rel"])
         context_io.atomic_write(abs_target, new_text, spec["observed_hash"])
         ctx.backup.mark_written(entry)
-        ctx.last_write_digest = env.sha256_text(new_text)
+        ctx.last_write_digest = context_io.sha256_text(new_text)
         ctx.state.get("components", {}).pop(cid, None)
         return
 
@@ -476,13 +548,13 @@ def execute_change(ctx, spec):
                                    "applied_body": None})
     context_io.atomic_write(abs_target, new_text, spec["observed_hash"])
     ctx.backup.mark_written(entry)
-    ctx.last_write_digest = env.sha256_text(new_text)
+    ctx.last_write_digest = context_io.sha256_text(new_text)
     ctx.record(cid, {
         "path": abs_target,
         "client": spec.get("client"),
         "mid": spec["mid"],
         "profile": spec.get("profile"),
-        "sha256_after_apply": env.sha256_text(spec["body"]),
+        "sha256_after_apply": context_io.sha256_text(spec["body"]),
         "toml_note": note,
         "inserted_blank_after": inserted_blank_after,
         "owner": "setup-aiwb",
@@ -752,11 +824,11 @@ def load_declaration(path):
     if not path:
         return {}
     if not os.path.isfile(path):
-        env.die("声明文件不存在：%s" % path)
+        context_io.die("声明文件不存在：%s" % path)
     try:
-        return json.loads(env.read_text(path))
+        return json.loads(context_io.read_text(path))
     except ValueError as exc:
-        env.die("声明不是合法 JSON：%s (%s)" % (path, exc))
+        context_io.die("声明不是合法 JSON：%s (%s)" % (path, exc))
 
 
 def check_declaration(decl, profile):
@@ -976,7 +1048,7 @@ def main(argv):
             raise RuntimeError("invalid backup name")
         manifest_path = os.path.join(backups_root(os.path.realpath(args.repo)), args.restore, "manifest.json")
         context_io.guard(manifest_path)
-        manifest = json.loads(env.read_text(manifest_path))
+        manifest = json.loads(context_io.read_text(manifest_path))
         resources.extend(e["original_path"] for e in manifest["entries"])
     for ck in [args.repo] + args.worktree:
         resources.extend(os.path.join(os.path.realpath(ck), rel) for rel in CLIENTS.values())

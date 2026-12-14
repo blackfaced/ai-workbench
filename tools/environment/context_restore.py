@@ -12,7 +12,7 @@ def restore(pc, repo, backup, dry_run, force):
     root = Path(pc.backups_root(repo)) / backup
     context_io.guard(root)
     manifest = json.loads((root/'manifest.json').read_text())
-    if manifest.get('version') != pc.env.MANIFEST_VERSION:
+    if manifest.get('version') != context_io.MANIFEST_VERSION:
         raise RuntimeError('backup version mismatch')
     state = pc.load_state(repo)
     recovery = pc.ProjectBackup(repo)
@@ -59,7 +59,7 @@ def restore(pc, repo, backup, dry_run, force):
             src=root/previous
             context_io.guard(src)
             raw_before=src.read_bytes()
-            if pc.env.sha256_file(str(src)) != entry['sha256']: raise RuntimeError('backup digest mismatch')
+            if context_io.sha256_file(str(src)) != entry['sha256']: raise RuntimeError('backup digest mismatch')
         changed=False
         new_text=text
         try:
@@ -78,12 +78,12 @@ def restore(pc, repo, backup, dry_run, force):
                     if current != block['table_after'] and not force: raise RuntimeError('trust table changed after apply')
                     new_text=pc._replace_trust_table(text,key,block['table_before'])
                 else:
-                    reason=pc.env.restore_guard(entry)
+                    reason=context_io.restore_guard(entry)
                     if reason and not force: raise RuntimeError(reason)
                     new_text=raw_before.decode('utf-8')
             else:
                 block=entry['block']; begin,end=block['begin'],block['end']
-                current=pc.env.extract_block(text,begin,end)
+                current=context_io.extract_block(text,begin,end)
                 before=block['previous_body']; applied=block.get('applied_body')
                 # Removal snapshots from legacy versions recorded None after write.
                 if current != applied and not force:
