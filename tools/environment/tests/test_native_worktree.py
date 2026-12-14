@@ -401,5 +401,187 @@ print(json.dumps([{'role': 'developer', 'content': project + '\\n' + team},
             native_worktree._disarm_shim_path(registry)
             self.assertNotIn('PATH', os.environ)
 
+    def test_sh_git_shim_fastpath_skips_python_after_pass_and_enforces_security_boundaries(self):
+        import stat
+        first = self.managed_installer_upgrade()
+        self.assertTrue(first.is_dir())
+
+        entry_log = self.root / 'entry-invocations.log'
+        entry_proxy = self.root / 'logged-entry'
+        entry_proxy.write_text(
+            '#!/bin/sh\n'
+            f'printf "%s\\n" "$*" >> {str(entry_log)!r}\n'
+            f'exec {str(self.installer)!r} "$@"\n',
+            encoding='utf-8',
+        )
+        entry_proxy.chmod(0o700)
+
+        rendered = subprocess.run(
+            [
+                str(self.installer), '--startup', 'native-worktree',
+                '--registry', str(self.registry),
+                '--render-git-shim',
+                '--entry', str(entry_proxy),
+                '--real-git', '/usr/bin/git',
+            ],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        self.assertTrue(rendered.stdout.startswith('#!/bin/sh\n'))
+
+        registry = json.loads(self.registry.read_text())
+        shim = Path(registry['native_worktree']['shim'])
+        shim.write_text(rendered.stdout, encoding='utf-8')
+        shim.chmod(0o700)
+        registry['native_worktree']['shim_sha256'] = hashlib.sha256(shim.read_bytes()).hexdigest()
+        self.registry.write_text(json.dumps(registry))
+
+        # Run a full native --worktree creation through the /bin/sh shim, then
+        # execute follow-up Git commands inside the same session after PASS.
+        follow_up = (
+            " subprocess.run(['git', '-C', target, 'status', '--short'], check=True, stdout=subprocess.DEVNULL)\n"
+            " subprocess.run(['git', '-C', target, 'rev-parse', 'HEAD'], check=True, stdout=subprocess.DEVNULL)\n"
+            " subprocess.run(['git', '--version'], check=True, stdout=subprocess.DEVNULL)\n"
+        )
+        self.native.write_text(
+            self.native.read_text(encoding='utf-8').replace(
+                " subprocess.run(['git','-C',target,'--work-tree=.','reset','--hard','--no-recurse-submodules','HEAD'],check=True)\n",
+                " subprocess.run(['git','-C',target,'--work-tree=.','reset','--hard','--no-recurse-submodules','HEAD'],check=True)\n"
+                + follow_up,
+                1,
+            ),
+            encoding='utf-8',
+        )
+        result = self.direct('--worktree', 'exec', 'prompt')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertEqual(payload['status'], 'PASS')
+        self.assertTrue(payload['first_start_private_loaded'])
+
+        tokens = list((self.root / 'pending').glob('*.json'))
+        self.assertEqual(len(tokens), 1)
+        token_path = tokens[0]
+        self.assertEqual(json.loads(token_path.read_text())['status'], 'PASS')
+        pass_marker = Path(str(token_path) + '.pass')
+        self.assertTrue(pass_marker.is_file() and not pass_marker.is_symlink())
+        self.assertEqual(stat.S_IMODE(pass_marker.stat().st_mode), 0o600)
+        self.assertEqual(pass_marker.read_text(), 'PASS\n')
+
+        # Only the 2 worktree creation Git calls should have entered Python;
+        # all 3 post-PASS session Git calls must take the /bin/sh fast path.
+        entry_calls = entry_log.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(len(entry_calls), 2, entry_calls)
+        self.assertIn('worktree add', entry_calls[0])
+        self.assertIn('reset --hard', entry_calls[1])
+
+        # Additional post-PASS calls (including zero-arg git) stay on the /bin/sh fast path.
+        fast_env = dict(self.env, AIWB_NATIVE_WORKTREE_TOKEN=str(token_path))
+        rev = subprocess.run([str(shim), '-C', str(self.target), 'rev-parse', 'HEAD'],
+                             env=fast_env, capture_output=True, text=True)
+        self.assertEqual(rev.returncode, 0, rev.stderr)
+        zero_arg = subprocess.run([str(shim)], env=fast_env, capture_output=True, text=True)
+        self.assertNotIn('unbound variable', zero_arg.stderr)
+        self.assertEqual(len(entry_log.read_text(encoding='utf-8').splitlines()), 2)
+
+        # Unset token or AIWB_NATIVE_WORKTREE_PREPARING=1 also bypass Python.
+        unset_env = dict(self.env)
+        unset_env.pop('AIWB_NATIVE_WORKTREE_TOKEN', None)
+        unset_res = subprocess.run([str(shim), '--version'], env=unset_env, capture_output=True, text=True)
+        self.assertEqual(unset_res.returncode, 0, unset_res.stderr)
+        prep_env = dict(self.env, AIWB_NATIVE_WORKTREE_TOKEN=str(self.root / 'pending/not-pass.json'),
+                        AIWB_NATIVE_WORKTREE_PREPARING='1')
+        prep_res = subprocess.run([str(shim), '--version'], env=prep_env, capture_output=True, text=True)
+        self.assertEqual(prep_res.returncode, 0, prep_res.stderr)
+        self.assertEqual(len(entry_log.read_text(encoding='utf-8').splitlines()), 2)
+
+        # Security 1: Forged token outside pending/ (or via .. / subdir) with a .pass file
+        # MUST NOT take fast path; it must fall through to Python and block (exit 78).
+        outside_token = self.root / 'forged.json'
+        outside_token.write_text(json.dumps({'status': 'PASS'}))
+        Path(str(outside_token) + '.pass').write_text('PASS\n')
+        nested_dir = self.root / 'pending' / 'sub'
+        nested_dir.mkdir()
+        nested_token = nested_dir / 'nested.json'
+        nested_token.write_text(json.dumps({'status': 'PASS'}))
+        Path(str(nested_token) + '.pass').write_text('PASS\n')
+        for bad_token in (
+            str(outside_token),
+            str(self.root / 'pending') + '/../forged.json',
+            str(nested_token),
+        ):
+            with self.subTest(bad_token=bad_token):
+                before_count = len(entry_log.read_text(encoding='utf-8').splitlines())
+                forged = subprocess.run(
+                    [str(shim), '--version'],
+                    env=dict(self.env, AIWB_NATIVE_WORKTREE_TOKEN=bad_token),
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(forged.returncode, 78, forged.stderr)
+                self.assertIn('invalid native startup token', forged.stderr)
+                self.assertEqual(len(entry_log.read_text(encoding='utf-8').splitlines()), before_count + 1)
+
+        # Security 2: Symlink at ${TOKEN}.pass MUST NOT trigger fast path AND must
+        # fail closed during materialization without writing PASS.
+        sym_token = self.root / 'pending' / 'symlink-pass.json'
+        sym_token.write_text(json.dumps({
+            'status': 'MATERIALIZING',
+            'source': str(self.repo),
+            'common_dir': str(self.repo / '.git'),
+            'client': 'codex',
+            'target': str(self.wt),
+            'pid': os.getpid(),
+            'rules_revision': None,
+        }))
+        real_pass_target = self.root / 'real-pass-target'
+        real_pass_target.write_text('PASS\n')
+        sym_marker = Path(str(sym_token) + '.pass')
+        sym_marker.symlink_to(real_pass_target)
+        before_count = len(entry_log.read_text(encoding='utf-8').splitlines())
+        sym_run = subprocess.run(
+            [str(shim), '-C', str(self.wt), '--work-tree=.', 'reset', '--hard', 'HEAD'],
+            cwd=self.repo,
+            env=dict(self.env, AIWB_NATIVE_WORKTREE_TOKEN=str(sym_token)),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(sym_run.returncode, 78, sym_run.stderr)
+        self.assertIn('symlink refused', sym_run.stderr)
+        self.assertEqual(json.loads(sym_token.read_text())['status'], 'BLOCKED')
+        self.assertEqual(len(entry_log.read_text(encoding='utf-8').splitlines()), before_count + 1)
+
+        # Security 3: Tampering with /bin/sh shim without updating shim_sha256 still blocks startup.
+        orig_shim = shim.read_text(encoding='utf-8')
+        shim.write_text(orig_shim + '# tampered\n', encoding='utf-8')
+        tampered = self.direct('--worktree', 'exec', 'prompt')
+        self.assertEqual(tampered.returncode, 78, tampered.stderr)
+        self.assertIn('registered source drift', tampered.stderr)
+        shim.write_text(orig_shim, encoding='utf-8')
+
+        # Edge case: Paths containing spaces and shell glob metacharacters ([brackets]).
+        weird_dir = self.root / 'dir with spaces [1]'
+        weird_dir.mkdir()
+        weird_reg = weird_dir / 'registry.json'
+        weird_pending = weird_dir / 'pending'
+        weird_pending.mkdir(mode=0o700)
+        weird_token = weird_pending / 'tok.json'
+        weird_token.write_text(json.dumps({'status': 'PASS'}))
+        Path(str(weird_token) + '.pass').write_text('PASS\n')
+        weird_shim = weird_dir / 'git'
+        if str(TOOLS) not in sys.path:
+            sys.path.insert(0, str(TOOLS))
+        import native_worktree
+        weird_shim.write_text(
+            native_worktree.render_git_shim(entry_proxy, weird_reg, '/usr/bin/git'),
+            encoding='utf-8',
+        )
+        weird_shim.chmod(0o700)
+        before_count = len(entry_log.read_text(encoding='utf-8').splitlines())
+        weird_res = subprocess.run(
+            [str(weird_shim), '--version'],
+            env=dict(self.env, AIWB_NATIVE_WORKTREE_TOKEN=str(weird_token)),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(weird_res.returncode, 0, weird_res.stderr)
+        self.assertEqual(len(entry_log.read_text(encoding='utf-8').splitlines()), before_count)
+
 
 if __name__=='__main__':unittest.main()

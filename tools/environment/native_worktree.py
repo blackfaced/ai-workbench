@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import uuid
@@ -53,6 +54,47 @@ def _disarm_shim_path(registry):
         os.environ.pop('PATH', None)
 
 
+def pass_marker_path(token_path):
+    return Path(str(token_path) + '.pass')
+
+
+def render_git_shim(entry, registry_path, real_git):
+    """Render a pinned POSIX /bin/sh Git proxy with a post-PASS fast path."""
+    entry_path = Path(entry)
+    reg_path = Path(registry_path)
+    git_path = Path(real_git)
+    if not entry_path.is_absolute() or not reg_path.is_absolute() or not git_path.is_absolute():
+        raise RuntimeError('native Git shim requires absolute entry, registry, and git paths')
+    pending_dir = str(reg_path.parent.resolve() / 'pending')
+    return (
+        '#!/bin/sh\n'
+        'set -e\n'
+        'REAL_GIT=' + shlex.quote(str(git_path)) + '\n'
+        'ENTRY=' + shlex.quote(str(entry_path)) + '\n'
+        'REGISTRY=' + shlex.quote(str(reg_path)) + '\n'
+        'PENDING_DIR=' + shlex.quote(pending_dir) + '\n'
+        'TOKEN=${AIWB_NATIVE_WORKTREE_TOKEN-}\n'
+        'if [ -z "$TOKEN" ] || [ "${AIWB_NATIVE_WORKTREE_PREPARING-}" = "1" ]; then\n'
+        '  exec "$REAL_GIT" ${1+"$@"}\n'
+        'fi\n'
+        'case "$TOKEN" in\n'
+        '  "$PENDING_DIR"/*)\n'
+        '    NAME=${TOKEN#"$PENDING_DIR"/}\n'
+        '    case "$NAME" in\n'
+        '      ""|.|..|*/*) ;;\n'
+        '      *)\n'
+        '        PASS="${TOKEN}.pass"\n'
+        '        if [ -f "$PASS" ] && [ ! -L "$PASS" ]; then\n'
+        '          exec "$REAL_GIT" ${1+"$@"}\n'
+        '        fi\n'
+        '        ;;\n'
+        '    esac\n'
+        '    ;;\n'
+        'esac\n'
+        'exec "$ENTRY" --startup git --registry "$REGISTRY" -- ${1+"$@"}\n'
+    )
+
+
 def failure(registry, cwd, exc):
     key=hashlib.sha256(str(Path(cwd).resolve()).encode()).hexdigest()
     context_io.atomic_write(Path(registry).parent/'failures'/(key+'.json'),json.dumps({'status':'BLOCKED','error_code':'AIWB_CONTEXT_STARTUP_BLOCKED','cwd':str(Path(cwd).resolve()),'verified_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'reason':str(exc)},indent=2)+'\n')
@@ -69,7 +111,7 @@ def arm(registry_path, target, entry, options, client, *, rules_revision=None):
     observed=context.run([registry['clients'][client],'--version'],target).strip().splitlines()[0]
     if not expected or observed != expected:
         raise RuntimeError('native worktree client version requires revalidation: '+client)
-    root=Path(registry_path).parent/'pending';root.mkdir(exist_ok=True,mode=0o700)
+    root=Path(registry_path).resolve().parent/'pending';root.mkdir(exist_ok=True,mode=0o700)
     path=root/(uuid.uuid4().hex+'.json')
     state = {'status': 'ARMED', 'source': str(target),
              'common_dir': context.git(target, 'rev-parse', '--path-format=absolute', '--git-common-dir'),
@@ -151,15 +193,25 @@ def git_proxy(registry_path,args):
             os.environ['AIWB_NATIVE_WORKTREE_PREPARING']='1'
             options=json.loads(os.environ.get('AIWB_NATIVE_WORKTREE_OPTIONS','{}'))
             receipt=prepare(registry_path, target, options, rules_revision=state.get('rules_revision'))
+            marker=pass_marker_path(path)
+            context_io.guard_write(marker)
+            if marker.exists():
+                raise RuntimeError('unexpected native startup pass marker')
             state.update(status='PASS',verified_at=receipt['verified_at'])
             context_io.atomic_write(path,json.dumps(state,indent=2)+'\n')
+            context_io.atomic_write(marker,'PASS\n',expected=None,mode=0o600)
         except (RuntimeError,OSError,ValueError,KeyError,subprocess.SubprocessError) as exc:
             state.update(status='BLOCKED');context_io.atomic_write(path,json.dumps(state,indent=2)+'\n');failure(registry_path,target,exc);raise
     return 0
 
 
 def main(argv=None):
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--registry',required=True);p.add_argument('--desktop',action='store_true');p.add_argument('--git',action='store_true');p.add_argument('--cwd');p.add_argument('args',nargs=argparse.REMAINDER);a=p.parse_args(argv)
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--registry',required=True);p.add_argument('--desktop',action='store_true');p.add_argument('--git',action='store_true');p.add_argument('--render-git-shim',action='store_true');p.add_argument('--entry');p.add_argument('--real-git');p.add_argument('--cwd');p.add_argument('args',nargs=argparse.REMAINDER);a=p.parse_args(argv)
+    if a.render_git_shim:
+        if not a.entry or not a.real_git:
+            raise RuntimeError('--render-git-shim requires --entry and --real-git')
+        sys.stdout.write(render_git_shim(a.entry, a.registry, a.real_git))
+        return 0
     if a.git:return git_proxy(a.registry,a.args[1:] if a.args[:1]==['--'] else a.args)
     if not a.desktop:raise RuntimeError('startup mode required')
     target=Path(a.cwd or os.environ.get('CODEX_WORKTREE_PATH') or Path.cwd()).resolve()
