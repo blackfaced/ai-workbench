@@ -1523,8 +1523,205 @@ def write_claude_settings(path, data, expected_raw, dir_fd=None):
             safe_rmdir_empty(reversed(created_dirs))
 
 
+def plan_claude_confirm_absent(comp, ctx, plan):
+    cid = comp['id']
+    script = expand(comp['path'])
+    settings = expand(comp['settings'])
+    group = {'matcher': comp.get('matcher', 'Bash|PowerShell'), 'hooks': [{'type': 'command',
+             'command': 'python3 ' + shlex.quote(script), 'timeout': 5}]}
+    command = group['hooks'][0]['command']
+    registration = cid + ':registration'
+    script_id = cid + ':script'
+    lines = ['script: %s' % script, 'settings: %s' % settings, 'state: absent']
+    bad_script_parent = symlink_ancestor(script)
+    if bad_script_parent:
+        plan.observe(cid, lines)
+        plan.block(cid, '%s 的父目录 %s 是符号链接（-> %s），拒绝穿透外部目录（--force 也不接管）'
+                   % (script, bad_script_parent, os.readlink(bad_script_parent)))
+        return
+    if os.path.lexists(script) and not (os.path.isfile(script) or os.path.islink(script)):
+        plan.observe(cid, lines)
+        plan.block(cid, 'hook script target is not a file')
+        return
+    try:
+        data, raw = read_claude_settings(settings)
+    except (OSError, ValueError) as exc:
+        plan.observe(cid, lines)
+        plan.block(cid, 'cannot inspect settings: %s' % exc)
+        return
+    groups = data.get('hooks', {}).get('PreToolUse', [])
+    matches = [g for g in groups if any(h.get('command') == command for h in g.get('hooks', []))]
+    recorded_reg = ctx.state.get('components', {}).get(registration)
+    script_is_link = os.path.islink(script)
+    script_exists = os.path.lexists(script)
+    recorded_script = ctx.state.get('components', {}).get(script_id)
+    lines.append('registration: %s' % ('present' if matches else 'absent'))
+    lines.append('hook script: %s' % (
+        ('symlink -> %s' % os.readlink(script)) if script_is_link else
+        ('present' if script_exists else 'absent')))
+
+    reg_block = None
+    if len(matches) > 1:
+        reg_block = 'ambiguous or duplicate hook registration; inspect manually'
+    elif len(matches) == 1:
+        matched = matches[0]
+        if len(matched.get('hooks', [])) != 1:
+            reg_block = 'ambiguous or modified hook registration sharing group with other hooks; inspect manually'
+        else:
+            if matched != group:
+                reg_reason = 'ambiguous or modified hook registration; inspect manually'
+            elif not recorded_reg:
+                reg_reason = 'matching hook registration is not owned by AIWB'
+            elif recorded_reg.get('path') != settings or recorded_reg.get('group') != group:
+                reg_reason = 'hook registration ownership record does not match'
+            else:
+                reg_reason = None
+            if reg_reason:
+                if ctx.force:
+                    plan.note(registration, '--force 接管：%s（移除前仍会备份）' % reg_reason)
+                else:
+                    reg_block = reg_reason
+
+    script_block = None
+    if script_is_link:
+        script_block = link_guard(ctx, plan, script_id, script)
+    elif script_exists:
+        actual_sha = sha256_file(script)
+        if not recorded_script or recorded_script.get('sha256_after_apply') is None:
+            raw_reason = '%s 已存在，但安装记录里没有它（不是本入口装的），不删除' % script
+        elif recorded_script.get('path') != script or recorded_script.get('sha256_after_apply') != actual_sha:
+            raw_reason = '%s 与安装记录不一致（安装后被改过），不删除' % script
+        else:
+            raw_reason = None
+        if raw_reason:
+            if ctx.force:
+                plan.note(script_id, '--force 接管：%s（删除前仍会备份）' % raw_reason)
+            else:
+                script_block = raw_reason
+
+    plan.observe(cid, lines)
+    if reg_block or script_block:
+        if reg_block:
+            plan.block(registration, reg_block)
+        if script_block:
+            plan.block(script_id, script_block)
+        return
+
+    if not matches and not script_exists:
+        if recorded_reg is not None or recorded_script is not None:
+            def clear_stale_state():
+                ctx.state.get('components', {}).pop(registration, None)
+                ctx.state.get('components', {}).pop(script_id, None)
+            plan.change(cid, 'clear stale ownership record for retired hook', clear_stale_state)
+        else:
+            plan.note(cid, 'retired hook is already absent')
+        return
+
+    # Components targeting the same settings file share only writes made by this apply.
+    ctx.claude_settings_expected.setdefault(settings, raw)
+    script_shape = current_shape(script)
+    if matches and script_exists:
+        reg_state_keys = [registration]
+        script_state_keys = [script_id]
+    elif matches:
+        reg_state_keys = [registration, script_id]
+        script_state_keys = []
+    else:
+        reg_state_keys = []
+        script_state_keys = [script_id, registration]
+
+    if matches:
+        matched_group = matches[0]
+
+        def unregister():
+            try:
+                current, current_raw = read_claude_settings(settings)
+            except (OSError, ValueError) as exc:
+                raise RuntimeError('cannot inspect settings: %s' % exc)
+            if current_raw != ctx.claude_settings_expected[settings]:
+                raise RuntimeError('settings changed after planning; rerun plan')
+            if current_shape(script) != script_shape:
+                raise RuntimeError('hook target changed after planning; rerun plan')
+            cur_groups = current.get('hooks', {}).get('PreToolUse', [])
+            cur_matches = [(idx, g) for idx, g in enumerate(cur_groups)
+                           if any(h.get('command') == command for h in g.get('hooks', []))]
+            if len(cur_matches) != 1 or cur_matches[0][1] != matched_group:
+                raise RuntimeError('hook registration changed after planning; rerun plan')
+            group_index = cur_matches[0][0]
+            parent = os.path.dirname(os.path.abspath(settings))
+            with open_safe_dir(parent, create=False) as (dir_fd, _):
+                entry = ctx.backup_save(
+                    settings, component=registration, kind='json_hook',
+                    state_keys=reg_state_keys, backup_mode=0o600,
+                    src_dir_fd=dir_fd,
+                )
+                del cur_groups[group_index]
+                removed_event = False
+                removed_hooks = False
+                if not cur_groups:
+                    del current['hooks']['PreToolUse']
+                    removed_event = True
+                if not current.get('hooks'):
+                    current.pop('hooks', None)
+                    removed_hooks = True
+                entry['json_hook'] = {
+                    'action': 'remove',
+                    'group': matched_group,
+                    'index': group_index,
+                    'removed_event': removed_event,
+                    'removed_hooks': removed_hooks,
+                    'applied': False,
+                }
+                ctx.backup._flush()
+                ctx.claude_settings_expected[settings] = write_claude_settings(
+                    settings, current, current_raw, dir_fd=dir_fd)
+                entry['json_hook']['applied'] = True
+                ctx.backup.mark_written(entry, src_dir_fd=dir_fd)
+            for key in reg_state_keys:
+                ctx.state.get('components', {}).pop(key, None)
+
+        plan.change(registration, 'remove retired Claude PreToolUse hook', unregister)
+
+    if script_exists:
+        def remove_script():
+            try:
+                _data, now = read_claude_settings(settings)
+            except (OSError, ValueError) as exc:
+                raise RuntimeError('cannot inspect settings: %s' % exc)
+            if now != ctx.claude_settings_expected[settings] or current_shape(script) != script_shape:
+                raise RuntimeError('hook target changed after planning; rerun plan')
+            abs_script = os.path.abspath(script)
+            parent = os.path.dirname(abs_script)
+            name = os.path.basename(abs_script)
+            ensure_no_symlink_ancestor(abs_script, '删除')
+            with open_safe_dir(parent, create=False) as (dir_fd, _):
+                entry = ctx.backup_save(
+                    script, component=script_id,
+                    kind=('symlink' if script_is_link else 'file'),
+                    state_keys=script_state_keys,
+                    src_dir_fd=dir_fd,
+                )
+                safe_unlink_in_dir(
+                    dir_fd, name, display_path=script,
+                    expect_symlink=script_is_link,
+                )
+                ctx.backup.mark_written(entry, src_dir_fd=dir_fd)
+            for key in script_state_keys:
+                ctx.state.get('components', {}).pop(key, None)
+
+        plan.change(script_id, 'remove retired hook script → %s' % script, remove_script)
+
+
 def plan_claude_confirm(comp, ctx, plan):
     cid = comp['id']
+    state = comp.get('state', 'present')
+    if state == 'absent':
+        plan_claude_confirm_absent(comp, ctx, plan)
+        return
+    if state != 'present':
+        plan.observe(cid, ['state: %r' % (state,)])
+        plan.block(cid, 'unsupported claude_confirm state: %r' % (state,))
+        return
     script = expand(comp['path'])
     settings = expand(comp['settings'])
     source = os.path.join(REPO_ROOT, comp['source'])
@@ -2208,11 +2405,21 @@ def claude_hook_restore_state(entry):
         data, raw = read_claude_settings(path)
     except (OSError, ValueError) as exc:
         return None, 'cannot inspect settings: %s' % exc
-    group = entry['json_hook']['group']
+    meta = entry['json_hook']
+    action = meta.get('action', 'add')
+    group = meta['group']
     command = group['hooks'][0]['command']
     groups = data.get('hooks', {}).get('PreToolUse', [])
     matches = [g for g in groups if any(h.get('command') == command for h in g.get('hooks', []))]
-    if not entry['json_hook'].get('applied'):
+    if action == 'remove':
+        if not meta.get('applied'):
+            if len(matches) == 1 and matches[0] == group:
+                return (data, raw, matches), None
+            return None, 'incomplete hook removal requires manual inspection'
+        if matches:
+            return None, 'hook registration was re-added after removal; inspect manually'
+        return (data, raw, matches), None
+    if not meta.get('applied'):
         if not matches:
             return (data, raw, matches), None
         return None, 'incomplete hook write requires manual inspection'
@@ -2227,17 +2434,35 @@ def restore_claude_hook(entry):
         print('    跳过：%s' % error)
         return RESTORE_FAILED
     data, raw, matches = state
+    meta = entry['json_hook']
+    action = meta.get('action', 'add')
+    path = entry['original_path']
+    if action == 'remove':
+        if not meta.get('applied'):
+            print('    移除未写入，无需变更设置')
+            return RESTORE_OK
+        pre_list = data.setdefault('hooks', {}).setdefault('PreToolUse', [])
+        index = meta.get('index')
+        if isinstance(index, int) and 0 <= index <= len(pre_list):
+            pre_list.insert(index, meta['group'])
+        else:
+            pre_list.append(meta['group'])
+        try:
+            write_claude_settings(path, data, raw)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print('    跳过：%s' % exc)
+            return RESTORE_FAILED
+        print('    已恢复被移除的受管 hook；保留其余设置')
+        return RESTORE_OK
     if not matches:
         print('    注册未写入，无需变更设置')
         return RESTORE_OK
-    meta = entry['json_hook']
     groups = data['hooks']['PreToolUse']
     groups.remove(matches[0])
     if not groups and meta['created_event']:
         del data['hooks']['PreToolUse']
     if not data['hooks'] and meta['created_hooks']:
         del data['hooks']
-    path = entry['original_path']
     try:
         if not entry['existed'] and not data:
             abs_path = os.path.abspath(path)
@@ -2295,11 +2520,17 @@ def cmd_restore(args):
     hook_components = {e['component'].rsplit(':', 1)[0] for e in entries
                        if e.get('kind') == 'json_hook' and e.get('component')}
     blocked_hook_scripts = set()
+    blocked_hook_registrations = set()
     for entry in reversed(entries):  # 后写的先撤，顺序与 apply 相反
         target = entry["original_path"]
         component = entry.get('component') or ''
         if component in blocked_hook_scripts:
             print('  [%s] 跳过：受管 hook 仍存在，保留其脚本' % component)
+            skipped += 1
+            hook_restore_failed = True
+            continue
+        if component in blocked_hook_registrations:
+            print('  [%s] 跳过：受管 hook 脚本未恢复，保留当前设置' % component)
             skipped += 1
             hook_restore_failed = True
             continue
@@ -2314,6 +2545,9 @@ def cmd_restore(args):
             if entry['kind'] == 'json_hook':
                 blocked_hook_scripts.add(component.rsplit(':', 1)[0] + ':script')
                 hook_restore_failed = True
+            elif component.endswith(':script') and component.rsplit(':', 1)[0] in hook_components:
+                blocked_hook_registrations.add(component.rsplit(':', 1)[0] + ':registration')
+                hook_restore_failed = True
             continue
         try:
             kind, value = current_shape(target)
@@ -2323,6 +2557,9 @@ def cmd_restore(args):
             restore_failed = True
             if entry['kind'] == 'json_hook':
                 blocked_hook_scripts.add(component.rsplit(':', 1)[0] + ':script')
+                hook_restore_failed = True
+            elif component.endswith(':script') and component.rsplit(':', 1)[0] in hook_components:
+                blocked_hook_registrations.add(component.rsplit(':', 1)[0] + ':registration')
                 hook_restore_failed = True
             continue
         print("    记录：kind=%s 安装前%s / 当前=%s"
@@ -2342,6 +2579,9 @@ def cmd_restore(args):
             if entry['kind'] == 'json_hook':
                 blocked_hook_scripts.add(component.rsplit(':', 1)[0] + ':script')
                 hook_restore_failed = True
+            elif component.endswith(':script') and component.rsplit(':', 1)[0] in hook_components:
+                blocked_hook_registrations.add(component.rsplit(':', 1)[0] + ':registration')
+                hook_restore_failed = True
             continue
         if reason and (not args.force or entry['kind'] == 'json_hook'):
             if entry['kind'] == 'json_hook':
@@ -2353,6 +2593,8 @@ def cmd_restore(args):
                 blocked_hook_scripts.add(component.rsplit(':', 1)[0] + ':script')
                 hook_restore_failed = True
             elif component == 'claude-confirm:script' or (component.endswith(':script') and component.rsplit(':', 1)[0] in hook_components):
+                if component.endswith(':script') and component.rsplit(':', 1)[0] in hook_components:
+                    blocked_hook_registrations.add(component.rsplit(':', 1)[0] + ':registration')
                 hook_restore_failed = True
             continue
         if args.dry_run:
@@ -2361,6 +2603,9 @@ def cmd_restore(args):
                 print("    失败：%s" % backup_err)
                 failed += 1
                 restore_failed = True
+                if component.endswith(':script') and component.rsplit(':', 1)[0] in hook_components:
+                    blocked_hook_registrations.add(component.rsplit(':', 1)[0] + ':registration')
+                    hook_restore_failed = True
                 continue
             print("    将执行：%s" % restore_intent(entry))
             continue
@@ -2377,6 +2622,9 @@ def cmd_restore(args):
                 state.get("components", {}).pop(entry["component"], None)
         elif outcome == RESTORE_SKIPPED:
             skipped += 1
+            if component.endswith(':script') and component.rsplit(':', 1)[0] in hook_components:
+                blocked_hook_registrations.add(component.rsplit(':', 1)[0] + ':registration')
+                hook_restore_failed = True
         else:
             failed += 1
             restore_failed = True
@@ -2384,6 +2632,9 @@ def cmd_restore(args):
                 boundary_failed = True
             if entry['kind'] == 'json_hook':
                 blocked_hook_scripts.add(component.rsplit(':', 1)[0] + ':script')
+                hook_restore_failed = True
+            elif component.endswith(':script') and component.rsplit(':', 1)[0] in hook_components:
+                blocked_hook_registrations.add(component.rsplit(':', 1)[0] + ':registration')
                 hook_restore_failed = True
     if not args.dry_run:
         save_state(state)
@@ -2424,6 +2675,8 @@ def load_verified_restore_backup(entry, backup_dir):
 
 def restore_intent(entry):
     if entry['kind'] == 'json_hook':
+        if entry.get('json_hook', {}).get('action') == 'remove':
+            return '恢复被移除的受管 hook 条目，保留其余 JSON 设置'
         return '只移除受管 hook 条目，保留其余 JSON 设置'
     if entry["kind"] == "config_block":
         return "只回滚受管块（块外内容不动）"

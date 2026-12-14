@@ -284,12 +284,16 @@ or adopt them. The environment manager checks ownership before updates and suppo
 inspect `/hooks`, and verify a test command, a configured query pipeline, an
 ordinary push decision and Claude's configured handling of deletion. Installation checks do not prove interactive client behavior.
 
-## Existing MCP hook registrations
+## Retired MCP hook registrations
 
-The separate opt-in `claude-mcp-confirm` component registers a `PreToolUse`
-matcher for `mcp__.*`, using a distinct script and ownership record. It now
-returns no decision for any MCP call. Existing registrations remain compatible;
+The separate `claude-mcp-confirm` component (`PreToolUse` matcher `mcp__.*`) has
+been retired because it was a no-op that added Python startup overhead to every
+MCP tool call. Fresh installs do not register an MCP `PreToolUse` hook;
 configure message and mention permissions in Claude Code or another hook.
+
+Existing installations that previously applied `claude-mcp-confirm` can cleanly
+remove the managed hook registration and script while preserving unrelated
+hooks, the Bash `claude-confirm` hook, and user edits:
 
 ```sh
 python3 tools/environment/env.py plan --profile claude-hooks --only claude-mcp-confirm
@@ -298,6 +302,5 @@ python3 tools/environment/env.py check --profile claude-hooks --only claude-mcp-
 python3 tools/environment/env.py restore --backup <apply-backup> --dry-run
 ```
 
-The MCP compatibility hook does not inspect or approve message or mention calls.
 Client permission rules and other hooks remain in force. See
 [Claude Code hook matching](https://code.claude.com/docs/en/hooks#match-mcp-tools).
