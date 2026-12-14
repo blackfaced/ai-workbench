@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 TOOLS=Path(__file__).resolve().parents[1]
 
@@ -815,6 +816,431 @@ class BotmuxShellReuse(unittest.TestCase):
         self.assertIn('absent or ambiguous', blocked.stderr)
         self.assertFalse((self.wt / 'SHOULD_NOT_EXIST').exists())
         self.assertEqual(len(discovery_log.read_text().splitlines()), 3)
+
+
+class BatchAndParallelStartup(unittest.TestCase):
+    setUp = Startup.setUp
+    git = Startup.git
+    run_gate = Startup.run_gate
+
+    def _import_startup(self):
+        if str(TOOLS) not in sys.path:
+            sys.path.insert(0, str(TOOLS))
+        import context_io
+        import context_startup
+        return context_io, context_startup
+
+    def _add_private_skills(self, names):
+        registry = json.loads(self.registry.read_text())
+        entry = next(iter(registry['projects'].values()))
+        skills = entry.setdefault('private_skills', {})
+        packages = {}
+        for name in names:
+            package = self.root / 'packages' / name
+            package.mkdir(parents=True, exist_ok=True)
+            skill = package / 'SKILL.md'
+            skill.write_text(f'---\nname: {name}\ndescription: Synthetic fixture.\n---\n')
+            skills[name] = {
+                'source': str(package),
+                'files': {'SKILL.md': hashlib.sha256(skill.read_bytes()).hexdigest()},
+            }
+            packages[name] = package
+        self.registry.write_text(json.dumps(registry))
+        return packages
+
+    def _add_companions(self, rels):
+        registry = json.loads(self.registry.read_text())
+        entry = next(iter(registry['projects'].values()))
+        companions = entry.setdefault('native_companions', {})
+        sources = {}
+        for idx, rel in enumerate(rels):
+            src = self.root / f'companion-src-{idx}.txt'
+            src.write_text(f'companion fixture {idx}\n')
+            companions[rel] = {
+                'source': str(src),
+                'sha256': hashlib.sha256(src.read_bytes()).hexdigest(),
+            }
+            sources[rel] = src
+        self.registry.write_text(json.dumps(registry))
+        return sources
+
+    def _install_discovery_codex(self, skill_names, *, script_extra='', disable_flag=None):
+        client = self.root / 'fixture-codex-discovery'
+        client.write_text(
+            '#!' + sys.executable + '\n'
+            'import json, os, sys, time\n'
+            'from pathlib import Path\n'
+            f'skill_names = {list(skill_names)!r}\n'
+            f'disable_flag = {str(disable_flag) if disable_flag else None!r}\n'
+            + script_extra +
+            'if sys.argv[1:] == ["app-server"]:\n'
+            '    for line in sys.stdin:\n'
+            '        req = json.loads(line)\n'
+            '        if req["method"] == "skills/list":\n'
+            '            root, = req["params"]["cwds"]\n'
+            '            enabled = not (disable_flag and Path(disable_flag).exists())\n'
+            '            skills = [\n'
+            '                {"name": n, "path": str(Path(root) / ".agents/skills" / n / "SKILL.md"), "enabled": enabled}\n'
+            '                for n in skill_names\n'
+            '                if (Path(root) / ".agents/skills" / n / "SKILL.md").is_file()\n'
+            '            ]\n'
+            '            print(json.dumps({"id": req["id"], "result": {"data": [{"cwd": root, "skills": skills}]}}), flush=True)\n'
+            '            break\n'
+            'else:\n'
+            f'    native = {str(self.native)!r}\n'
+            '    os.execv(native, [native, *sys.argv[1:]])\n'
+        )
+        client.chmod(0o700)
+        registry = json.loads(self.registry.read_text())
+        registry['clients']['codex'] = str(client)
+        self.registry.write_text(json.dumps(registry))
+        return client
+
+    def test_batched_git_helpers_edge_cases_and_env_stripping(self):
+        context_io, context_startup = self._import_startup()
+        # Empty path lists must return set() without spawning Git.
+        with mock.patch.object(context_io, 'git_checkout', side_effect=AssertionError('unexpected git call')):
+            self.assertEqual(context_startup.git_tracked(self.wt, []), set())
+            self.assertEqual(context_startup.git_ignored(self.wt, []), set())
+
+        # Invalid paths fail closed before spawning Git.
+        for bad in ('', 'a\0b'):
+            with self.assertRaisesRegex(RuntimeError, 'invalid Git path'):
+                context_startup.git_tracked(self.wt, [bad])
+            with self.assertRaisesRegex(RuntimeError, 'invalid Git path'):
+                context_startup.git_ignored(self.wt, [bad])
+
+        # Exact files, directory prefixes, sibling prefixes, and glob metacharacters.
+        (self.wt / '.claude/skills/tracked-dir').mkdir(parents=True)
+        (self.wt / '.claude/skills/tracked-dir/SKILL.md').write_text('tracked')
+        (self.wt / '.trae').mkdir(parents=True)
+        (self.wt / '.trae/legacy-state').write_text('tracked file')
+        (self.wt / '.trae/a').write_text('plain')
+        self.git(self.wt, 'add', '-f', '.claude/skills/tracked-dir/SKILL.md', '.trae/legacy-state', '.trae/a')
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            real_git = context_io.git_checkout
+            calls = []
+
+            def spy(root, *args, **options):
+                calls.append(args)
+                return real_git(root, *args, **options)
+
+            with mock.patch.object(context_io, 'git_checkout', side_effect=spy):
+                tracked = context_startup.git_tracked(self.wt, [
+                    '.claude/skills/tracked-dir',
+                    '.claude/skills/untracked-dir',
+                    '.trae/legacy',
+                    '.trae/legacy-state',
+                    '.trae/[a]',
+                    '.trae/a',
+                ])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(tracked, {'.claude/skills/tracked-dir', '.trae/legacy-state', '.trae/a'})
+
+            # check-ignore: none ignored (rc=1 -> empty set), partial ignored, and GIT_CHECKOUT_ENV stripping.
+            self.assertEqual(context_startup.git_ignored(self.wt, ['.trae/not-ignored']), set())
+            other = self.root / 'other-git'
+            other.mkdir()
+            self.git(other, 'init', '-q')
+            redirected = dict(
+                self.env,
+                GIT_DIR=str(other / '.git'),
+                GIT_WORK_TREE=str(other),
+                GIT_INDEX_FILE=str(other / '.git/index'),
+                GIT_COMMON_DIR=str(other / '.git'),
+            )
+            with mock.patch.dict(os.environ, redirected, clear=True):
+                self.assertEqual(
+                    context_startup.git_ignored(self.wt, ['.codex/config.toml', '.trae/traecli.toml', '.trae/unignored']),
+                    {'.codex/config.toml', '.trae/traecli.toml'},
+                )
+                self.assertEqual(
+                    context_startup.git_tracked(self.wt, ['.trae/legacy-state', '.trae/missing']),
+                    {'.trae/legacy-state'},
+                )
+
+            # Fatal Git exit codes (rc=128 in non-git directory) fail closed.
+            nongit = self.root / 'nongit'
+            nongit.mkdir()
+            with self.assertRaisesRegex(RuntimeError, 'Git ignore check failed'):
+                context_startup.git_ignored(nongit, ['.codex/config.toml'])
+            with self.assertRaisesRegex(RuntimeError, 'Git identity check failed'):
+                context_startup.git_tracked(nongit, ['.codex/config.toml'])
+
+    def test_prepare_batches_git_checks_and_preserves_refusal_edges(self):
+        context_io, context_startup = self._import_startup()
+        skill_names = ['example-one', 'example-two', 'example-three']
+        companion_rels = ['.trae/comp-a', '.trae/comp-b', '.codex/comp-c']
+        self._add_private_skills(skill_names)
+        self._add_companions(companion_rels)
+        self._install_discovery_codex(skill_names)
+        with (self.repo / '.git/info/exclude').open('a', encoding='utf-8') as excludes:
+            excludes.write('/.agents/skills/\n/.claude/skills/\n')
+            for rel in companion_rels:
+                excludes.write('/' + rel + '\n')
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            real_git = context_io.git_checkout
+            recorded = []
+
+            def spy(root, *args, **options):
+                recorded.append((Path(root), args[0]))
+                return real_git(root, *args, **options)
+
+            # Cold prepare with 3 private skills (6 slots) + 3 companions + 2 clients:
+            # must run only 1 check-ignore and 1 ls-files on target.
+            with mock.patch.object(context_io, 'git_checkout', side_effect=spy):
+                first = context_startup.prepare(
+                    str(self.registry), str(self.wt),
+                    receipt_name='cli-startup.json', native_cwd=str(self.wt), reuse=True,
+                )
+            self.assertEqual(first['status'], 'PASS')
+            self.assertEqual([cmd for _, cmd in recorded if cmd == 'check-ignore'], ['check-ignore'])
+            self.assertEqual([cmd for _, cmd in recorded if cmd == 'ls-files'], ['ls-files'])
+
+            # Hot reuse prepare also runs only 1 check-ignore and 1 ls-files.
+            recorded.clear()
+            with mock.patch.object(context_io, 'git_checkout', side_effect=spy):
+                second = context_startup.prepare(
+                    str(self.registry), str(self.wt),
+                    receipt_name='cli-startup.json', native_cwd=str(self.wt), reuse=True,
+                )
+            self.assertEqual(second['verified_at'], first['verified_at'])
+            self.assertEqual([cmd for _, cmd in recorded if cmd == 'check-ignore'], ['check-ignore'])
+            self.assertEqual([cmd for _, cmd in recorded if cmd == 'ls-files'], ['ls-files'])
+
+            # Standalone private_skill_links(entry, target) also batches across all 6 slots.
+            entry_data = next(iter(json.loads(self.registry.read_text())['projects'].values()))
+            recorded.clear()
+            with mock.patch.object(context_io, 'git_checkout', side_effect=spy):
+                self.assertEqual(context_startup.private_skill_links(entry_data, self.wt), {})
+            self.assertEqual([cmd for _, cmd in recorded if cmd == 'check-ignore'], ['check-ignore'])
+            self.assertEqual([cmd for _, cmd in recorded if cmd == 'ls-files'], ['ls-files'])
+
+            # Edge 1: unignored client path -> exact refusal message.
+            exclude_file = self.repo / '.git/info/exclude'
+            saved_exclude = exclude_file.read_text()
+            try:
+                exclude_file.write_text(saved_exclude.replace('/.trae/traecli.toml\n', ''))
+                with self.assertRaisesRegex(RuntimeError, 'private native path is not locally excluded'):
+                    context_startup.prepare(str(self.registry), str(self.wt), receipt_name='cli-startup.json')
+            finally:
+                exclude_file.write_text(saved_exclude)
+
+            # Edge 2: unignored private skill slot -> exact refusal message.
+            try:
+                exclude_file.write_text(saved_exclude.replace('/.claude/skills/\n', ''))
+                with self.assertRaisesRegex(RuntimeError, r'private skill entry must be untracked and excluded: \.claude/skills/example-one'):
+                    context_startup.prepare(str(self.registry), str(self.wt), receipt_name='cli-startup.json')
+            finally:
+                exclude_file.write_text(saved_exclude)
+
+            # Edge 3: broken symlink conflict at private skill slot -> exact refusal message.
+            broken = self.wt / '.claude/skills/example-two'
+            broken.unlink()
+            broken.symlink_to(self.root / 'deleted-target')
+            try:
+                with self.assertRaisesRegex(RuntimeError, r'private skill entry conflict: \.claude/skills/example-two'):
+                    context_startup.prepare(str(self.registry), str(self.wt), receipt_name='cli-startup.json')
+            finally:
+                broken.unlink()
+
+            # Edge 4: unignored companion -> exact refusal message.
+            try:
+                exclude_file.write_text(saved_exclude.replace('/.trae/comp-b\n', ''))
+                with self.assertRaisesRegex(RuntimeError, r'native companion is not locally excluded: \.trae/comp-b'):
+                    context_startup.prepare(str(self.registry), str(self.wt), receipt_name='cli-startup.json')
+            finally:
+                exclude_file.write_text(saved_exclude)
+
+            # Edge 5: tracked companion -> exact refusal message.
+            self.git(self.wt, 'add', '-f', '.trae/comp-b')
+            try:
+                with self.assertRaisesRegex(RuntimeError, r'native companion is Git-tracked: \.trae/comp-b'):
+                    context_startup.prepare(str(self.registry), str(self.wt), receipt_name='cli-startup.json')
+            finally:
+                self.git(self.wt, 'rm', '--cached', '-q', '.trae/comp-b')
+
+            # Edge 6: 0 skills and 0 companions -> 1 check-ignore, 0 ls-files.
+            registry = json.loads(self.registry.read_text())
+            entry = next(iter(registry['projects'].values()))
+            entry.pop('private_skills', None)
+            entry.pop('native_companions', None)
+            self.registry.write_text(json.dumps(registry))
+            recorded.clear()
+            with mock.patch.object(context_io, 'git_checkout', side_effect=spy):
+                minimal = context_startup.prepare(
+                    str(self.registry), str(self.wt),
+                    receipt_name='cli-startup.json', native_cwd=str(self.wt), reuse=False,
+                )
+            self.assertEqual(minimal['status'], 'PASS')
+            self.assertEqual([cmd for _, cmd in recorded if cmd == 'check-ignore'], ['check-ignore'])
+            self.assertEqual([cmd for _, cmd in recorded if cmd == 'ls-files'], [])
+
+    def test_companion_parent_symlink_refused_before_git_batch(self):
+        outside = self.root / 'outside-dir'
+        outside.mkdir()
+        self._add_companions(['.trae/comp-link'])
+        with (self.repo / '.git/info/exclude').open('a', encoding='utf-8') as excludes:
+            excludes.write('/.trae/comp-link\n')
+        link = self.wt / '.trae'
+        link.symlink_to(outside, target_is_directory=True)
+        result = self.run_gate('--check-cwd', str(self.wt))
+        self.assertEqual(result.returncode, 78, result.stderr)
+        self.assertIn('symlink refused', result.stderr)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_native_probes_execute_in_parallel_via_rendezvous_barrier(self):
+        # All three read-only probes (codex prompt-input, trae prompt-input, and
+        # codex app-server private skill discovery) must overlap in time: each
+        # creates a marker file and waits up to 5s for all three markers to appear.
+        # Sequential execution would deterministically time out on the first probe.
+        skill_name = 'example-parallel'
+        self._add_private_skills([skill_name])
+        with (self.repo / '.git/info/exclude').open('a', encoding='utf-8') as excludes:
+            excludes.write('/.agents/skills/\n/.claude/skills/\n')
+        barrier_dir = self.root / 'probe-barrier'
+        barrier_dir.mkdir()
+        expected_roles = ['codex-prompt', 'trae-prompt', 'codex-skills']
+
+        def make_barrier_client(client_name):
+            path = self.root / f'barrier-{client_name}'
+            path.write_text(
+                '#!' + sys.executable + '\n'
+                'import json, sys, time, tomllib\n'
+                'from pathlib import Path\n'
+                f'barrier = Path({str(barrier_dir)!r})\n'
+                f'expected = {expected_roles!r}\n'
+                f'client_name = {client_name!r}\n'
+                f'skill_name = {skill_name!r}\n'
+                'role = "codex-skills" if sys.argv[1:] == ["app-server"] else f"{client_name}-prompt"\n'
+                '(barrier / role).write_text("ready")\n'
+                'deadline = time.monotonic() + 5.0\n'
+                'while not all((barrier / name).exists() for name in expected):\n'
+                '    if time.monotonic() > deadline:\n'
+                '        sys.stderr.write("barrier timeout for " + role + "\\n")\n'
+                '        sys.exit(42)\n'
+                '    time.sleep(0.01)\n'
+                'if sys.argv[1:] == ["app-server"]:\n'
+                '    for line in sys.stdin:\n'
+                '        req = json.loads(line)\n'
+                '        if req["method"] == "skills/list":\n'
+                '            root, = req["params"]["cwds"]\n'
+                '            sp = Path(root) / ".agents/skills" / skill_name / "SKILL.md"\n'
+                '            skills = [{"name": skill_name, "path": str(sp), "enabled": True}] if sp.is_file() else []\n'
+                '            print(json.dumps({"id": req["id"], "result": {"data": [{"cwd": root, "skills": skills}]}}), flush=True)\n'
+                '            break\n'
+                'else:\n'
+                '    p = Path.cwd()\n'
+                '    cfg = ".codex/config.toml" if client_name == "codex" else ".trae/traecli.toml"\n'
+                '    d = tomllib.loads((p / cfg).read_text())["developer_instructions"]\n'
+                '    print(json.dumps([{"role": "developer", "content": d}, {"role": "user", "content": (p / "AGENTS.md").read_text()}]))\n'
+            )
+            path.chmod(0o700)
+            return path
+
+        registry = json.loads(self.registry.read_text())
+        registry['clients'] = {
+            'codex': str(make_barrier_client('codex')),
+            'trae': str(make_barrier_client('trae')),
+        }
+        self.registry.write_text(json.dumps(registry))
+
+        result = self.run_gate('--check-cwd', str(self.wt))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt['status'], 'PASS')
+        self.assertTrue(receipt['checks']['codex']['project_instructions'])
+        self.assertTrue(receipt['checks']['codex']['private_skills'][skill_name])
+        self.assertTrue(receipt['checks']['trae']['project_instructions'])
+        self.assertEqual(sorted(p.name for p in barrier_dir.iterdir()), sorted(expected_roles))
+
+    def test_parallel_probes_preserve_deterministic_error_and_warning_order(self):
+        # 1. Both clients truncate AGENTS.md; codex sleeps briefly so trae finishes
+        #    first, yet warnings must follow deterministic registry['clients'] order.
+        def make_client(name, *, sleep_sec=0.0, drop_proj=False, drop_pin=False, truncate_team=False, fail_skills=False):
+            path = self.root / f'det-{name}-{int(sleep_sec*1000)}-{int(drop_proj)}-{int(drop_pin)}-{int(truncate_team)}-{int(fail_skills)}'
+            path.write_text(
+                '#!' + sys.executable + '\n'
+                'import json, sys, time, tomllib\n'
+                'from pathlib import Path\n'
+                f'if sys.argv[1:] == ["app-server"]:\n'
+                f'    for line in sys.stdin:\n'
+                f'        req = json.loads(line)\n'
+                f'        if req["method"] == "skills/list":\n'
+                f'            root, = req["params"]["cwds"]\n'
+                f'            skills = [] if {fail_skills!r} else [{{"name": "example-det", "path": str(Path(root) / ".agents/skills/example-det/SKILL.md"), "enabled": True}}]\n'
+                f'            print(json.dumps({{"id": req["id"], "result": {{"data": [{{"cwd": root, "skills": skills}}]}}}}), flush=True)\n'
+                f'            break\n'
+                f'    sys.exit(0)\n'
+                f'if {sleep_sec!r}: time.sleep({sleep_sec!r})\n'
+                'p = Path.cwd()\n'
+                f'cfg = ".codex/config.toml" if {name!r} == "codex" else ".trae/traecli.toml"\n'
+                'd = tomllib.loads((p / cfg).read_text())["developer_instructions"]\n'
+                f'if {drop_proj!r}: d = "fixture-pin"\n'
+                f'elif {drop_pin!r}: d = d.replace("fixture-pin", "missing")\n'
+                'team = (p / "AGENTS.md").read_text()\n'
+                f'if {truncate_team!r}: team = team[:5]\n'
+                'print(json.dumps([{"role": "developer", "content": d}, {"role": "user", "content": team}]))\n'
+            )
+            path.chmod(0o700)
+            return path
+
+        self._add_private_skills(['example-det'])
+        with (self.repo / '.git/info/exclude').open('a', encoding='utf-8') as excludes:
+            excludes.write('/.agents/skills/\n/.claude/skills/\n')
+
+        registry = json.loads(self.registry.read_text())
+        registry['clients'] = {
+            'codex': str(make_client('codex', sleep_sec=0.05, truncate_team=True)),
+            'trae': str(make_client('trae', sleep_sec=0.0, truncate_team=True)),
+        }
+        self.registry.write_text(json.dumps(registry))
+        warn_run = self.run_gate('--check-cwd', str(self.wt))
+        self.assertEqual(warn_run.returncode, 0, warn_run.stderr)
+        warn_receipt = json.loads(warn_run.stdout)
+        self.assertEqual(
+            warn_receipt['warnings'],
+            ['team guidance not fully loaded: codex', 'team guidance not fully loaded: trae'],
+        )
+        self.assertEqual(list(warn_receipt['checks'].keys()), ['codex', 'trae'])
+
+        # 2. Both clients fail core checks (and app-server fails fast); first
+        #    client in registry['clients'] order (codex) must win deterministically.
+        receipt_path = self.wt / '.ai-workbench/project-context/botmux-startup.json'
+        receipt_path.unlink()
+        registry['clients'] = {
+            'codex': str(make_client('codex', sleep_sec=0.05, drop_proj=True, fail_skills=True)),
+            'trae': str(make_client('trae', sleep_sec=0.0, drop_pin=True)),
+        }
+        self.registry.write_text(json.dumps(registry))
+        both_fail = self.run_gate('--check-cwd', str(self.wt))
+        self.assertEqual(both_fail.returncode, 78, both_fail.stderr)
+        self.assertIn('native context loading failed: codex (project_instructions)', both_fail.stderr)
+        self.assertFalse(receipt_path.exists())
+
+        # 3. Prompt-input succeeds for both, but private skill discovery fails -> blocks.
+        registry['clients'] = {
+            'codex': str(make_client('codex', fail_skills=True)),
+            'trae': str(make_client('trae')),
+        }
+        self.registry.write_text(json.dumps(registry))
+        skill_fail = self.run_gate('--check-cwd', str(self.wt))
+        self.assertEqual(skill_fail.returncode, 78, skill_fail.stderr)
+        self.assertIn('private skill absent or ambiguous in client discovery: example-det', skill_fail.stderr)
+        self.assertFalse(receipt_path.exists())
+
+        # 4. Codex prompt-input + private skill discovery succeed, trae fails -> blocks.
+        registry['clients'] = {
+            'codex': str(make_client('codex')),
+            'trae': str(make_client('trae', drop_pin=True)),
+        }
+        self.registry.write_text(json.dumps(registry))
+        trae_fail = self.run_gate('--check-cwd', str(self.wt))
+        self.assertEqual(trae_fail.returncode, 78, trae_fail.stderr)
+        self.assertIn('native context loading failed: trae (rule_pin)', trae_fail.stderr)
+        self.assertFalse(receipt_path.exists())
 
 
 class FixtureIsolation(unittest.TestCase):
