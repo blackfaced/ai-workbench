@@ -1640,8 +1640,8 @@ PLANNERS = {
 }
 
 
-def build_plan(ctx, only):
-    by_id = {c["id"]: c for c in ctx.profile["components"]}
+def selected_components(profile, only):
+    by_id = {c["id"]: c for c in profile["components"]}
     if only:
         unknown = sorted(set(only) - set(by_id))
         if unknown:
@@ -1661,7 +1661,11 @@ def build_plan(ctx, only):
 
     for cid in sorted(only or {key for key, value in by_id.items() if not value.get('opt_in')}):
         include(cid, [])
-    components = [c for c in ctx.profile["components"] if c["id"] in selected]
+    return [c for c in profile["components"] if c["id"] in selected]
+
+
+def build_plan(ctx, only):
+    components = selected_components(ctx.profile, only)
     probe_tools(ctx, [c for c in components if c["type"] == "tool"])
     ctx.planned_ids = set(c["id"] for c in components)
     plan = Plan()
@@ -2517,6 +2521,9 @@ def main(argv):
         sub = subparsers.add_parser(verb)
         sub.add_argument("--profile")
         sub.add_argument("--only", action="append", metavar="ID")
+        if verb != "apply":
+            sub.add_argument("--project", help="explicit project Git root for read-only Skill package verification")
+            sub.add_argument("--revision", help="full AIWB source commit for project Skill packages")
         if verb != "check":
             # check 不给 --force：它的职责是如实报漂移，不是把漂移说成没事。
             sub.add_argument("--force", action="store_true",
@@ -2532,6 +2539,12 @@ def main(argv):
         return 2
     if args.verb == "restore":
         return cmd_restore(args)
+    if args.verb != "apply" and (args.project is not None or args.revision is not None):
+        if not all((args.project, args.revision, args.profile, args.only)) or getattr(args, "force", False):
+            parser.error("project Skill mode requires --project, --revision, --profile and --only without --force")
+        sys.dont_write_bytecode = True
+        from project_skill_packages import run
+        return run(args, REPO_ROOT, selected_components, render_skill, parse_frontmatter_text)
     return cmd_run(args, args.verb)
 
 

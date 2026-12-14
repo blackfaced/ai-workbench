@@ -1,9 +1,8 @@
 {
-  "_comment": "Copy to config.json (git-ignored) and fill in your own values. Never commit real credentials. Recommended for coding workers: keep permission_mode=dontAsk (same prompting class as acceptEdits routers, no cross-session hold) and set workspace_write=true for target-dir Write/Edit plus built-in --disallowedTools guardrails.",
+  "_comment": "Copy to config.json (git-ignored) and fill in your own values. Never commit real credentials. With permission_mode=dontAsk and workspace_write=true, cc-dispatch adds target-directory Write/Edit allowances and Claude applies its native permission rules.",
   "permission_mode": "dontAsk",
   "workspace_write": false,
   "extra_allowed_tools": [],
-  "extra_disallowed_tools": [],
   "providers": {
     "default": {
       "base_url": "https://gateway.example/api",

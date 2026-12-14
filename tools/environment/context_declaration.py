@@ -8,7 +8,8 @@ import context_io
 
 
 ROOT_FIELDS = {'version','tracker','commitConvention','knowledgeSources','lazyPolicy',
-               'pack','additiveEntry','profiles','instructions','rulesSource','trust','clientSettings'}
+               'pack','additiveEntry','profiles','instructions','rulesSource','trust','clientSettings',
+               'startupContext'}
 
 
 def string(value, label):
@@ -83,6 +84,14 @@ def validate(decl, clients):
     if not isinstance(profiles,dict): raise RuntimeError('profiles must be object')
     for name,body in profiles.items(): string(name,'profile'); string(body,'profile instructions')
     if 'instructions' in decl: string(decl['instructions'],'instructions')
+    if 'startupContext' in decl:
+        startup = decl['startupContext']
+        fields(startup, {'identityRef', 'memoryRef', 'quota', 'quotaEvidenceRef'}, 'startupContext')
+        for name in ('identityRef', 'memoryRef', 'quotaEvidenceRef'):
+            if name in startup:
+                string(startup[name], 'startupContext.' + name)
+        if startup.get('quota', 'unknown') not in ('available', 'insufficient', 'unknown'):
+            raise RuntimeError('unsupported startupContext quota observation')
     if 'rulesSource' in decl:
         source = decl['rulesSource']
         fields(source, {'path', 'sha256', 'directory'}, 'rulesSource')
@@ -94,6 +103,25 @@ def validate(decl, clients):
             if not re.fullmatch('[0-9a-f]{64}', str(source.get('sha256', ''))):
                 raise RuntimeError('rulesSource requires sha256 pin')
     return chosen
+
+
+def startup_binding(decl):
+    """Describe explicit reference presence and the owner's quota observation."""
+    startup = decl.get('startupContext', {})
+    evidence = {}
+    for field in ('identity', 'memory'):
+        reference = startup.get(field + 'Ref')
+        evidence[field] = ({'status': 'reference-present', 'ref': reference} if reference else
+                           {'status': 'missing' if 'startupContext' in decl else 'unknown'})
+    evidence['quota'] = {'supplied_status': startup.get('quota', 'unknown')}
+    if 'quotaEvidenceRef' in startup:
+        evidence['quota']['ref'] = startup['quotaEvidenceRef']
+    blocker = None
+    if evidence['identity']['status'] == 'missing':
+        blocker = 'selected project identity reference is missing'
+    elif evidence['quota']['supplied_status'] == 'insufficient':
+        blocker = 'selected project reports insufficient quota'
+    return evidence, blocker
 
 
 def project_source_path(repo, value):

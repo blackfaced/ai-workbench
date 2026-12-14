@@ -6,26 +6,37 @@ copies. Native client loading requires the separate project pilot; these checks
 do not replace that evidence. Standard library only, Python 3.9 compatible.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
-from regression import ENV_DIR, Sandbox, base_profile
+sys.dont_write_bytecode = True
+
+from regression import ENV_DIR, Sandbox, base_profile, isolated_env
 
 
 REPO = Path(ENV_DIR).parent.parent
 SOURCE = REPO / "skills/setup-aiwb"
+_LOCAL = threading.local()
 
 
 def require(ok, message):
     if not ok:
         raise AssertionError(message)
-    print("PASS " + message)
+    line = "PASS " + message
+    buf = getattr(_LOCAL, "lines", None)
+    if buf is not None:
+        buf.append(line)
+    else:
+        print(line)
 
 
 def component(profile):
@@ -199,16 +210,244 @@ def upstream_baseline_contract():
                 profile + " distributes the standalone verifier")
 
 
+
+def git(root, env, *args):
+    return subprocess.check_output(
+        ["git", "-C", str(root), *args], env=env, text=True, stderr=subprocess.STDOUT,
+    ).strip()
+
+
+def project_package_fixture(root):
+    root.mkdir()
+    source = root / "fixture-aiwb"
+    project = root / "fixture project"
+    home = root / "project-home"
+    for directory in (source, project, home):
+        directory.mkdir()
+    env = isolated_env(str(home))
+    shutil.copytree(Path(ENV_DIR), source / "tools/environment")
+    shutil.copytree(REPO / "skills", source / "skills")
+    shutil.copy2(REPO / "LICENSE", source / "LICENSE")
+    for repository in (source, project):
+        git(repository, env, "init", "-q")
+        git(repository, env, "add", ".")
+        git(repository, env, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "--allow-empty", "-qm", "Fixture")
+    revision = git(source, env, "rev-parse", "HEAD")
+    return source, project, home, env, revision
+
+
+def package_cli(source, project, env, revision, verb, *selected):
+    command = [
+        sys.executable, "-B", str(source / "tools/environment/env.py"), verb,
+        "--project", str(project), "--revision", revision, "--profile", "home-mac",
+    ]
+    for name in selected:
+        command.extend(("--only", name))
+    return subprocess.run(command, env=env, capture_output=True, text=True)
+
+
+def project_package_preview(root):
+    source, project, home, env, revision = project_package_fixture(root / "preview")
+    # An unrelated working copy edit must not replace the pinned source.
+    (source / "skills/setup-aiwb/SKILL.md").unlink()
+    bootstrap = subprocess.run(
+        ["sh", str(source / "tools/environment/bootstrap.sh"), "--project", str(project),
+         "--revision", revision, "--profile", "home-mac", "--only", "setup-aiwb"],
+        env=env, capture_output=True, text=True,
+    )
+    require(bootstrap.returncode == 0 and json.loads(bootstrap.stdout)["project"] == str(project.resolve()),
+            "bootstrap preserves the exact project root containing spaces")
+    result = package_cli(source, project, env, revision, "plan", "setup-aiwb", "deliver-spec")
+    require(result.returncode == 0, "read-only project package preview uses the pinned source"
+            + (": " + result.stdout + result.stderr if result.returncode else ""))
+    preview = json.loads(result.stdout)
+    packages = {entry["name"]: entry for entry in preview["packages"]}
+    require(set(packages) == {"setup-aiwb", "deliver-spec", "test-design", "self-test-report", "writing-docs"},
+            "project preview selects the complete install_with closure")
+    setup = packages["setup-aiwb"]
+    require(setup["revision"] == revision
+            and setup["files"]["agents/openai.yaml"] == "skills/setup-aiwb/clients/openai.yaml"
+            and setup["files"]["references/matt-project-baseline.md"]
+            == "skills/setup-aiwb/references/matt-project-baseline.md",
+            "project preview maps fixed body, references and client metadata")
+    require(packages["deliver-spec"]["files"]["agents/openai.yaml"]
+            == "skills/deliver-spec/clients/openai.yaml",
+            "project preview maps the second skill's client metadata")
+    passive = {entry["name"]: entry for entry in preview["dependencies"]}
+    require(passive["setup-matt-pocock-skills"]["revision"] == "abeeaf95660ba9e8b7c753eb38f441ca707a8823"
+            and passive["setup-matt-pocock-skills"]["role"] == "reference-only"
+            and not (project / ".agents").exists() and not list(home.iterdir()),
+            "project preparation exposes the pinned passive dependency without activating or writing")
+
+
+def commit_fixture(source, env):
+    git(source, env, "add", ".")
+    git(source, env, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-qm", "Fixture")
+    return git(source, env, "rev-parse", "HEAD")
+
+
+def project_package_check(root):
+    source, project, home, env, _ = project_package_fixture(root / "check")
+    vendor = source / "synthetic-baseline"
+    vendor.mkdir()
+    (vendor / "SKILL.md").write_text(
+        "---\nname: setup-matt-pocock-skills\ndescription: Synthetic baseline.\n---\n")
+    (vendor / "domain.md").write_text("Synthetic domain resource.\n")
+    vendor_revision = commit_fixture(source, env)
+    lock_file = source / "skills/sources.lock.json"
+    lock = json.loads(lock_file.read_text())
+    upstream = next(entry for entry in lock["skills"] if entry["name"] == "setup-matt-pocock-skills")
+    upstream.update(revision=vendor_revision, source_path="synthetic-baseline",
+                    tree_digest=git(source, env, "rev-parse", vendor_revision + ":synthetic-baseline"))
+    lock_file.write_text(json.dumps(lock))
+    revision = commit_fixture(source, env)
+    preview = package_cli(source, project, env, revision, "plan", "setup-aiwb")
+    require(preview.returncode == 0, "fresh project preview allows missing project targets")
+    mapping = json.loads(preview.stdout)["packages"][0]["files"]
+    slot = project / ".agents/skills"
+    package = slot / "setup-aiwb"
+    # Project-owner materialization from the reported pinned mapping.
+    for relative, origin in mapping.items():
+        target = package / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / origin, target)
+    global_baseline = home / ".agents/skills/setup-matt-pocock-skills"
+    shutil.copytree(vendor, global_baseline)
+    result = package_cli(source, project, env, revision, "check", "setup-aiwb")
+    require(result.returncode == 1 and "setup-matt-pocock-skills" in result.stdout,
+            "check locates missing passive package and refuses user-global fallback")
+    baseline = slot / "setup-matt-pocock-skills"
+    baseline.symlink_to(vendor, target_is_directory=True)
+    result = package_cli(source, project, env, revision, "check", "setup-aiwb")
+    require(result.returncode == 0, "check verifies prepared body, mapped files and pinned passive package"
+            + (": " + result.stdout + result.stderr if result.returncode else ""))
+    evidence = json.loads(result.stdout)
+    require(evidence["status"] == "VERIFIED" and evidence["client_discovery"] == "not_checked"
+            and evidence["skill_execution"] == "not_checked",
+            "prepared package evidence keeps client visibility and execution unverified")
+    resource = package / "references/error-observability.md"
+    owner_bytes = b"Owner's local reference.\n"
+    resource.write_bytes(owner_bytes)
+    result = package_cli(source, project, env, revision, "plan", "setup-aiwb")
+    require(result.returncode == 1 and "references/error-observability.md" in result.stdout
+            and resource.read_bytes() == owner_bytes,
+            "plan locates same-name ownership conflict and preserves user content")
+    shutil.copy2(source / mapping["references/error-observability.md"], resource)
+    global_active = home / ".codex/skills/setup-aiwb"
+    shutil.copytree(package, global_active)
+    result = package_cli(source, project, env, revision, "plan", "setup-aiwb")
+    require(result.returncode == 1 and str(global_active) in result.stdout,
+            "same-name independent global copy conflicts and stays untouched")
+    shutil.rmtree(global_active)
+    inherited = root / "linked-worktree"
+    git(project, env, "worktree", "add", "--detach", str(inherited))
+    result = package_cli(source, inherited, env, revision, "check", "setup-aiwb")
+    require(result.returncode == 1 and str(inherited / ".agents/skills/setup-aiwb") in result.stdout,
+            "fresh worktree cannot borrow its source checkout's package")
+    (inherited / ".agents/skills").mkdir(parents=True)
+    shutil.copytree(package, inherited / ".agents/skills/setup-aiwb")
+    (inherited / ".agents/skills/setup-matt-pocock-skills").symlink_to(vendor, target_is_directory=True)
+    result = package_cli(source, inherited, env, revision, "check", "setup-aiwb")
+    require(result.returncode == 0, "explicit project-owned worktree entries verify")
+
+
+
+def project_package_negative_controls(root):
+    source, project, home, env, revision = project_package_fixture(root / "controls")
+    result = package_cli(source, project, env, "HEAD", "plan", "setup-aiwb")
+    require(result.returncode == 1 and "full AIWB commit" in result.stdout,
+            "source aliases cannot substitute for a full revision")
+    result = package_cli(source, project, env, revision, "plan", "implement-batch")
+    require(result.returncode != 0 and "implement-batch" in result.stderr,
+            "retired entry cannot be selected in the project preview")
+    profile = source / "tools/environment/profiles/home-mac.json"
+    original = json.loads(profile.read_text())
+    broken = copy.deepcopy(original)
+    entry = next(c for c in broken["components"] if c["id"] == "setup-aiwb")
+    entry["clients"]["shared"]["files"].pop("references/error-observability.md")
+    profile.write_text(json.dumps(broken))
+    result = package_cli(source, project, env, commit_fixture(source, env), "plan", "setup-aiwb")
+    require(result.returncode == 1 and "references/error-observability.md" in result.stdout,
+            "preview catches a pinned source reference omitted from the distribution map")
+    profile.write_text(json.dumps(original))
+    (source / "skills/setup-aiwb/clients/openai.yaml").unlink()
+    result = package_cli(source, project, env, commit_fixture(source, env), "plan", "setup-aiwb")
+    require(result.returncode == 1 and "clients/openai.yaml" in result.stdout,
+            "preview catches a missing client metadata file at the pinned source")
+
+
+def _workers(limit):
+    raw = os.environ.get("AIWB_TEST_JOBS")
+    if raw:
+        try:
+            return max(1, min(int(raw), limit))
+        except ValueError:
+            pass
+    return max(1, min(os.cpu_count() or 1, limit))
+
+
+def _run_matt_baseline(root):
+    home = root / "matt-baseline-home"
+    home.mkdir(parents=True, exist_ok=True)
+    env = dict(
+        os.environ,
+        HOME=str(home),
+        XDG_CONFIG_HOME=str(home / ".config"),
+        XDG_DATA_HOME=str(home / ".local/share"),
+        XDG_STATE_HOME=str(home / ".local/state"),
+        GIT_CONFIG_GLOBAL=str(home / ".gitconfig"),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", str(Path(__file__).with_name("test_matt_baseline.py"))],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    buf = getattr(_LOCAL, "lines", None)
+    if proc.stdout:
+        if buf is not None:
+            buf.append(proc.stdout.rstrip("\n"))
+        else:
+            print(proc.stdout, end="")
+    if proc.returncode:
+        raise AssertionError("test_matt_baseline.py failed (rc=%d):\n%s" % (proc.returncode, proc.stdout))
+
+
+def _capture(fn, *args):
+    _LOCAL.lines = []
+    try:
+        fn(*args)
+        return _LOCAL.lines
+    finally:
+        _LOCAL.lines = None
+
+
 def main():
     upstream_baseline_contract()
-    subprocess.run([sys.executable, str(Path(__file__).with_name("test_matt_baseline.py"))],
-                   check=True)
     with tempfile.TemporaryDirectory(prefix="aiwb-setup-distribution-") as directory:
         root = Path(directory)
-        for profile in ("work-mac", "work-linux", "home-mac"):
-            fresh_install(root, profile)
-        upgrade(root)
-        missing_resource_control(root)
+        tasks = [
+            (_run_matt_baseline, (root,)),
+            (project_package_preview, (root,)),
+            (project_package_check, (root,)),
+            (project_package_negative_controls, (root,)),
+            (fresh_install, (root, "work-mac")),
+            (fresh_install, (root, "work-linux")),
+            (fresh_install, (root, "home-mac")),
+            (upgrade, (root,)),
+            (missing_resource_control, (root,)),
+        ]
+        workers = _workers(len(tasks))
+        if workers <= 1:
+            for fn, args in tasks:
+                fn(*args)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_capture, fn, *args) for fn, args in tasks]
+                for future in futures:
+                    for line in future.result():
+                        print(line)
     return 0
 
 

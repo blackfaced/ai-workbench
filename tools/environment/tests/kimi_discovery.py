@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Isolated ACP fixture tests; no real HOME, configuration or model calls."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shlex
@@ -12,10 +13,22 @@ import time
 import unittest
 from unittest import mock
 
+sys.dont_write_bytecode = True
+
 ENV_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ENV_DIR))
 import kimi_skills_discovery as discovery
 ARTIFACTS = Path(tempfile.mkdtemp(prefix="aiwb-kimi-fixtures-"))
+
+
+def _probe_workers(limit):
+    raw = os.environ.get("AIWB_TEST_JOBS")
+    if raw:
+        try:
+            return max(1, min(int(raw), limit))
+        except ValueError:
+            pass
+    return max(1, min(os.cpu_count() or 1, limit))
 
 SERVER = r'''#!/usr/bin/env python3
 import json, os, signal, subprocess, sys, time
@@ -86,7 +99,16 @@ class KimiDiscoveryTest(unittest.TestCase):
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(dir=ARTIFACTS))
-        self.env = dict(os.environ, HOME=str(self.root), AIWB_DISCOVERY_TIMEOUT="5")
+        self.env = dict(
+            os.environ,
+            HOME=str(self.root),
+            XDG_CONFIG_HOME=str(self.root / ".config"),
+            XDG_DATA_HOME=str(self.root / ".local/share"),
+            XDG_STATE_HOME=str(self.root / ".local/state"),
+            GIT_CONFIG_GLOBAL=str(self.root / ".gitconfig"),
+            PYTHONDONTWRITEBYTECODE="1",
+            AIWB_DISCOVERY_TIMEOUT="5",
+        )
 
     def fixture(self, mode):
         # Every attempt owns fresh PID/request evidence; prior subtests cannot mask startup failure.
@@ -96,42 +118,84 @@ class KimiDiscoveryTest(unittest.TestCase):
         (attempt / "mode").write_text(mode)
         return client
 
-    def probe(self, mode):
+    def _run_probe(self, mode):
         client = self.fixture(mode)
         attempt = client.parent
         timeout_case = mode in ("no-list", "wrong-session", "partial", "silent", "child")
-        env = dict(self.env, AIWB_DISCOVERY_TIMEOUT="0.8" if timeout_case else "5")
+        env = dict(self.env, AIWB_DISCOVERY_TIMEOUT="0.5" if timeout_case else "5")
         started = time.monotonic()
-        p = subprocess.run([sys.executable, str(ENV_DIR / "kimi_skills_discovery.py"),
-                            "--", sys.executable, str(client)], env=env, capture_output=True, text=True, timeout=8)
+        p = subprocess.run([sys.executable, "-B", str(ENV_DIR / "kimi_skills_discovery.py"),
+                            "--", sys.executable, "-B", str(client)], env=env, capture_output=True, text=True, timeout=8)
+        elapsed = time.monotonic() - started
         (attempt / "result.json").write_text(json.dumps({"returncode": p.returncode, "stdout": p.stdout, "stderr": p.stderr}))
-        self.assertLess(time.monotonic()-started, 4 if timeout_case else 8)
-        # Exit status is not enough: ensure the actual client PID was reaped.
-        pid = attempt / "pid"
-        self.assertTrue(pid.exists(), p.stderr)
-        with self.assertRaises(ProcessLookupError): os.kill(int(pid.read_text()), 0)
-        requests = attempt / "requests"
-        expected = [] if mode == "config" else ["initialize"] if mode == "init-error" else ["initialize", "session/new"]
-        self.assertEqual(requests.read_text().splitlines() if requests.exists() else [], expected, p.stderr)
+        pid_file = attempt / "pid"
+        pid_exists = pid_file.exists()
+        pid_alive = False
+        if pid_exists:
+            try:
+                os.kill(int(pid_file.read_text()), 0)
+                pid_alive = True
+            except ProcessLookupError:
+                pid_alive = False
+        requests_file = attempt / "requests"
+        reqs = requests_file.read_text().splitlines() if requests_file.exists() else []
+        child_state = None
         if mode == "child":
             child_pid = int((attempt / "child-pid").read_text())
-            state = subprocess.run(["ps", "-o", "stat=", "-p", str(child_pid)], capture_output=True, text=True)
+            child_state = subprocess.run(["ps", "-o", "stat=", "-p", str(child_pid)], capture_output=True, text=True)
+        return {
+            "proc": p,
+            "elapsed": elapsed,
+            "timeout_case": timeout_case,
+            "pid_exists": pid_exists,
+            "pid_alive": pid_alive,
+            "reqs": reqs,
+            "child_state": child_state,
+        }
+
+    def _assert_probe(self, mode, obs):
+        p = obs["proc"]
+        self.assertLess(obs["elapsed"], 4 if obs["timeout_case"] else 8)
+        # Exit status is not enough: ensure the actual client PID was reaped.
+        self.assertTrue(obs["pid_exists"], p.stderr)
+        self.assertFalse(obs["pid_alive"], "fixture client PID still alive: " + p.stderr)
+        expected = [] if mode == "config" else ["initialize"] if mode == "init-error" else ["initialize", "session/new"]
+        self.assertEqual(obs["reqs"], expected, p.stderr)
+        if mode == "child":
+            state = obs["child_state"]
             self.assertTrue(state.returncode == 1 or state.stdout.strip().startswith("Z"), state.stdout)
         return p
 
+    def probe(self, mode):
+        return self._assert_probe(mode, self._run_probe(mode))
+
     def test_notifications_before_and_after_response(self):
-        for mode in ("before", "after"):
+        modes = ("before", "after")
+        workers = _probe_workers(len(modes))
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                observations = list(pool.map(self._run_probe, modes))
+        else:
+            observations = [self._run_probe(mode) for mode in modes]
+        for mode, obs in zip(modes, observations):
             with self.subTest(mode=mode):
-                p = self.probe(mode)
+                p = self._assert_probe(mode, obs)
                 self.assertEqual(p.returncode, 0, p.stderr)
                 self.assertIn("demo-skill\tacp:skill:demo-skill", p.stdout)
                 self.assertIn("README\tacp:skill:README", p.stdout)
 
     def test_failures_are_not_partial_success_or_secret_output(self):
-        for mode in ("config", "init-error", "new-error", "malformed", "bad-shape", "bad-entry", "early-eof", "duplicate",
-                     "no-list", "wrong-session", "partial", "silent"):
+        modes = ("config", "init-error", "new-error", "malformed", "bad-shape", "bad-entry",
+                 "early-eof", "duplicate", "no-list", "wrong-session", "partial", "silent")
+        workers = _probe_workers(6)
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                observations = list(pool.map(self._run_probe, modes))
+        else:
+            observations = [self._run_probe(mode) for mode in modes]
+        for mode, obs in zip(modes, observations):
             with self.subTest(mode=mode):
-                p = self.probe(mode)
+                p = self._assert_probe(mode, obs)
                 timeout_case = mode in ("no-list", "wrong-session", "partial", "silent")
                 self.assertEqual(p.returncode, 4 if timeout_case else 5, p.stderr)
                 if timeout_case: self.assertIn("timed out", p.stderr)

@@ -42,7 +42,7 @@ This entry does not require `deliver-spec` or a full multi-agent workflow. Reuse
 ## 按名称使用“读/记”
 
 可选的 [AIWB 客户端入口](memorynexus-task-entry/SKILL.md) 提供中文的列任务、列记录、读/接上、记、改、撤、看理解与记忆帮助；完整语法以入口命令表为准。
-AIWB 只拥有名称定位脚本及客户端意图接线，仍调用已绑定 MemoryNexus 的 `daily.py`，不复制其运行包或引入第二账本。
+项目也可通过[任务恢复接口](memorynexus-task-entry/references/resume.md)接班。该入口用既有绑定的 `daily.py` 读取当前任务，并用 Issue、Git 和独立检查重建项目状态。
 同名先选，未登记或读取失败不自动建任务；含指代的保存请求先展示精确摘要取得确认。
 
 名称目录和 task/binding/ledger 均留在本机私有位置，不进入 AIWB Git。

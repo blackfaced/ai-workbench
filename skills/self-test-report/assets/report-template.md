@@ -7,7 +7,7 @@
 ## 本轮结论
 
 - 范围 / 需求与设计版本：
-- 最终候选 / 环境：
+- 最终候选 / 环境：〈链接到原执行记录，标明当前 Attempt〉
 - Case 结果：PASS 〈〉 / FAIL 〈〉 / BLOCKED 〈〉 / NOT_RUN 〈〉 / 未知 〈〉 / 未映射观察 〈〉
 - 证据有效性：VALID 〈〉 / STALE 〈〉 / UNVERIFIED 〈〉
 - 开放缺陷、证据冲突与获批例外：
@@ -23,28 +23,25 @@
 |---|---|
 | 需求、MR/PR、验收记录 | 〈来源、修订、项目唯一结果真源〉 |
 | 设计版本 / Case ID 范围 | 〈test-design 或项目设计修订；稳定 ID〉 |
-| 候选 / 基线 / 测试代码 | 〈SHA；脏树用 base + patch/摘要；部署物另记〉 |
-| 环境 / Run / 时间 | 〈环境、Region、账号角色、run/attempt、时区〉 |
+| Run / Attempt | 〈原记录中的执行身份与命令、时间、基线及测试版本〉 |
 | 原始结果与附件入口 | 〈团队可访问链接；仅本机可访问则说明〉 |
 | 报告模式 / Reviewer | compose / update / audit；〈审查者〉 |
 
 ### 执行来源
 
-| Executor / Role | Source Type | Transport Status | Candidate / Environment | Attempt | 原始证据与局限 |
-|---|---|---|---|---|---|
-| 〈开发者、QA 助手、CI、Tester、人工等〉 | repo_test / qa_assistant / ci / manual / other | completed / interrupted / timeout / unknown | 〈身份〉 | 〈run〉 | 〈入口与缺口〉 |
-
-角色标签不能替代独立性；同一执行者自查、或同一 QA 助手同时设计并执行，不自动计作独立 QA。代码 review 不计作测试执行。
+| Executor / Role | Attempt | 原始证据与局限 |
+|---|---|---|
+| 〈开发自测、外部执行、独立 QA 或最终验收〉 | 〈链接到执行来源与传输状态〉 | 〈入口与缺口〉 |
 
 ## Case 摘要
 
 优先链接项目既有验收记录，不在报告维护第二份完整矩阵。无法映射到稳定 Case ID 的结果列为“补充观察”，不计入覆盖或通过统计。
 
-| Case ID | Design Revision | Attempt | Candidate / Environment | Raw Status | Canonical View | Evidence Validity | Actual Observation / Evidence | Reviewer |
-|---|---|---|---|---|---|---|---|---|
-| 〈稳定 ID〉 | 〈版本〉 | 〈attempt/run〉 | 〈候选 / 环境〉 | 〈来源原值〉 | PASS / FAIL / BLOCKED / NOT_RUN / 未知 | VALID / STALE / UNVERIFIED + 原因 | 〈实测与引用〉 | 〈审查者〉 |
+| Case ID | 本轮实测结论与缺口 | 原记录 |
+|---|---|---|
+| 〈影响本轮结论的用例〉 | 〈观察、证据有效性及尚需验证的行为〉 | 〈原 Case / Attempt 链接〉 |
 
-每条结果的完整归一化链路为：需求/合同版本 → Design Revision → Case ID → Attempt → Candidate Identity → Environment → Executor / Role → Source Type → Transport Status → Raw Status → Canonical View → Actual Observation → Oracle Source → Evidence References → Evidence Validity → Reviewer。`Canonical View` 只用于汇总，不覆盖原始状态。记录缺失或 unknown 单列“未知”；skipped/error 必须按 Skill 的断言执行与阻断原因规则映射并保留理由。
+按 [Skill 的报告规则](../SKILL.md#4-编写或更新报告)核对原记录中的候选、执行角色和归一化状态。
 
 ## 身份合同核验
 
@@ -90,9 +87,9 @@ self-test-report 只记录请求，不启动测试、部署、数据写入、付
 
 仅当项目没有既有结果矩阵时使用；否则引用原记录。
 
-| Case ID | Design Revision | Attempt | Candidate Identity | Environment | Executor / Role | Source Type | Transport Status | Raw Status | Canonical View | Actual Observation | Oracle Source | Evidence References | Evidence Validity | Reviewer |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 〈ID〉 | 〈版本〉 | 〈attempt/run〉 | 〈候选〉 | 〈环境〉 | 〈执行者 / 角色〉 | 〈来源〉 | 〈传输态〉 | 〈原始值〉 | PASS / FAIL / BLOCKED / NOT_RUN / 未知 | 〈实测〉 | 〈独立判据〉 | 〈引用〉 | VALID / STALE / UNVERIFIED | 〈审查者〉 |
+| Case ID | Design Revision | Attempt | Candidate / Environment | Executor / Role | Source Type | Transport Status | Raw Status | Canonical View | Actual Observation | Oracle Source | Evidence References | Evidence Validity | Reviewer |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 〈ID〉 | 〈版本〉 | 〈attempt/run〉 | 〈候选及环境〉 | 〈身份〉 | 〈来源〉 | 〈传输态〉 | 〈原始值〉 | PASS / FAIL / BLOCKED / NOT_RUN / 未知 | 〈实测〉 | 〈独立判据〉 | 〈引用〉 | VALID / STALE / UNVERIFIED | 〈审查者〉 |
 
 N/A 是适用性，不是执行结果；延期另列。历史 PASS + STALE/UNVERIFIED 不计作当前通过，不反写原始记录。首次失败、复测和最终结果分别保留。
 

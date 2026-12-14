@@ -2,7 +2,7 @@
 
 Domain: coding
 
-These fixtures illustrate the [workflow](implement-batch.md), not executions in a business project. Issue IDs, paths, candidates, times, results and evidence descriptions below are invented inputs. They prove neither live routing nor product quality, reader access or reduced owner effort. Project-specific commands and artifacts must be discovered there. The rules remain in the linked Skill/references; these examples introduce no additional gates.
+These fixtures illustrate the [workflow](implement-batch.md). Examples 1–5 use prepared Issue IDs, paths, candidates, times, results and evidence descriptions. Example 6 uses an executed offline fixture. Project commands and evidence come from their owning repositories.
 
 ## 1. Goal and Issue → implementation handoff
 
@@ -140,6 +140,39 @@ Fixture delivery text: “已整理好 Issue DEMO-30 的受控草稿。正文汇
 | Linked report only covers S1 | Preserve S1 record, assess applicability to S2 and rerun affected cases; no automatic current PASS. |
 | Reader gets access denied | Mark delivery access unresolved; fix within authority or request the needed grant. Author access/HTTP success alone is insufficient. |
 | Report absent despite green tests | Delivery materials incomplete; prepare it from existing results without adding an agent or blindly rerunning tests. |
+
+## 6. Resume a cross-repository field change
+
+Reproduce the local observations from the AIWB root. The commands use two temporary Git repositories, an isolated HOME and synthetic events. [Delivery checker inputs and evidence](../tools/delivery-check/README.md).
+
+```sh
+python3 -B tools/delivery-check/test_delivery_check.py -k affected
+python3 -B tools/delivery-check/test_delivery_check.py -k uncertain
+```
+
+**Design.** The fixture's producer writes `export.json`. The consumer's `imported` case reads the corresponding `received.json` field and asserts its value is `ok`. The old pair uses `original`. A coordinated change moves both repos to `replacement`. If a required consumer still expects `original`, keep or restore the old producer/consumer pair and verify the old assertion and final integration. Support for a mixed-version pair would require a separate compatibility assertion. The fixture provides setup, commands and the old/new assertions. [Case design](../skills/deliver-spec/references/spec-acceptance.md#backward-compatibility-coverage), [fixture](../tools/delivery-check/test_delivery_check.py#L22-L76).
+
+**Acceptance.** Use the existing record's check IDs and cite its snapshots and `evidence_refs` for the actual candidate and runtime. The fixture passes all four required checks on the old pair. The producer rename preserves `unrelated-1` because its complete tracked input is unchanged. `exported-4` passes and `imported-5` fails with `KeyError: 'original'`. After the consumer fix both passing Attempts still apply. `imported-6` passes and leaves only `integration` to run. `integration-7` yields `checks_passed` for the repaired pair. The earlier failure remains in `results`. The fixture verifies local integration and exercises the old pair before the change. Deployment, an operational rollback and live native delivery are outside its evidence. [Execution record](../skills/deliver-spec/references/spec-acceptance.md#execution-record), [local checks and assertions](../tools/delivery-check/test_delivery_check.py#L124-L157).
+
+**Handoff.** Resume from the same Issue and its existing Attempt evidence. At the failure, cite `imported-5` and the pending `integration` check. After repair, cite the changed consumer candidate and Attempts `imported-6` and `integration-7`. The report is a view of the same record and identifies the evidence limits. In the lost-response fixture, one write to a tracked file leaves the checkout dirty. Readback finds the expected digest for the same assignment and suppresses replay. A newer attempt cannot borrow the old receipt. Even a matching execution report leaves the required checks pending. [Single-Issue handoff](single-issue-trial.md#接手进行中的单票), [report and delivery](../skills/deliver-spec/references/spec-acceptance.md#self-test-report-and-delivery), [readback assertions](../tools/delivery-check/test_delivery_check.py#L218-L310).
+
+### Before and after
+
+In both walkthroughs the fixture supplies the old contract, test, candidate and observations. It requests zero repeated owner inputs. Both versions call for one independently maintained result record. The current affected fixture records eight observed Attempts in that one record. The old guidance has two reusable per-case field lists. The revised guidance keeps one in `test-design`. The default report previously offered four places to transcribe candidate/environment facts: the verdict, source index, execution source and Case rows. The revised report can use references to the original Attempts at those points. These are template locations, and the count does not show that anyone was required to transcribe a fact four times.
+
+The table measures the source read from the same legacy guide URL to locate the field contract, check status, evidence and next repair action. Count each listed Markdown section once, from its `##` heading through the newline before the next `##` heading or EOF, including pointer text and the listed target passages. Count Unicode code points with Python `len()` on UTF-8-decoded text. Read the old text with `git show 7832feb1c477414286fb557f3c138abb2cab902c:<path>` and the revised text with `git show 5fa82be1bf0a40d2b1a43ad667a2a3d9dab7084a:<path>`. The guidance count excludes fixture source.
+
+| Path and `##` headings | Before | After |
+| --- | ---: | ---: |
+| `workflows/implement-batch.md` · Repository setup and final integration acceptance, Run records and review experiments | 5,247 | 2,290 |
+| `skills/deliver-spec/references/spec-acceptance.md` · Backward-compatibility coverage, `Case <stable ID>: <behavior>`, Execution record, Final verdict, Self-test report and delivery | 6,905 | 6,555 |
+| `skills/test-design/assets/design-template.md` · `用例 <稳定 ID>：<行为>` | 299 | 299 |
+| `skills/self-test-report/assets/report-template.md` · 本轮结论, 运行与来源索引, Case 摘要 | 1,853 | 1,041 |
+| `skills/self-test-report/SKILL.md` · 4. 编写或更新报告 | 2,558 | 2,558 |
+| `skills/deliver-spec/references/run-record.md` · Attempts | 2,477 | 2,477 |
+| **Total source characters** | **19,339** | **15,220** |
+
+The comparison covers these offline decisions and source passages. Live owner effort, model token usage and paid cost remain unmeasured.
 
 ## Field follow-up
 
