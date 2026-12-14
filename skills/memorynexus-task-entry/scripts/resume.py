@@ -195,7 +195,7 @@ def criteria(body):
     return list(found.values())
 
 
-def machine_checks(path, task, project, goal, candidate):
+def machine_checks(path, task, project, goal, candidate, *, brief_scope=None):
     if not candidate['clean']:
         return {}, 'candidate_unverified', None
     if path is None:
@@ -220,10 +220,16 @@ def machine_checks(path, task, project, goal, candidate):
                   and isinstance(refs, list) and 1 <= len(refs) <= 20
                   and all(isinstance(ref, str) and ref.strip() for ref in refs), 'invalid_machine_evidence')
             checks[key] = {'status': status, 'evidence_refs': refs}
-        return checks, 'machine_check_missing', value.get('pending_writes')
     except (BindingError, *READ_ERRORS) as exc:
         reason = str(exc) if isinstance(exc, BindingError) else 'invalid_machine_evidence'
         return {}, reason, None
+    if brief_scope is not None:
+        from brief import ScopeMismatch, verify_rows
+        try:
+            verify_rows([value, *rows], brief_scope)
+        except ScopeMismatch as exc:
+            raise BindingError(str(exc)) from exc
+    return checks, 'machine_check_missing', value.get('pending_writes')
 
 
 def observe_candidate(root, *, with_branch=False):
@@ -246,15 +252,16 @@ def public_task(task):
     return {key: task[key] for key in ('task_id', 'name', 'description')}
 
 
-def compact(result, status, history, writes):
-    from brief import build_brief
+def compact(scope, result, status, history, writes):
+    from brief import ScopeMismatch, build_brief
 
-    scope = dict(task_id=result['task']['task_id'], project=result['project']['repository'],
-                 candidate=result['candidate']['commit'])
     facts = dict(scope, goal=result['goal']['title'], source_ref=result['goal']['source_ref'],
-                 decisions=[{'text': row['text'], 'source_ref': row['id']} for row in result['decisions']],
+                 decisions=[dict(row, source_ref=row['id']) for row in result['decisions']],
                  checks=result['unresolved'] + result['verified'], pending_writes=writes)
-    brief = build_brief(**scope, facts=facts)
+    try:
+        brief = build_brief(**scope, facts=facts)
+    except ScopeMismatch as exc:
+        raise BindingError(str(exc)) from exc
     brief.update(status=status, clean=result['candidate']['clean'], branch=result['candidate']['branch'],
                  issue_state=result['project']['issue_state'])
     if 'code' in history:
@@ -316,7 +323,9 @@ def resume(args):
             status = 'incomplete'
     if args.project:
         candidate = observe_candidate(args.project, with_branch=args.brief)
-        checks, pending_reason, writes = machine_checks(args.checks, task, project, goal, candidate)
+        scope = dict(task_id=task['task_id'], project=project['repository'], candidate=candidate['commit'])
+        checks, pending_reason, writes = machine_checks(
+            args.checks, task, project, goal, candidate, brief_scope=scope if args.brief else None)
         result['candidate'] = candidate
         assertions = criteria(goal['body'])
         if not assertions:
@@ -326,7 +335,7 @@ def resume(args):
             item.update(review)
             result['verified' if item['status'] == 'pass' else 'unresolved'].append(item)
         if args.brief:
-            return compact(result, status, history, writes)
+            return compact(scope, result, status, history, writes)
     return {**result, 'status': status, 'history': history}
 
 

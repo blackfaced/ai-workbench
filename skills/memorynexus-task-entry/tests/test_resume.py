@@ -592,6 +592,39 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         trace = [[action, ref] for ref, (action, _) in observed.items()]
         trace.append([changed['checks'][0]['status'], 'A/' + current])
         self.assertEqual(self.replay_observed('changed', observed, trace), [])
+    def test_brief_rejects_conflicting_row_before_projection(self):
+        repo, issue = self.project('A')
+        checks = self.checks(repo, issue)
+        args = (*self.args('A', repo, issue), '--brief', '--checks', str(checks))
+        data = json.loads(checks.read_bytes())
+        data['pending_writes'] = [{'id': 'z', 'task_id': B, 'source_ref': 'foreign-write'}]
+        write_json(checks, data)
+        refused = self.invoke(*args, code=2)
+        self.assertEqual(refused['code'], 'brief_scope_mismatch')
+        self.assertNotIn('foreign-write', json.dumps(refused))
+
+        data['pending_writes'] = []
+        data['checks'][0]['project'] = 'example/other'
+        write_json(checks, data)
+        refused = self.invoke(*args, code=2)
+        self.assertEqual(refused['code'], 'brief_scope_mismatch')
+        self.assertNotIn('actual-check', json.dumps(refused))
+
+        del data['checks'][0]['project']
+        write_json(checks, data)
+        self.response('A', daily_reply(A, [dict(row('foreign instruction', 1), candidate='old')]))
+        refused = self.invoke(*args, code=2)
+        self.assertEqual(refused['code'], 'brief_scope_mismatch')
+        self.assertNotIn('foreign instruction', json.dumps(refused))
+
+        scope = dict(task_id=A, project='example/service-a', candidate=data['candidate'])
+        self.response('A', daily_reply(A, [dict(row('local', 1), **scope)]))
+        data['checks'][0].update(scope)
+        write_json(checks, data)
+        valid = self.invoke(*args)
+        self.assertEqual(valid['checks'][0]['status'], 'pass')
+        self.assertEqual(valid['decisions'][0]['text'], 'local')
+
 
 if __name__ == '__main__':
     unittest.main()

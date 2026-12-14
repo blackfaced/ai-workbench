@@ -78,3 +78,19 @@ class BriefTest(unittest.TestCase):
         self.assertEqual(result['omissions']['decisions'], 1)
         self.assertEqual(result['next_step'], {'action': 'verify_decisions', 'target': 'owner:4'})
         self.assertEqual(result['decision_refs'], ['owner:4'])
+
+    def test_explicit_row_scope_must_agree_even_outside_the_preview(self):
+        for group in ('decisions', 'checks', 'pending_writes'):
+            row = self.facts[group][0]
+            valid = dict(row, **self.scope)
+            self.facts[group] = [valid]
+            self.brief()
+            for key in self.scope:
+                for conflict in ('other', None):
+                    foreign = dict(valid, **{key: conflict})
+                    for items in ([foreign], [valid] * 4 + [foreign]):
+                        self.facts[group] = items
+                        with self.subTest(group=group, key=key, conflict=conflict, count=len(items)):
+                            with self.assertRaisesRegex(ValueError, 'brief_scope_mismatch'):
+                                self.brief()
+            self.facts[group] = [row]

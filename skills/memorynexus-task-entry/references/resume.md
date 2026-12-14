@@ -64,6 +64,8 @@ result = build_brief(task_id="a", project="garden", candidate="r2", facts={
 
 只提供当前、无争议、有来源的已确认决定，省略 `state` 视作当前，显式非 `current` 项不进入摘要。检查可为 `pass`、`fail`、`pending`，缺 `evidence_refs` 时保持待验。身份和引用限 512 字符，身份不符或字段无效时处理 `ValueError`，重新核对来源。
 
+决定、检查和待核写入的条目可以省略 `task_id`、`project`、`candidate`，沿用已核验的外层身份。显式填写的各项必须相符，预览之外的条目也要核对。冲突时纯函数抛出 `ValueError`，项目精简入口报 `brief_scope_mismatch` 并退出 2。回原记录核对归属，不能删掉矛盾字段来继续。
+
 ## 使用恢复结果
 
 下列字段适用于不带 `--brief` 的完整输出。给已有检查工具传递恢复结果时用完整模式。
