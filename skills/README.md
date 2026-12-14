@@ -33,6 +33,28 @@ python3 "$aiwb_checkout/tools/environment/env.py" check --project "$project_root
 2. With project write authority, prepare each package in staging. For each destination in `files`, read its source at the pinned revision using `git --no-replace-objects -C "$aiwb_checkout" show "${aiwb_revision}:<source-path>"` and place the bytes at the mapped relative destination. If the preview reports a separate `frontmatter`, use the split format from that revision. Keep the source license in the project's third-party notices or beside the package directory. Place the complete package in the specified project slot after rechecking ownership. For the passive setup dependency, use its [pinned Git tree procedure](setup-aiwb/references/matt-project-baseline.md). Reference-only dependencies are verified at their fixed project location and remain outside the activation selection.
 3. Run the matching `check` after preparation. `VERIFIED` covers package files and pinned dependency trees for this checkout. An existing byte match permits verification only. Updates and rollback remain the responsibility of the current installation owner. Use a new client session to verify discovery, and a representative task to verify behavior. In a new worktree, verify the worktree's own project entries.
 
+### Read one operation from a verified package
+
+For a large Skill, a project can call [skill_read.py](../tools/environment/skill_read.py) explicitly. Keep the original activation, manual entries and approval rules. Check the discovered path first. If user and project names collide, respect the user's choice and resolve the source before selecting text. A listing alone cannot establish precedence.
+
+Put the trusted checkout's `tools/environment` on the caller's import path. At preparation, record `package_digest(expected)` from the **verified** mapping alongside the source revision and a reviewed plan. Use the complete mapped bytes from the pinned package and companions, including non-Markdown resources. Never derive the trusted pin from an unchecked installation. After the project check above, pass the current snapshot as `packages[package_name][relative_path]` (bytes).
+
+```python
+from skill_read import load_skill
+
+# The project stores this plan against the reviewed digest.
+plan = {"pin": reviewed_digest, "catalog": "## Commands",
+        "routes": {"show": ["references/show.md"], "put": ["references/put.md"]}}
+result = load_skill(name="parcel", operation=operation, packages=packages,
+                    pin=current_trusted_digest, plan=plan, manual=requested_full)
+```
+
+- List only optional files or exact `## Heading` sections of the entry under each operation. Leave shared rules and dependencies unlisted. The optional `catalog` names a section of single-line bullets like `- [show](references/show.md)`. Map every bullet target. The matching lines survive with their original text. Use top-level ATX headings and inline relative file links. Leave unsupported layouts on the original path.
+- `selected` returns the chosen Markdown with package-relative names. `full` keeps the verified originals available locally on manual full selection, unknown operation, missing or conflicting plan, or a newly verified version with an old plan. Start with `documents["parcel/SKILL.md"]` and follow relevant links on demand. **Never inject the entire full document map into a prompt.** Restore a previous revision with its matching resources and pin.
+- `blocked` returns no text if the snapshot fails verification. Check `reason` and recover the trusted source before retrying. No mode permits execution or grants write access. `characters` and UTF-8 `bytes` measure the returned Markdown inventory against `full_characters` and `full_bytes`. Verification still inspects the complete snapshot.
+
+Run `AIWB_REPORT_SKILL_SIZES=1 python3 -B tools/environment/tests/test_skill_read.py -v` for the offline project, local read receipts and size comparison. Client discovery and model behavior require separate observation.
+
 ## Index
 
 - [单 Issue 轻量试用](../workflows/single-issue-trial.md) — 装好后做一个小 Issue，复用项目流程并区分试用与验收。

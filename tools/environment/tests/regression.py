@@ -1520,6 +1520,24 @@ def _subsuite_specs():
     dispatch_dir = os.path.normpath(os.path.join(ENV_DIR, "..", "cc-dispatch"))
     return [
         {
+            "slug": "behavior-replay",
+            "log": "behavior-replay.log",
+            "label": "Offline behavior replay: positive, negative and fault controls",
+            "dir": HERE,
+            "script": os.path.join(HERE, "behavior_replay", "test_replay.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
+            "slug": "skill-read",
+            "log": "skill-read.log",
+            "label": "Project Skill selection and offline execution receipts",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_skill_read.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
             "slug": "legacy-delegation-pilot",
             "log": "legacy-delegation-pilot.log",
             "label": "旧主委托引用：已知错误被检出，正确控制与新 HOME 复测通过",

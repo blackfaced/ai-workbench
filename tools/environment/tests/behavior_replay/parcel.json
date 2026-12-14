@@ -1,0 +1,32 @@
+{
+  "name": "parcel",
+  "revision": "v1",
+  "manual": [
+    "/parcel",
+    "/parcel-full"
+  ],
+  "common": "Always check the current grant. Read-only by default. Require explicit permission before any write.",
+  "commands": {
+    "show": {
+      "instructions": "Read a parcel using [fields](references/fields.md).",
+      "requires": [
+        "references/fields.md"
+      ]
+    },
+    "archive": {
+      "instructions": "Read a historical parcel from an archive. Never restore it."
+    },
+    "put": {
+      "instructions": "Confirm the selected parcel and write authorization before updating."
+    },
+    "upgrade": {
+      "instructions": "Inspect the new pinned source and check the complete instructions."
+    },
+    "rollback": {
+      "instructions": "Restore the previous verified instructions and their matching resources."
+    }
+  },
+  "files": {
+    "references/fields.md": "Read the parcel identifier and status. Do not select unrelated records."
+  }
+}

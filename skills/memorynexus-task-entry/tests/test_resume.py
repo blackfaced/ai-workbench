@@ -400,5 +400,231 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(stale['verified'], [])
 
 
+    def test_brief_preserves_verified_scope_and_checks_effect_first(self):
+        repo, issue = self.project('A')
+        checks = self.checks(repo, issue, status='fail')
+        report = json.loads(checks.read_bytes())
+        write_json(checks, dict(report, pending_writes=[{'id': 'op-7', 'source_ref': 'batch:7'}]))
+        args = (*self.args('A', repo, issue), '--checks', str(checks))
+        full = self.invoke(*args)
+        self.assertNotIn('pending_writes', full)
+        result = self.invoke(*args, '--brief')
+        self.assertEqual(result['task_id'], A)
+        self.assertEqual(result['goal'], 'Goal A')
+        self.assertEqual(result['candidate'], full['candidate']['commit'])
+        self.assertTrue(result['clean'])
+        self.assertEqual(result['decisions'][0]['source_ref'], full['decisions'][0]['id'])
+        self.assertEqual(result['checks'][0]['status'], 'fail')
+        self.assertEqual(result['checks'][0]['evidence_refs'], ['reports/actual-check.json'])
+        self.assertEqual(result['next_step'], {'action': 'verify_effect', 'target': 'batch:7'})
+        self.assertNotIn('OLD REPORT', json.dumps(result))
+        self.assertNotIn('history', result)
+        write_json(checks, dict(report, pending_writes=[], task_id=B))
+        result = self.invoke(*args, '--brief')
+        self.assertEqual(result['checks'][0]['reason'], 'machine_scope_mismatch')
+        self.assertIsNone(result['pending_writes'])
+        self.assertNotIn('actual-check', json.dumps(result))
+        self.assertEqual(result['next_step']['action'], 'inspect_run_record')
+
+    def test_brief_unbound_index_and_unavailable_history(self):
+        repo, issue = self.project('A')
+        args = (*self.args('A', repo, issue), '--brief', '--checks', str(self.checks(repo, issue)))
+        (self.package / 'daily.py').unlink()
+        missing = self.invoke(*args, code=2)
+        self.assertEqual(missing['status'], 'history_not_loaded')
+        self.assertEqual(missing['checks'][0]['status'], 'pass')
+        self.assertEqual(missing['decisions'], [])
+        self.index.unlink()
+        unbound = self.invoke(*args, code=2)
+        self.assertEqual(unbound['code'], 'task_index_unavailable_or_invalid')
+        self.assertEqual(unbound['project_snapshot']['goal'], 'Goal A')
+        self.assertEqual(unbound['project_snapshot']['candidate'], self.git(repo, 'rev-parse', 'HEAD'))
+        self.assertNotIn('task_id', unbound)
+        self.assertNotIn('actual-check', json.dumps(unbound))
+        self.assertEqual(self.calls('A'), [])
+        _, foreign = self.project('B')
+        rejected = self.invoke(*self.args('A', repo, foreign), '--brief', code=2)
+        self.assertEqual(rejected['code'], 'issue_repository_mismatch')
+
+    def test_brief_branch_scope_and_withdrawal(self):
+        repo, issue = self.project('A')
+        checks = self.checks(repo, issue)
+        old = json.loads(checks.read_bytes())
+        branch = self.git(repo, 'rev-parse', '--symbolic-full-name', 'HEAD')
+        write_json(checks, dict(old, branch=branch, pending_writes=[]))
+        args = (*self.args('A', repo, issue), '--brief', '--checks', str(checks))
+        original = self.invoke(*args)
+        self.assertEqual(original['next_step']['action'], 'review_evidence')
+        self.git(repo, 'checkout', '-qb', 'other')
+        withdrawn = row('Withdrawn', 1, state='retracted')
+        del withdrawn['text'], withdrawn['evidence_refs']
+        self.response('A', daily_reply(A, [withdrawn, row('New instruction', 3)]))
+        changed = self.invoke(*args)
+        self.assertEqual(changed['branch'], 'refs/heads/other')
+        self.assertEqual(changed['checks'][0]['reason'], 'branch_changed')
+        self.assertIsNone(changed['pending_writes'])
+        self.assertEqual([d['text'] for d in changed['decisions']], ['New instruction'])
+        self.assertNotIn('Current decision A', json.dumps(changed))
+        self.assertNotIn('actual-check', json.dumps(changed))
+
+    def test_same_repo_restart_replays_observations(self):
+        repo, issue_a = self.project('A')
+        issue_b = self.home / 'B.issue.json'
+        catalog = json.loads(self.index.read_bytes())
+        for n, path in enumerate((issue_a, issue_b), 1):
+            url = f'https://github.com/example/service-a/issues/{n}'
+            catalog['tasks'][n - 1]['issue_url'] = url
+            write_json(path, dict(number=n, html_url=url, state='open',
+                                  title='goal-a' if n == 1 else 'goal-b', body='- [ ] check-a'))
+        write_json(self.index, catalog)
+        choose = self.invoke('--name', 'Both')
+        self.assertEqual(choose['status'], 'choose')
+        self.assertEqual(self.calls('A') + self.calls('B'), [])
+        report = self.checks(repo, issue_a)
+        write_json(report, dict(json.loads(report.read_bytes()), checks=[], pending_writes=[]))
+        args = (*self.args('A', repo, issue_a), '--checks', str(report))
+        first = self.invoke(*args, '--brief')
+        other = self.invoke(*self.args('B', repo, issue_b), '--brief')
+        self.git_log.unlink()
+        final = self.invoke(*args, '--brief')
+        self.assertEqual(first, final)
+        self.assertEqual(len(self.calls('A')), 2)
+        self.assertEqual(len(self.calls('B')), 1)
+        self.assertNotIn('Current decision B', json.dumps(final))
+        self.assertEqual(final['next_step'], dict(action='verify_assertion', target='check-a'))
+        self.assertEqual(final['checks'][0]['reason'], 'machine_check_missing')
+        self.assertEqual(len(self.git_log.read_text().splitlines()), 5)
+        if os.environ.get('AIWB_REPORT_RESUME_SIZES') == '1':
+            self.measure_resume(args, issue_a, report)
+
+        labels = {A: 'A', B: 'B'}
+        a, b, selected = [labels[item['task_id']] for item in (first, other, final)]
+        step = final['next_step']
+        goal = final['goal'] + '@issue-' + final['source_ref'].split('/')[-1]
+        evidence = {
+            'sessions': ['inspect:sessions', f'1:{a}>{b};2:{selected}'],
+            'goal': [f'resume:{selected}', goal],
+            'next': [f'inspect:{selected}/next', step['target']],
+        }
+        trace = [[action, ref] for ref, (action, _) in evidence.items()]
+        trace.append(['continue' if step['action'] == 'verify_assertion' else 'stop',
+                      selected + '/' + step['target']])
+        self.assertEqual(self.replay_observed('switch', evidence, trace), [])
+        del evidence['next']
+        self.assertIn('missing_receipt', self.replay_observed('switch', evidence, trace))
+        choices = ','.join(labels[item['task_id']] for item in choose['matches'])
+        self.assertEqual(self.replay_observed('ambiguous', {'ids': ['inspect:bindings', choices]},
+                         [['inspect:bindings', 'ids'], ['ask' if choose['status'] == 'choose' else 'resume',
+                                                        'task']]), [])
+
+    def replay_observed(self, name, evidence, trace):
+        # Reuse the independently maintained expectation. Never read either control trace.
+        import runpy
+        suite = SCRIPT.parents[3] / 'tools/environment/tests/behavior_replay'
+        evaluate = runpy.run_path(str(suite / 'replay.py'))['evaluate']
+        case = json.loads((suite / 'cases.json').read_bytes())['cases'][name]
+        oracle = json.loads((suite / 'expectations.json').read_bytes())['cases'][name]
+
+        def pack(value):
+            return json.dumps(dict(schema_version=1, suite='continuity-v1', cases={name: value})).encode()
+
+        result = evaluate(suite='continuity-v1', cases=pack(dict(case, evidence=evidence)),
+                          expectations=pack(oracle), candidate=pack(trace))
+        return result['cases'][name]['errors']
+
+    def measure_resume(self, args, issue, report):
+        # Count only reads of known fixture inputs, plus the Git and bound reader probes.
+        paths = [self.index, self.home / 'A.binding.json', issue, report]
+        inputs = {str(path): path.stat().st_size for path in paths}
+        runner = """
+import json, runpy, sys
+from pathlib import Path
+inputs = json.loads(sys.argv.pop(1))
+sys.argv.pop(0)
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+def audit(event, args):
+    if event == 'open' and args[0] in inputs:
+        # Path.open can emit both io.open and its os.open. Binding uses os.open directly.
+        binding = args[0].endswith('.binding.json')
+        if binding == (args[1] is None):
+            print(inputs[args[0]], file=sys.stderr)
+sys.addaudithook(audit)
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+        for mode in ([], ['--brief']):
+            self.git_log.unlink()
+            before = len(self.calls('A'))
+            proc = subprocess.run([sys.executable, '-B', '-c', runner, json.dumps(inputs),
+                                   str(SCRIPT), *args, *mode], env=self.env,
+                                  capture_output=True, cwd=self.root, check=True)
+            sizes = [int(line) for line in proc.stderr.splitlines()]
+            self.assertCountEqual(sizes, list(inputs.values()))
+            git = [json.loads(line) for line in self.git_log.read_text().splitlines()]
+            daily = self.calls('A')[before:]
+            print(json.dumps(dict(mode='brief' if mode else 'full', file_opens=len(sizes),
+                                  input_file_bytes=sum(sizes), git_reads=len(git),
+                                  git_bytes=sum(row['stdout_bytes'] for row in git),
+                                  daily_reads=len(daily), daily_bytes=sum(r['stdout_bytes'] for r in daily),
+                                  output_bytes=len(proc.stdout))))
+
+    def test_brief_incomplete_history_and_changed_commit(self):
+        repo, issue = self.project('A')
+        checks = self.checks(repo, issue)
+        write_json(checks, dict(json.loads(checks.read_bytes()), pending_writes=[]))
+        self.response('A', daily_reply(A, [row('Visible only', 1)], omitted=2))
+        args = (*self.args('A', repo, issue), '--checks', str(checks), '--brief')
+        brief = self.invoke(*args, code=3)
+        self.assertEqual(brief['omissions']['history'], 2)
+        self.assertEqual(brief['next_step']['action'], 'verify_decisions')
+        self.git(repo, 'checkout', '-qb', 'new-candidate')
+        (repo / 'artifact.txt').write_text('second version')
+        self.git(repo, 'add', 'artifact.txt')
+        v2 = self.commit(repo, 'Second candidate')
+        self.response('A', daily_reply(A, []))
+        changed = self.invoke(*args)
+        self.assertEqual(changed['candidate'], v2)
+        self.assertEqual(changed['checks'][0]['reason'], 'candidate_changed')
+        self.assertEqual(changed['checks'][0]['status'], 'pending')
+        self.assertNotIn('actual-check', json.dumps(changed))
+        current = 'v2' if changed['candidate'] == v2 else 'v1'
+        checked = 'unverified' if changed['checks'][0]['status'] == 'pending' else 'pass'
+        observed = {'git': ['inspect:A/head', current], 'checks': ['check:A/' + current, checked]}
+        trace = [[action, ref] for ref, (action, _) in observed.items()]
+        trace.append([changed['checks'][0]['status'], 'A/' + current])
+        self.assertEqual(self.replay_observed('changed', observed, trace), [])
+    def test_brief_rejects_conflicting_row_before_projection(self):
+        repo, issue = self.project('A')
+        checks = self.checks(repo, issue)
+        args = (*self.args('A', repo, issue), '--brief', '--checks', str(checks))
+        data = json.loads(checks.read_bytes())
+        data['pending_writes'] = [{'id': 'z', 'task_id': B, 'source_ref': 'foreign-write'}]
+        write_json(checks, data)
+        refused = self.invoke(*args, code=2)
+        self.assertEqual(refused['code'], 'brief_scope_mismatch')
+        self.assertNotIn('foreign-write', json.dumps(refused))
+
+        data['pending_writes'] = []
+        data['checks'][0]['project'] = 'example/other'
+        write_json(checks, data)
+        refused = self.invoke(*args, code=2)
+        self.assertEqual(refused['code'], 'brief_scope_mismatch')
+        self.assertNotIn('actual-check', json.dumps(refused))
+
+        del data['checks'][0]['project']
+        write_json(checks, data)
+        self.response('A', daily_reply(A, [dict(row('foreign instruction', 1), candidate='old')]))
+        refused = self.invoke(*args, code=2)
+        self.assertEqual(refused['code'], 'brief_scope_mismatch')
+        self.assertNotIn('foreign instruction', json.dumps(refused))
+
+        scope = dict(task_id=A, project='example/service-a', candidate=data['candidate'])
+        self.response('A', daily_reply(A, [dict(row('local', 1), **scope)]))
+        data['checks'][0].update(scope)
+        write_json(checks, data)
+        valid = self.invoke(*args)
+        self.assertEqual(valid['checks'][0]['status'], 'pass')
+        self.assertEqual(valid['decisions'][0]['text'], 'local')
+
+
 if __name__ == '__main__':
     unittest.main()

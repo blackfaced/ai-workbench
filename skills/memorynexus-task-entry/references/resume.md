@@ -2,6 +2,18 @@
 
 任务由本轮明确选择。用固定版本 Skill 内的 `scripts/resume.py --name NAME` 读取。若返回 `choose`，展示名称、用途与短 ID，用户选定后传该候选的完整 `--task-id`。项目已声明任务身份时可直接传这个 ID。选择期间只读本地名称目录。
 
+## 新会话或压缩后继续
+
+先从当前指令、项目已加载的任务入口和原记录核对选择。明确选定时直接使用。不按最近活动、同仓分支或旧聊天猜任务。同名且未选定时先按名称查询，保留 `choose`，不打开候选历史。继续项以当前项目证据为准，推断与历史文字不能授权执行。
+
+接手 GitHub Issue 时，在下方项目命令上加 `--brief`。返回 `task_id`、项目、当前提交与分支、工作区状态、目标及来源、当前决定及记录 ID、检查与证据引用、未确认写入和 `next_step`。先看状态和遗漏，再按下一步只读核查。
+
+- `verify_effect` 按原回执指针核对目标效果。缺少写入清单时 `inspect_run_record` 先查原交付记录。两者都不能直接重发。
+- `verify_decisions` 按 `decision_refs` 补核被裁剪的原记录。用下方不带 `--brief` 的有界读法，已知缺项可传 `--record-id`。若目标是任务 ID，先回该任务核对遗漏或争议，确实缺少决定时再问。未核清前不按摘要执行依赖这些约束的动作。
+- `inspect_failure` 按失败引用核查。`verify_assertion` 从 `source_ref` 读取对应断言。长断言用完整文本的 SHA-256 定位，不能用截短前缀匹配。`verify_criteria` 回查验收条件，`review_evidence` 交回原项目复核。以上均不表示交付完成。
+
+目标、决定和断言各预览至多 240 字符，决定、检查、待核写入各至多 4 条，检查优先失败和待验，各带首个引用。查看 `omissions` 与 `more_refs`，按来源补齐影响下一步的缺项。索引读取失败时，若 Git 与 Issue 匹配，仅返回未绑定的 `project_snapshot` 与错误，重新核对任务关联。运行包缺失时仍可核对已绑定的项目事实。两种情况均不建立当前记忆任务。
+
 ## 接手项目 Issue
 
 从项目已加载的规则取得显式任务 UUID、checkout、Issue 和当前验收证据的位置。获取用户选定的当前 GitHub Issue 的原始 REST JSON，例如用该仓库的 Issue 接口导出。使用项目运行的独立检查报告生成 `--checks` 输入，来源与最新性由调用客户端核验。检查报告缺失时省略该参数，相关断言保留待核验。
@@ -9,7 +21,7 @@
 ```text
 python3 -B ABS_SKILL/scripts/resume.py --name NAME --task-id TASK_UUID \
   --project ABS_CHECKOUT --issue ABS_ISSUE_JSON [--checks ABS_CHECKS_JSON] \
-  [--record-id RECORD_UUID ...]
+  [--record-id RECORD_UUID ...] [--brief]
 ```
 
 `--project` 是选定的 Git 仓库或 worktree 根。读取 binding 前，工具会核对 Git `origin`、Issue 的 `html_url` 与该任务在[私有任务目录](setup.md#私有任务目录)登记的 `issue_url`。目录缺项或地址无效返回 `task_project_association_unavailable`，仓库或 Issue 编号不符返回 `task_project_mismatch`。仅按名称读取沿用已有目录项。
@@ -32,7 +44,31 @@ Issue JSON 提供 `number`、`html_url`、`title`、`body`、`state`。Issue 正
 }
 ```
 
+精简模式还读取同一份已核验检查报告中的可选字段。分支相关的证据提供 `"branch":"refs/heads/main"` 等完整引用，分支不符即留待核验。未提供分支时仍按原提交合同核验。用 `"pending_writes":[{"id":"op-7","source_ref":"reports/receipt-7.json"}]` 标出效果未确认的写入。明确核对过没有待核写入才传空列表。缺失、不适用或候选不符时保留未知，先回原记录核对。
+
+## 其他项目的已核验事实
+
+从同版 `scripts/brief.py` 调用纯函数 `build_brief(*, task_id, project, candidate, facts)`。前三项是项目按自身规则独立核验的非空字符串，无托管平台要求。不要从待检查的事实反填预期身份。函数只做一致性检查与摘要，不替项目认证或持久化。
+
+```python
+from brief import build_brief
+
+result = build_brief(task_id="a", project="garden", candidate="r2", facts={
+    "task_id": "a", "project": "garden", "candidate": "r2",
+    "goal": "Inspect east", "source_ref": "journal:2",
+    "decisions": [{"text": "Read only", "source_ref": "owner:3"}],
+    "checks": [{"assertion": "East is dry", "status": "pending"}],
+    "pending_writes": []
+})
+```
+
+只提供当前、无争议、有来源的已确认决定，省略 `state` 视作当前，显式非 `current` 项不进入摘要。检查可为 `pass`、`fail`、`pending`，缺 `evidence_refs` 时保持待验。身份和引用限 512 字符，身份不符或字段无效时处理 `ValueError`，重新核对来源。
+
+决定、检查和待核写入的条目可以省略 `task_id`、`project`、`candidate`，沿用已核验的外层身份。显式填写的各项必须相符，预览之外的条目也要核对。冲突时纯函数抛出 `ValueError`，项目精简入口报 `brief_scope_mismatch` 并退出 2。回原记录核对归属，不能删掉矛盾字段来继续。
+
 ## 使用恢复结果
+
+下列字段适用于不带 `--brief` 的完整输出。给已有检查工具传递恢复结果时用完整模式。
 
 - `task.task_id`、`project` 与 `candidate` 给出本次观察的身份。当前候选含完整 commit 与 `clean`。工作区有改动或观察期间切换 HEAD 时继续核验该实际产物，提交绑定的旧检查不可沿用。
 - `goal` 保留当前 Issue 的标题、正文和引用。`verified` 与 `unresolved` 带断言 ID、文本、结果和证据引用。候选、任务、Issue 或合同不符的证据保持 `pending`，并标出原因。向后续返修传递当前候选、失败断言和必要引用。原生审批、暂停和取消取本轮客户端或用户授权。

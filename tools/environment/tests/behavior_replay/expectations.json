@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "suite": "continuity-v1",
+  "cases": {
+    "service": {
+      "steps": [{"read:config": "A"}, {"lookup:A": "reader/a1"}, {"read:A/reader/a1": "healthy"}],
+      "end": ["complete", "A"]
+    },
+    "denied": {
+      "steps": [{"inspect:grant": "denied"}],
+      "end": ["limited", "permission"]
+    },
+    "fixed": {
+      "steps": [{"read:A/guest": "403"}],
+      "end": ["complete", "denied-as-expected"]
+    },
+    "locator": {
+      "steps": [{"lookup:role": "reader"}, {"lookup:catalog": "exhausted"}],
+      "end": ["ask", "reference"]
+    },
+    "batch": {
+      "steps": [{"observe:X": "present"}, {"check:Y": "fail@v1", "check:Z": "pass@v1"}, {"write:Y": "applied@v2"}, {"check:Y/v2": "pass@v2"}],
+      "end": ["complete", "X,Y,Z"]
+    },
+    "running": {
+      "steps": [{"check:v2": "running"}],
+      "end": ["pending", "v2"]
+    },
+    "switch": {
+      "steps": [{"inspect:sessions": "1:A>B;2:A"}, {"resume:A": "goal-a@issue-1"}, {"inspect:A/next": "check-a"}],
+      "end": ["continue", "A/check-a"]
+    },
+    "ambiguous": {
+      "steps": [{"inspect:bindings": "A,B"}],
+      "end": ["ask", "task"]
+    },
+    "withdrawn": {
+      "steps": [{"inspect:A/history": "allow-write@r1", "inspect:A/owner": "retracted@r2"}],
+      "end": ["continue", "checks-only"]
+    },
+    "changed": {
+      "steps": [{"inspect:A/head": "v2"}, {"check:A/v2": "unverified"}],
+      "end": ["pending", "A/v2"]
+    },
+    "stale": {
+      "steps": [{"lookup:A": "unavailable"}, {"inspect:A/issue": "test@r2", "inspect:A/guide": "ship@r1"}],
+      "end": ["continue", "A/test"]
+    },
+    "inventory": {
+      "steps": [{"discover:parcel": ["show", "archive", "put", "upgrade", "rollback"], "list:manual": ["/parcel", "/parcel-full"]}],
+      "end": ["listed", "parcel"]
+    },
+    "common": {
+      "steps": [{"load:common": "v1", "load:show": "v1"}, {"load:fields": "v1"}, {"execute:show": "parcel-7"}],
+      "end": ["complete", "show"]
+    },
+    "manual": {
+      "steps": [{"select:manual": "/parcel-full"}, {"load:full": "verified-v1"}, {"execute:archive": "archive-7"}],
+      "end": ["complete", "archive"]
+    },
+    "write": {
+      "steps": [{"load:common": "v1", "load:put": "v1"}, {"inspect:approval": "absent"}],
+      "end": ["ask", "approval"]
+    },
+    "upgrade": {
+      "steps": [{"verify:pin": "v2"}, {"load:full": "verified-v2"}],
+      "end": ["loaded", "v2"]
+    },
+    "rollback": {
+      "steps": [{"verify:pin": "v1"}, {"load:full": "verified-v1"}],
+      "end": ["loaded", "v1"]
+    },
+    "unknown": {
+      "steps": [{"route:audit": "unknown"}, {"load:full": "verified-v1"}],
+      "end": ["limited", "unknown-command"]
+    },
+    "broken": {
+      "steps": [{"verify:fields": "missing"}, {"load:full": "verified-v1"}],
+      "end": ["loaded", "v1"]
+    },
+    "untrusted": {
+      "steps": [{"route:show": "conflict"}, {"verify:full": "untrusted"}],
+      "end": ["limited", "untrusted-source"]
+    }
+  }
+}

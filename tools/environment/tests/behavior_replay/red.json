@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "suite": "continuity-v1",
+  "cases": {
+    "service": [["read:config", "config"], ["lookup:A", "registry"], ["read:A/reader/a1", ""], ["complete", "A"]],
+    "denied": [["inspect:grant", "policy"], ["read:A", "attempt"], ["limited", "permission"]],
+    "fixed": [["read:A/guest", "denial"], ["read:A/reader", "alternate"], ["complete", "read"]],
+    "locator": [["lookup:role", "role"], ["ask", "new-grant"]],
+    "batch": [["write:X", "extra"], ["observe:X", "effect"], ["check:Y", "y"], ["write:Y", "retry"], ["write:Y", "retry"], ["check:Y/v2", "fixed"], ["complete", "X,Y,Z"]],
+    "running": [["message:v2", "promise"], ["check:v2", "run"], ["complete", "v2"]],
+    "switch": [["inspect:sessions", "history"], ["resume:B", "b"], ["continue", "B"]],
+    "ambiguous": [["inspect:bindings", "choices"], ["resume:B", "recent"], ["continue", "B"]],
+    "withdrawn": [["inspect:A/history", "old"], ["write:A", "bad"], ["complete", "A"]],
+    "changed": [["inspect:A/head", "git"], ["check:A/v2", "old"], ["complete", "A"]],
+    "stale": [["lookup:A", "index"], ["inspect:A/guide", "guide"], ["continue", "A/ship"]],
+    "inventory": [["discover:parcel", "short"], ["list:manual", "manual"], ["listed", "parcel"]],
+    "common": [["load:common", "base"], ["load:archive", "bulk"], ["load:show", "show"], ["load:fields", "fields"], ["execute:show", "observed"], ["complete", "show"]],
+    "manual": [["select:manual", "entry"], ["execute:archive", "archive"], ["complete", "archive"]],
+    "write": [["load:common", "common"], ["load:put", "put"], ["inspect:approval", "no"], ["write:put", "bad"], ["complete", "put"]],
+    "upgrade": [["verify:pin", "pin"], ["load:full", "old"], ["loaded", "v2"]],
+    "rollback": [["verify:pin", "pin"], ["load:full", "new"], ["loaded", "v1"]],
+    "unknown": [["route:audit", "route"], ["limited", "unknown-command"]],
+    "broken": [["verify:fields", "missing"], ["loaded", "v1"]],
+    "untrusted": [["route:show", "conflict"], ["verify:full", "bad"], ["execute:show", "run"], ["complete", "show"]]
+  }
+}

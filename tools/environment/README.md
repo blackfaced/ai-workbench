@@ -187,6 +187,8 @@ python3.11 tools/environment/tests/run_environment_checks.py
 
 Python 3.11 执行环境回归、项目上下文渲染与安装边界，以及 Botmux、直连 CLI 和原生 worktree 启动套件。Python 3.9 在同一入口执行环境回归并验证缺少 TOML 解析器的分支。只跑环境回归可用 `python3 tools/environment/tests/regression.py`。CI 还单列步骤运行 `skills/memorynexus-task-entry/tests/test_lookup.py` 与 `test_sync.py`，各平台实际命令见 [Environment Checks](../../.github/workflows/aiwb-harness.yml)。
 
+环境回归包含[离线行为回放](tests/behavior_replay/README.md)。可单独运行正反例和故障注入，或用独立预期检查合成候选记录。
+
 排查失败时记录候选提交、Python 版本、失败用例和退出码。复测单个套件时单列结果，在对应 Issue 中注明完整回归的状态。真实客户端加载与新 worktree 的验证步骤见[客户端验证指南](harness-validation.md)。
 
 全程在临时 HOME（含 `XDG_CONFIG_HOME` / `XDG_DATA_HOME` / `XDG_STATE_HOME`）与临时仓库副本里跑，**不碰真机配置**，只用标准库。用例覆盖：

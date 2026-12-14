@@ -22,7 +22,7 @@ Traex 按所选项目启用完整资源，例如 `<项目>/.trae/skills/memoryne
 交接仓库地址、完整源 SHA 或不可变包加内容摘要、下面的资源清单、仓根 Apache-2.0 LICENSE 与验证范围。
 未提交的工作树不是已发布版本，不能以基线 SHA 冒充本次新增字节。
 
-本 Skill 的完整资源为 `SKILL.md`、`scripts/lookup.py`、`scripts/binding_runtime.py`、`scripts/resume.py`、`scripts/sync.py`、`references/setup.md`、`references/task-index.example.json`、`references/understanding-lens-source.json`、`references/record-commands.md`、`references/resume.md`、`references/sync.md`。
+本 Skill 的完整资源为 `SKILL.md`、`scripts/lookup.py`、`scripts/binding_runtime.py`、`scripts/resume.py`、`scripts/brief.py`、`scripts/sync.py`、`references/setup.md`、`references/task-index.example.json`、`references/understanding-lens-source.json`、`references/record-commands.md`、`references/resume.md`、`references/sync.md`。
 本页的 AIWB 安装约定是源仓导航，安装后按记录的固定源查阅；日常运行只需要本 Skill、名称目录和既有 MemoryNexus 绑定/运行包。
 升级前比较目标的已登记摘要；无归属或有用户编辑时停止。备份原文件与清单，验证新资源完整后切换，保留备份用于恢复。
 不复制个人目录进 Git，不修改 binding 或自动替换仍有 pending 请求的运行包。
