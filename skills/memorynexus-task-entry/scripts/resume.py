@@ -197,9 +197,9 @@ def criteria(body):
 
 def machine_checks(path, task, project, goal, candidate):
     if not candidate['clean']:
-        return {}, 'candidate_unverified'
+        return {}, 'candidate_unverified', None
     if path is None:
-        return {}, 'machine_evidence_missing'
+        return {}, 'machine_evidence_missing', None
     try:
         value = read_json(path, 'invalid_machine_evidence')
         check(envelope(value), 'invalid_machine_evidence')
@@ -208,6 +208,8 @@ def machine_checks(path, task, project, goal, candidate):
         check(value['issue_body_sha256'] == project['issue_body_sha256'] and
               value['issue_title'] == goal['title'], 'issue_contract_changed')
         check(value['candidate'] == candidate['commit'], 'candidate_changed')
+        if 'branch' in candidate and 'branch' in value:
+            check(value['branch'] == candidate['branch'], 'branch_changed')
         rows = value['checks']
         check(isinstance(rows, list) and len(rows) <= 1000, 'invalid_machine_evidence')
         checks = {}
@@ -218,30 +220,77 @@ def machine_checks(path, task, project, goal, candidate):
                   and isinstance(refs, list) and 1 <= len(refs) <= 20
                   and all(isinstance(ref, str) and ref.strip() for ref in refs), 'invalid_machine_evidence')
             checks[key] = {'status': status, 'evidence_refs': refs}
-        return checks, 'machine_check_missing'
+        return checks, 'machine_check_missing', value.get('pending_writes')
     except (BindingError, *READ_ERRORS) as exc:
-        return {}, str(exc) if isinstance(exc, BindingError) else 'invalid_machine_evidence'
+        reason = str(exc) if isinstance(exc, BindingError) else 'invalid_machine_evidence'
+        return {}, reason, None
 
 
-def observe_candidate(root):
+def observe_candidate(root, *, with_branch=False):
     args = ('rev-parse', '--verify', 'HEAD^{commit}')
+    if with_branch:
+        args = ('rev-parse', 'HEAD^{commit}', '--symbolic-full-name', 'HEAD')
     first = git(root, *args)
     status = git(root, 'status', '--porcelain=v1', '--untracked-files=normal', '--ignore-submodules=none')
     last = git(root, *args)
+    result = {'clean': not status and first == last}
+    if with_branch:
+        last, branch = last.splitlines()
+        check(0 < len(branch) <= 512, 'git_unavailable')
+        result['branch'] = branch
     check(re.fullmatch(GIT_COMMIT, last) is not None, 'git_unavailable')
-    return {'commit': last, 'clean': not status and first == last}
+    return dict(result, commit=last)
 
 
 def public_task(task):
     return {key: task[key] for key in ('task_id', 'name', 'description')}
 
 
+def compact(result, status, history, writes):
+    from brief import build_brief
+
+    scope = dict(task_id=result['task']['task_id'], project=result['project']['repository'],
+                 candidate=result['candidate']['commit'])
+    facts = dict(scope, goal=result['goal']['title'], source_ref=result['goal']['source_ref'],
+                 decisions=[{'text': row['text'], 'source_ref': row['id']} for row in result['decisions']],
+                 checks=result['unresolved'] + result['verified'], pending_writes=writes)
+    brief = build_brief(**scope, facts=facts)
+    brief.update(status=status, clean=result['candidate']['clean'], branch=result['candidate']['branch'],
+                 issue_state=result['project']['issue_state'])
+    if 'code' in history:
+        brief['history_code'] = history['code'][:128]
+    if 'context' in history:
+        brief['revision'] = history['context']['revision']
+    for key, block in (('history', history), ('supplement', result.get('supplement', {}))):
+        data = block.get('context', {}).get('result', {})
+        if data.get('omitted_count'):
+            brief['omissions'][key] = data['omitted_count']
+        if data.get('pending_correction_count'):
+            brief['omissions'][key + '_disputes'] = data['pending_correction_count']
+    if (status == 'incomplete' or any(k.endswith('_disputes') for k in brief['omissions'])) and writes == []:
+        brief['next_step'] = dict(action='verify_decisions', target=scope['task_id'])
+    return brief
+
+
 def resume(args):
     try:
         reply = lookup(args.index, args.name, include_project=args.project is not None)
     except READ_ERRORS:
-        return {'status': 'error', 'code': 'task_index_unavailable_or_invalid'}
+        error = {'status': 'error', 'code': 'task_index_unavailable_or_invalid'}
+        if args.brief:
+            # Repository facts only. No task association, binding, checks or history.
+            canonical_id(args.task_id)
+            project, goal = observe_project(args.project, args.issue)
+            candidate = observe_candidate(args.project, with_branch=True)
+            check(len(project['issue_url']) <= 512, 'invalid_issue')
+            error['project_snapshot'] = dict(project=project['repository'], source_ref=goal['source_ref'],
+                                             goal=goal['title'][:240], candidate=candidate['commit'],
+                                             branch=candidate['branch'], clean=candidate['clean'])
+            error['next_step'] = dict(action='verify_task_binding', target=project['issue_url'])
+        return error
     if reply['status'] == 'not_found':
+        if args.brief:
+            return {'status': 'not_found', 'matches': []}
         return {key: reply[key] for key in ('status', 'matches', 'registered_names')}
     matches = reply.get('matches', [])
     if args.task_id:
@@ -266,8 +315,8 @@ def resume(args):
         if supplement['status'] != 'ok':
             status = 'incomplete'
     if args.project:
-        candidate = observe_candidate(args.project)
-        checks, pending_reason = machine_checks(args.checks, task, project, goal, candidate)
+        candidate = observe_candidate(args.project, with_branch=args.brief)
+        checks, pending_reason, writes = machine_checks(args.checks, task, project, goal, candidate)
         result['candidate'] = candidate
         assertions = criteria(goal['body'])
         if not assertions:
@@ -276,6 +325,8 @@ def resume(args):
             review = checks.get(item['id'], {'reason': pending_reason})
             item.update(review)
             result['verified' if item['status'] == 'pass' else 'unresolved'].append(item)
+        if args.brief:
+            return compact(result, status, history, writes)
     return {**result, 'status': status, 'history': history}
 
 
@@ -287,9 +338,10 @@ def main():
     parser.add_argument('--project', type=Path)
     parser.add_argument('--issue', type=Path)
     parser.add_argument('--checks', type=Path)
+    parser.add_argument('--brief', action='store_true', help='bounded read-only project handoff')
     parser.add_argument('--record-id', action='append', default=[])
     args = parser.parse_args()
-    if (args.project or args.issue or args.checks) and not (args.project and args.issue and args.task_id):
+    if (args.brief or args.project or args.issue or args.checks) and not (args.project and args.issue and args.task_id):
         parser.error('--project, --issue and --task-id are required together for project resume')
     try:
         check(len(set(args.record_id)) == len(args.record_id) <= 20, 'invalid_record_ids')
