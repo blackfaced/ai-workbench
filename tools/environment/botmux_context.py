@@ -90,7 +90,7 @@ def main(argv=None):
     p.add_argument('shell_args', nargs=argparse.REMAINDER)
     a = p.parse_args(argv)
     if a.check_cwd:
-        receipt = context_startup.prepare(a.registry, a.check_cwd, receipt_name="botmux-startup.json")
+        receipt = context_startup.prepare(a.registry, a.check_cwd, receipt_name="botmux-startup.json", reuse=False)
         print(json.dumps(receipt))
         return 0
     args = a.shell_args
@@ -107,7 +107,7 @@ def main(argv=None):
         os.environ.pop(ENTRY_ENV, None)
         os.execv(a.shell or '/bin/bash', [a.shell or '/bin/bash'] + args)
     try:
-        context_startup.prepare(a.registry, cwd, receipt_name="botmux-startup.json")
+        context_startup.prepare(a.registry, cwd, receipt_name="botmux-startup.json", reuse=True)
     except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         # Tmux can discard a failed pane before its stderr is read. Retain a
         # bounded, owner-local refusal record, never CLI args or prompt/env data.
