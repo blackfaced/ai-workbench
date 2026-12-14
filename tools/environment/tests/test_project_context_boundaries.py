@@ -560,5 +560,194 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         p=self.run_pc('--worktree',str(wt),'--apply');self.assertEqual(p.returncode,0,p.stderr)
         self.assertIn('PROJECT_PRIVATE_TEST',self.config(wt).read_text());self.assertEqual((wt/'AGENTS.md').read_text(),'TEAM_TEST_GUIDANCE')
 
+    def test_release_excludes_env_py_and_runs_end_to_end_without_env(self):
+        import install_project_context as installer
+        base = self.root / 'releases'
+        entry = self.root / 'bin/context'
+        installed = self.release_cli('install', 'v1')
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        release_dir = base / 'v1'
+        manifest = json.loads((release_dir / 'release.json').read_text())
+        ledger = json.loads((base / 'installation.json').read_text())
+        self.assertNotIn('env.py', installer.FILES)
+        self.assertNotIn('env.py', manifest['files'])
+        self.assertNotIn('env.py', ledger['versions']['v1']['files'])
+        self.assertEqual(set(manifest['files']), set(installer.FILES))
+        self.assertFalse((release_dir / 'env.py').exists())
+
+        # Verify release modules import cleanly with no env.py on sys.path.
+        probe_env = {k: v for k, v in self.env.items() if k != 'PYTHONPATH'}
+        probe = subprocess.run(
+            [sys.executable, '-I', '-B', '-c',
+             'import sys; sys.path.insert(0, sys.argv[1]); '
+             'import context_io, project_context, context_restore, context_startup, install_project_context; '
+             'assert "env" not in sys.modules, "unexpected env import"; print("ok")',
+             str(release_dir)],
+            env=probe_env, capture_output=True, text=True,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        self.assertEqual(probe.stdout.strip(), 'ok')
+
+        # Exercise apply, check, foreign-edit guard, force-restore, recovery-restore,
+        # legacy trust restore_guard, and die() through the installed stable entry.
+        def run_entry(*extra):
+            return subprocess.run(
+                [str(entry), '--repo', str(self.repo), *extra],
+                env=self.env, capture_output=True, text=True,
+            )
+
+        p = run_entry('--declaration', str(self.decl), '--manage-trust', '--apply')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        p = run_entry('--declaration', str(self.decl), '--manage-trust', '--check')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        original_backup = self.backups()[-1]
+
+        # Edit managed block: apply must refuse, --restore --force must recover cleanly.
+        self.config().write_text(self.config().read_text().replace('PROJECT_PRIVATE_TEST', 'EDITED_IN_RELEASE'))
+        edited = self.config().read_bytes()
+        refused = run_entry('--declaration', str(self.decl), '--apply')
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        restored = run_entry('--restore', original_backup.name, '--force')
+        self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
+        self.assertFalse(self.config().exists())
+        recovery = self.backups()[-1]
+        recovered = run_entry('--restore', recovery.name)
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertEqual(self.config().read_bytes(), edited)
+
+        # Missing / malformed declaration exits via context_io.die with rc=2.
+        missing = run_entry('--declaration', str(self.repo / 'missing.json'))
+        self.assertEqual(missing.returncode, 2, missing.stdout + missing.stderr)
+        bad_decl = self.repo / 'bad.json'
+        bad_decl.write_text('{not-json')
+        malformed = run_entry('--declaration', str(bad_decl))
+        self.assertEqual(malformed.returncode, 2, malformed.stdout + malformed.stderr)
+
+        # Legacy trust snapshot (without table_before) exercises context_io.restore_guard.
+        g = self.home / '.codex/config.toml'
+        before_bytes = b'model = "o4"\n'
+        applied_bytes = b'model = "o4"\n\n[projects."/legacy"]\ntrust_level = "trusted"\n'
+        g.write_bytes(applied_bytes)
+        legacy_snap = self.repo / '.ai-workbench/project-context/backups/legacy-trust-snap'
+        legacy_snap.mkdir(parents=True)
+        (legacy_snap / '000_trust').write_bytes(before_bytes)
+        (legacy_snap / 'manifest.json').write_text(json.dumps({
+            'version': context_io.MANIFEST_VERSION,
+            'created_at': context_io.utc_iso(),
+            'entries': [{
+                'component': 'trust::codex::' + str(self.repo),
+                'kind': 'trust',
+                'original_path': str(g),
+                'existed': True,
+                'backup_file': '000_trust',
+                'sha256': hashlib.sha256(before_bytes).hexdigest(),
+                'sha256_after_apply': hashlib.sha256(applied_bytes).hexdigest(),
+                'block': {'begin': '[projects."/legacy"]', 'end': 'trust_level = "trusted"'},
+                'state_before': {},
+            }],
+        }))
+        g.write_bytes(applied_bytes + b'# drifted\n')
+        drifted = run_entry('--restore', legacy_snap.name)
+        self.assertNotEqual(drifted.returncode, 0, drifted.stdout + drifted.stderr)
+        self.assertIn('# drifted', g.read_text())
+        g.write_bytes(applied_bytes)
+        ok = run_entry('--restore', legacy_snap.name)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(g.read_bytes(), before_bytes)
+
+    def test_active_v1_upgrade_and_rollback_with_legacy_env_py_release(self):
+        import install_project_context as installer
+        base = self.root / 'releases'
+        entry = self.root / 'bin/context'
+
+        # Stage an older active-v1 release whose release.json still packages env.py.
+        old_root = base / 'with-env'
+        old_root.mkdir(parents=True)
+        old_files = (*installer.FILES, 'env.py')
+        for name in old_files:
+            shutil.copy2(TOOLS / name, old_root / name)
+        old_manifest = {
+            'version': 'with-env',
+            'files': {name: hashlib.sha256((old_root / name).read_bytes()).hexdigest() for name in old_files},
+            'python': os.path.realpath(sys.executable),
+            'source_commit': None,
+            'source_dirty': None,
+        }
+        (old_root / 'release.json').write_bytes(installer.encode_ledger(old_manifest))
+        launcher = installer.active_launch_text(base, old_manifest['python'])
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_bytes(launcher)
+        entry.chmod(0o755)
+        (base / 'installation.json').write_bytes(installer.encode_ledger({
+            'entry': str(entry),
+            'entry_sha256': hashlib.sha256(launcher).hexdigest(),
+            'launcher': installer.LAUNCHER_FORMAT,
+            'active': 'with-env',
+            'previous': None,
+            'versions': {'with-env': old_manifest},
+        }))
+        launcher_identity = (entry.read_bytes(), entry.stat().st_ino)
+
+        # Older release with env.py checks cleanly and refuses immutable version reuse.
+        checked_old = self.release_cli('check', 'with-env')
+        self.assertEqual(checked_old.returncode, 0, checked_old.stderr)
+        collision = self.release_cli('install', 'with-env')
+        self.assertNotEqual(collision.returncode, 0, collision.stdout)
+        self.assertIn('immutable version collision', collision.stderr)
+
+        # Upgrade to a new release without env.py keeps active-v1 launcher byte-identical.
+        upgraded = self.release_cli('install', 'no-env')
+        self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
+        self.assertEqual((entry.read_bytes(), entry.stat().st_ino), launcher_identity)
+        new_manifest = json.loads((base / 'no-env/release.json').read_text())
+        self.assertNotIn('env.py', new_manifest['files'])
+        self.assertFalse((base / 'no-env/env.py').exists())
+        checked_new = self.release_cli('check', 'no-env')
+        self.assertEqual(checked_new.returncode, 0, checked_new.stderr)
+
+        # Tampering with env.py inside the retained older release blocks rollback to it.
+        old_env_path = old_root / 'env.py'
+        old_env_bytes = old_env_path.read_bytes()
+        old_env_path.write_bytes(b'# tampered env\n')
+        refused = self.release_cli('rollback', 'with-env')
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn('installed payload drift: env.py', refused.stderr)
+        old_env_path.write_bytes(old_env_bytes)
+
+        # Clean rollback back to the older release with env.py succeeds without touching launcher.
+        rolled = self.release_cli('rollback', 'with-env')
+        self.assertEqual(rolled.returncode, 0, rolled.stderr)
+        self.assertEqual((entry.read_bytes(), entry.stat().st_ino), launcher_identity)
+        checked_back = self.release_cli('check', 'with-env')
+        self.assertEqual(checked_back.returncode, 0, checked_back.stderr)
+
+    def test_context_io_shared_primitives(self):
+        import warnings
+        self.assertEqual(context_io.MANIFEST_VERSION, 2)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', DeprecationWarning)
+            self.assertRegex(context_io.utc_stamp(), r'^\d{8}T\d{6}Z$')
+            self.assertRegex(context_io.utc_iso(), r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$')
+            self.assertEqual(context_io.utc_iso(0), '1970-01-01T00:00:00Z')
+        sample = self.root / 'sample.txt'
+        sample.write_text('alpha\nBEGIN\nline1\nline2\nEND\nomega\n', encoding='utf-8')
+        text = context_io.read_text(str(sample))
+        self.assertEqual(context_io.sha256_text(text), context_io.sha256_file(str(sample)))
+        self.assertEqual(context_io.extract_block(text, 'BEGIN', 'END'), 'line1\nline2')
+        self.assertIsNone(context_io.extract_block(text, 'MISSING', 'END'))
+        self.assertIsNone(context_io.extract_block(text, 'BEGIN', 'MISSING'))
+        self.assertEqual(context_io.current_shape(str(sample)), ('file', context_io.sha256_file(str(sample))))
+        self.assertEqual(context_io.current_shape(str(self.root / 'absent')), ('absent', None))
+        self.assertIsNone(context_io.restore_guard({
+            'original_path': str(sample),
+            'sha256_after_apply': context_io.sha256_file(str(sample)),
+        }))
+        self.assertIsNotNone(context_io.restore_guard({
+            'original_path': str(sample),
+            'sha256_after_apply': '0' * 64,
+        }))
+        self.assertIsNone(context_io.restore_guard({'original_path': str(self.root / 'absent')}))
+        self.assertIsNotNone(context_io.restore_guard({'original_path': str(sample)}))
+
 
 if __name__=='__main__':unittest.main(verbosity=2)

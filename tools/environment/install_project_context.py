@@ -18,7 +18,7 @@ from context_release import (
 )
 
 FILES = (
-    'project_context.py', 'env.py', 'context_io.py', 'context_declaration.py',
+    'project_context.py', 'context_io.py', 'context_declaration.py',
     'context_restore.py', 'botmux_context.py', 'cli_context.py', 'native_worktree.py',
     'install_project_context.py', 'skills_discovery.py', 'context_evidence.py',
     'context_startup.py', 'context_release.py',
