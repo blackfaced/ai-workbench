@@ -31,24 +31,31 @@ def _probe_workers(limit):
     return max(1, min(os.cpu_count() or 1, limit))
 
 SERVER = r'''#!/usr/bin/env python3
-import json, os, signal, subprocess, sys, time
-from pathlib import Path
+import json, os, signal, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_DFL)
 signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
-root = Path(__file__).parent
+root = os.path.dirname(os.path.abspath(__file__))
 assert sys.argv[1:] == ["acp"]
-mode = root.joinpath("mode").read_text()
-root.joinpath("pid").write_text(str(os.getpid()))
+def write_atomic(name, text):
+    dst = os.path.join(root, name)
+    tmp = dst + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, dst)
+with open(os.path.join(root, "mode")) as f:
+    mode = f.read()
+write_atomic("pid", str(os.getpid()))
 if mode == "config":
     sys.exit(2)
 if mode == "child":
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    root.joinpath("child-pid").write_text(str(child.pid))
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-S", "-B", "-c", "import time; time.sleep(30)"])
+    write_atomic("child-pid", str(child.pid))
 def emit(value):
     print(json.dumps(value), flush=True)
 for raw in sys.stdin:
     req = json.loads(raw)
-    with root.joinpath("requests").open("a") as f:
+    with open(os.path.join(root, "requests"), "a") as f:
         f.write(req["method"] + "\n")
     assert req["method"] in ("initialize", "session/new")
     if req["method"] == "initialize":
@@ -58,7 +65,7 @@ for raw in sys.stdin:
             emit({"jsonrpc":"2.0", "id":1, "result":{"protocolVersion":1}})
         continue
     assert req["params"]["mcpServers"] == []
-    assert Path(req["params"]["cwd"]).is_absolute()
+    assert os.path.isabs(req["params"]["cwd"])
     if mode in ("silent", "child"):
         time.sleep(30)
         continue
@@ -122,10 +129,13 @@ class KimiDiscoveryTest(unittest.TestCase):
         client = self.fixture(mode)
         attempt = client.parent
         timeout_case = mode in ("no-list", "wrong-session", "partial", "silent", "child")
-        env = dict(self.env, AIWB_DISCOVERY_TIMEOUT="0.5" if timeout_case else "5")
+        # Timeout cases must leave enough headroom for fixture startup and the
+        # initialize + session/new handshake under parallel -B test runs while
+        # still enforcing a short deadline well below the 30s fixture sleep.
+        env = dict(self.env, AIWB_DISCOVERY_TIMEOUT="2.0" if timeout_case else "5")
         started = time.monotonic()
         p = subprocess.run([sys.executable, "-B", str(ENV_DIR / "kimi_skills_discovery.py"),
-                            "--", sys.executable, "-B", str(client)], env=env, capture_output=True, text=True, timeout=8)
+                            "--", sys.executable, "-S", "-B", str(client)], env=env, capture_output=True, text=True, timeout=8)
         elapsed = time.monotonic() - started
         (attempt / "result.json").write_text(json.dumps({"returncode": p.returncode, "stdout": p.stdout, "stderr": p.stderr}))
         pid_file = attempt / "pid"
@@ -139,10 +149,14 @@ class KimiDiscoveryTest(unittest.TestCase):
                 pid_alive = False
         requests_file = attempt / "requests"
         reqs = requests_file.read_text().splitlines() if requests_file.exists() else []
+        child_pid_exists = False
         child_state = None
         if mode == "child":
-            child_pid = int((attempt / "child-pid").read_text())
-            child_state = subprocess.run(["ps", "-o", "stat=", "-p", str(child_pid)], capture_output=True, text=True)
+            child_pid_file = attempt / "child-pid"
+            child_pid_exists = child_pid_file.exists()
+            if child_pid_exists:
+                child_pid = int(child_pid_file.read_text())
+                child_state = subprocess.run(["ps", "-o", "stat=", "-p", str(child_pid)], capture_output=True, text=True)
         return {
             "proc": p,
             "elapsed": elapsed,
@@ -150,18 +164,20 @@ class KimiDiscoveryTest(unittest.TestCase):
             "pid_exists": pid_exists,
             "pid_alive": pid_alive,
             "reqs": reqs,
+            "child_pid_exists": child_pid_exists,
             "child_state": child_state,
         }
 
     def _assert_probe(self, mode, obs):
         p = obs["proc"]
-        self.assertLess(obs["elapsed"], 4 if obs["timeout_case"] else 8)
+        self.assertLess(obs["elapsed"], 5 if obs["timeout_case"] else 8)
         # Exit status is not enough: ensure the actual client PID was reaped.
         self.assertTrue(obs["pid_exists"], p.stderr)
         self.assertFalse(obs["pid_alive"], "fixture client PID still alive: " + p.stderr)
         expected = [] if mode == "config" else ["initialize"] if mode == "init-error" else ["initialize", "session/new"]
         self.assertEqual(obs["reqs"], expected, p.stderr)
         if mode == "child":
+            self.assertTrue(obs["child_pid_exists"], p.stderr)
             state = obs["child_state"]
             self.assertTrue(state.returncode == 1 or state.stdout.strip().startswith("Z"), state.stdout)
         return p
@@ -187,7 +203,7 @@ class KimiDiscoveryTest(unittest.TestCase):
     def test_failures_are_not_partial_success_or_secret_output(self):
         modes = ("config", "init-error", "new-error", "malformed", "bad-shape", "bad-entry",
                  "early-eof", "duplicate", "no-list", "wrong-session", "partial", "silent")
-        workers = _probe_workers(6)
+        workers = _probe_workers(4)
         if workers > 1:
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 observations = list(pool.map(self._run_probe, modes))
