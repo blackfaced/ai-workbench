@@ -62,12 +62,14 @@ def package_digest(package):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def bound_reader(task):
+def bound_reader(task, *, pin=None):
     binding = private_binding(task['binding'])
     check(type(binding.get('schema_version')) is int and binding['schema_version'] == 1
           and binding.get('task_id') == task['task_id'], 'binding_task_mismatch')
     package = checked_path(binding['package'], 'invalid_package_pin')
     check(package_digest(package) == binding['package_sha256'], 'invalid_package_pin')
+    if pin is not None:
+        native_resources(binding, pin)
     check((package / 'daily.py').is_file(), 'daily_read_unsupported')
     python = checked_path(binding['python'], 'invalid_python_pin')
     check(python.is_file() and os.access(python, os.X_OK), 'invalid_python_pin')
@@ -76,10 +78,7 @@ def bound_reader(task):
     return binding, argv
 
 
-def bound_entry(task, *, pin):
-    """Return native reading paths for an explicit binding, without running the helper."""
-    canonical_id(task['task_id'])
-    binding, _ = bound_reader(task)
+def native_resources(binding, pin):
     # The trusted installation manifest is independent of the mutable binding.
     check(binding['package_sha256'] == pin, 'invalid_package_pin')
     parent = Path(binding['package']) / 'integrations/task-memory'
@@ -89,3 +88,10 @@ def bound_entry(task, *, pin):
         check(path.is_file() and path.stat().st_size > 0, 'missing_native_resource')
         checked_path(path, 'invalid_package_pin')
     return required
+
+
+def bound_entry(task, *, pin):
+    """Return native reading paths for an explicit binding, without running the helper."""
+    canonical_id(task['task_id'])
+    binding, _ = bound_reader(task)
+    return native_resources(binding, pin)

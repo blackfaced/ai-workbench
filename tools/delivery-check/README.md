@@ -86,6 +86,14 @@ current clean candidate. A final check must be declared before the result can be
 use the project's complete acceptance path. Exit zero means the query returned
 a status, which can be pending. Invalid record input returns exit two.
 
+### Retry after a dependency failure
+
+Keep results in execution order, including the initial failure. Repeating an identical receipt preserves its first position. Conflicting reuse of an attempt ID is invalid. A downstream pass must follow the latest distinct passing attempts of all its prerequisites, even on an unchanged snapshot. A later prerequisite attempt leaves the old dependent pass pending with `dependency_retested`. Recheck those dependents in order and run final integration last. Unrelated valid evidence remains usable.
+
+For example, if a consumer fails transiently and passes on retry with the same inputs, retain the producer's pass. An integration receipt from before the retry cannot certify the recovery. If the producer itself needs a new attempt, recheck its affected consumers first.
+
+A checkout with assume-unchanged or skip-worktree entries cannot prove clean working files. The checker leaves dependent checks pending and preserves the index. Use a verified complete checkout when needed. Fixed-commit review can still inspect immutable Git objects.
+
 ## Inspect uncertain delivery
 
 Populate the optional `message` object from the
@@ -126,3 +134,10 @@ Pass `--resume` with an export from
 For the matching task, Issue contract and live commit, the `repair` payload
 contains the candidate, failed assertions and their evidence references. A
 mismatch stays pending. Approval and cancellation use the live client.
+
+For an [explicit binding](../../skills/memorynexus-task-entry/references/resume.md#用显式绑定继续项目任务),
+use the same current run export for `--checkpoint` and `--record`. Keep the
+full resume output private. The checker verifies the checkpoint run and
+branch again. Resolve incomplete context, missing write information or uncertain
+effects before passing on a repair. Inspect `repair` independently of the check
+summary. Neither result authorizes a retry or confirms delivery.

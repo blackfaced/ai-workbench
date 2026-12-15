@@ -360,6 +360,64 @@ class DeliveryCheckTest(unittest.TestCase):
         self.assertEqual(self.observe()["status"], "checks_passed")
         self.assertEqual(self.record["results"][5]["status"], "fail")
 
+    def test_hidden_tracked_source_blocks_consumer_and_final_only(self):
+        self.write(CONSUMER, "implementation.py", "value = 1")
+        self.commit(CONSUMER)
+        for name in ("exported", "unrelated", "imported", "integration"):
+            self.execute(name, self.observe())
+        self.assertEqual(self.observe()["status"], "checks_passed")
+        index = self.repos[CONSUMER] / ".git/index"
+        for flag in ("assume-unchanged", "skip-worktree"):
+            self.git(CONSUMER, "update-index", "--" + flag, "implementation.py")
+            self.write(CONSUMER, "implementation.py", "value = 2")
+            self.assertEqual(self.git(CONSUMER, "status", "--porcelain"), "")
+            before = index.read_bytes()
+            changed = self.observe()
+            self.assertEqual(changed["rerun"], ["imported", "integration"])
+            self.assertEqual(changed["checks"]["imported"]["reason"], "checkout_unverified")
+            self.assertEqual(index.read_bytes(), before)
+            self.write(CONSUMER, "implementation.py", "value = 1")
+            self.git(CONSUMER, "update-index", "--no-" + flag, "implementation.py")
+        self.assertEqual(self.observe()["status"], "checks_passed")
+
+    def test_transient_failure_requires_ordered_fresh_downstream_receipts(self):
+        # Simulate an unavailable dependency without changing the Git inputs or argv.
+        self.write(CONSUMER, "imported.py", 'import os\nassert not os.getenv("FIXTURE_DOWN"), "offline"')
+        self.commit(CONSUMER)
+        for name in ("exported", "unrelated", "imported", "integration"):
+            self.execute(name, self.observe())
+        self.assertEqual(self.observe()["status"], "checks_passed")
+        results = self.record["results"]
+        original = list(results)
+        self.env["FIXTURE_DOWN"] = "1"
+        self.execute("imported", self.observe(), "offline")
+        failure = results[-1]
+        del self.env["FIXTURE_DOWN"]
+        results.extend(original)
+        self.assertEqual(self.observe()["rerun"], ["imported", "integration"])
+        # A premature integration while the prerequisite was failed cannot count either.
+        self.execute("integration", self.observe())
+        early = results[-1]
+        self.execute("imported", self.observe())
+        self.assertEqual(results[-1]["snapshot"], failure["snapshot"])
+        results.extend([early, original[-1], failure])
+        repaired = self.observe()
+        self.assertEqual(repaired["rerun"], ["integration"])
+        self.assertEqual(repaired["checks"]["exported"]["attempt_id"], "exported-0")
+        self.assertEqual(repaired["checks"]["unrelated"]["attempt_id"], "unrelated-1")
+        self.assertEqual(failure["status"], "fail")
+        self.execute("integration", repaired)
+        passed = self.observe()
+        self.assertEqual(passed["status"], "checks_passed")
+        results.extend(list(results))
+        self.assertEqual(self.observe(), passed)
+        # A new producer attempt affects its consumer and final, not its sibling.
+        self.execute("exported", passed)
+        self.assertEqual(self.observe()["rerun"], ["imported", "integration"])
+        results.append(dict(original[0], status="fail", assertion="conflict"))
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.observe()
+
     def test_complete_closure_observes_tracked_inputs_and_keeps_final_integration_candidate_bound(self):
         self.record["checks"]["exported"]["input_closure"] = {"complete": True, "paths": []}
         self.git(CONSUMER, "add", "-f", "received.json")

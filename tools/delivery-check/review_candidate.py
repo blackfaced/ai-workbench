@@ -48,10 +48,9 @@ def manifest(args):
     result = dict(repository=args.repository, mode=args.mode, base=base, merge_base=bases[0],
                   commit=tip, committed=patch(root, bases[0], tip))
     if args.mode != "fixed":
-        entries = paths(git_bytes(root, "ls-files", "-v", "-z"))
-        if any(item.startswith("S") or item[0].islower() for item in entries):
+        if checkout["hidden"]:
             raise ValueError("hidden_worktree_entries")
-        result["ref"] = git(root, "rev-parse", "--symbolic-full-name", "HEAD")
+        result["ref"] = checkout["branch"]
         if args.mode == "branch" and (not checkout["clean"] or result["ref"] == "HEAD"):
             raise ValueError("use_worktree_or_fixed")
     if args.mode == "worktree":
