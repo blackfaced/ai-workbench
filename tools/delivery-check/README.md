@@ -34,6 +34,8 @@ python3 -B tools/delivery-check/review_candidate.py --repository example/service
 
 ## Recheck a read handoff
 
+Compare the project’s current plan with the confirmed record before repeating questions. In `delivery_check.py`, `pending_decisions(current=plan, confirmed=previous)` takes two mappings with `repository`, `task_id` and `decisions`. Use stable nonempty strings for decision names and values, including `goal` and `tests`. Version each affected decision when its prerequisites change. The function lists added, changed and removed names. A missing or unrelated confirmation leaves all current decisions open. An incomplete current plan raises `ValueError`. An empty list carries no authority.
+
 For a positive read after a failed default lookup, a project adapter can import `read_handoff` from `delivery_check.py`. Supply the independently selected current scope and confirmed plan scope, each containing exactly `task_id`, `repository`, `target` and `contract` (the approved plan revision covering all conditions). A change requires reconfirmation. Reuse of the plan grants no access.
 
 ```python

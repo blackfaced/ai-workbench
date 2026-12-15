@@ -180,6 +180,25 @@ def snapshot_inputs(check, identity):
     return {"checkout": candidate["checkout"], "files": tracked, "consumed": consumed}
 
 
+def pending_decisions(*, current, confirmed):
+    """Compare independently versioned plan decisions. Returns no action grants."""
+    def valid(plan):
+        if not isinstance(plan, dict) or set(plan) != {"repository", "task_id", "decisions"}:
+            return False
+        items = plan["decisions"]
+        return (strings([plan["repository"], plan["task_id"]])
+                and isinstance(items, dict) and {"goal", "tests"} <= items.keys()
+                and strings(list(items)) and strings(list(items.values())))
+
+    if not valid(current):
+        raise ValueError("incomplete current plan")
+    now = current["decisions"]
+    if not valid(confirmed) or any(current[k] != confirmed[k] for k in ("repository", "task_id")):
+        return sorted(now)
+    before = confirmed["decisions"]
+    return sorted(key for key in now.keys() | before.keys() if now.get(key) != before.get(key))
+
+
 def read_handoff(*, current, confirmed, grant, lookup):
     """Compare a confirmed plan with a separately verified, live read grant.
 

@@ -36,6 +36,103 @@ def parcel():
     return packages, routes
 
 
+class Entry(unittest.TestCase):
+    scope = dict(repository="example/garden", task_id="lilac", target="proposal", contract="v1")
+
+    def request(self, name, intent, **options):
+        raw = f"---\nname: {name}\ndescription: Synthetic entry\n---\n# Original\n".encode()
+        packages = {name: {"SKILL.md": raw}}
+        return load_stage(name=name, intent=intent, operations=[intent], packages=packages,
+                          pin=package_digest(packages), **options)
+
+    def test_draft_does_not_load_a_publisher(self):
+        for name in ("to-spec", "to-tickets"):
+            result = self.request(name, "draft")
+            self.assertEqual(result["required"], [])
+            self.assertIsNone(result["owner"])
+            self.assertEqual(result["documents"], {})
+
+    def test_lightweight_and_exclusive_owners(self):
+        for intent in ("read", "fix", "draft", "continue", "files"):
+            for name in ("deliver-spec", "implement", "memorynexus-task-entry"):
+                result = self.request(name, intent, manual=True)
+                self.assertEqual((result["mode"], result["required"]), ("direct", []))
+        for name in ("implement-spec", "implement-batch", "implement", "to-spec", "to-tickets"):
+            result = self.request(name, "delivery", manual=True)
+            self.assertEqual((result["mode"], result["documents"]), ("blocked", {}))
+        for intent in ("unknown", "", None, ["delivery", "standalone-implement"]):
+            self.assertEqual(self.request("implement", intent)["mode"], "blocked")
+
+    def test_named_memory_and_existing_binding_are_separate(self):
+        for intent, name, other in (("named-memory", "memorynexus-task-entry", "memorynexus-task-memory"),
+                                    ("bound-memory", "memorynexus-task-memory", "memorynexus-task-entry")):
+            self.assertEqual(self.request(name, intent)["required"], [name + "/SKILL.md"])
+            self.assertEqual(self.request(other, intent)["mode"], "blocked")
+            self.assertEqual(self.request(name, "continue")["mode"], "direct")
+            self.assertEqual(self.request(name, "files")["required"], [])
+
+    def test_named_memory_package_reaches_read_only_selection(self):
+        name = "memorynexus-task-entry"
+        root = HERE.parents[2] / "skills" / name
+        files = {"SKILL.md": (root / "SKILL.md").read_bytes()}
+        for pattern in ("scripts/*.py", "references/*.md", "references/*.json"):
+            files.update({path.relative_to(root).as_posix(): path.read_bytes() for path in root.glob(pattern)})
+        packages = {name: files}
+        result = load_stage(name=name, operations=["lookup"], intent="named-memory",
+                            packages=packages, pin=package_digest(packages))
+        self.assertEqual(result["required"], [name + "/SKILL.md"], result["reason"])
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            index = home / "index.json"
+            tasks = [dict(name="Garden", description="Fixture", aliases=[],
+                          task_id=f"ded45041-3186-45f3-9a25-50982c30c81{i}",
+                          binding=str(home / f"absent-{i}.json")) for i in (1, 2)]
+            index.write_text(json.dumps(dict(schema_version=1, tasks=tasks)))
+            index.chmod(0o600)
+            before = index.read_bytes()
+            output = subprocess.check_output(
+                [sys.executable, "-IB", str(root / "scripts/lookup.py"),
+                 "--index", str(index), "--name", "Garden"], env={"HOME": directory, "PATH": os.environ["PATH"]})
+            self.assertEqual(json.loads(output)["status"], "choose")
+            self.assertEqual(index.read_bytes(), before)
+            self.assertEqual(list(home.iterdir()), [index])
+
+    def test_ticket_destination_and_label_are_independent(self):
+        def tickets(actions, **options):
+            return self.request("to-tickets", "publish-tickets", scope=self.scope,
+                                grant=dict(scope=self.scope, actions=actions), **options)
+
+        self.assertEqual(tickets(["publish-tickets"])["reason"], "verify_authority")
+        for mode, action, wrong in (("no-label", "publish-tickets", "write-tickets"),
+                                    ("local", "write-tickets", "publish-tickets")):
+            result = tickets([action], ticket_mode=mode)
+            self.assertEqual((result["ticket_mode"], result["required"]), (mode, ["to-tickets/SKILL.md"]))
+            for missing in ([], [wrong], ["label"], None):
+                self.assertEqual(tickets(missing, ticket_mode=mode)["mode"], "blocked")
+        for invalid in ("", None, "other"):
+            self.assertEqual(tickets(["publish-tickets", "label"], ticket_mode=invalid)["mode"], "blocked")
+        spec = self.request("to-spec", "publish-spec", scope=self.scope, ticket_mode="no-label",
+                            grant=dict(scope=self.scope, actions=["publish-spec"]))
+        self.assertEqual(spec["mode"], "blocked")
+
+    def test_live_action_checks_precede_even_full_selection(self):
+        for intent, name, actions in (("publish-spec", "to-spec", ["publish-spec", "label"]),
+                                      ("publish-tickets", "to-tickets", ["publish-tickets", "label"]),
+                                      ("standalone-implement", "implement", ["commit"])):
+            def read(grant):
+                return self.request(name, intent, scope=self.scope, grant=grant, manual=True)
+
+            grant = dict(scope=self.scope, actions=actions)
+            self.assertEqual(read(grant)["required"], [name + "/SKILL.md"])
+            for stale in (None, dict(grant, paused=True), dict(grant, actions=actions[:-1]),
+                          dict(grant, actions=["read", "dispatch", "label"]),
+                          dict(grant, scope=dict(self.scope, task_id="other")),
+                          dict(grant, scope=dict(self.scope, contract="v2"))):
+                result = read(stale)
+                self.assertEqual((result["reason"], result["required"]), ("verify_authority", []))
+            self.assertIsNone(self.request(name, "draft", scope=self.scope, grant=grant)["owner"])
+
+
 class Selection(unittest.TestCase):
     def setUp(self):
         self.packages, routes = parcel()
@@ -248,6 +345,22 @@ class DeliveryStages(unittest.TestCase):
         args = dict(name="deliver-spec", operations=list(ops), packages=self.packages,
                     pin=self.pin, plan=self.plan)
         return load_stage(**dict(args, **changes))
+
+    def test_delivery_cannot_embed_a_second_driver(self):
+        selected = self.stage("review", intent="delivery")
+        self.assertEqual(selected["mode"], "selected")
+        self.assertEqual(selected["owner"], "deliver-spec")
+        commands = [line for line in self.packages["deliver-spec"]["SKILL.md"].decode().splitlines()
+                    if line.startswith("python3 -B ") and "review_candidate.py" in line]
+        self.assertEqual(len(commands), 1)
+        self.assertIn(commands[0], selected["documents"]["deliver-spec/SKILL.md"])
+        for name in ("implement", "implement-batch", "implement-spec", "to-spec", "to-tickets"):
+            extra = {"SKILL.md": f"---\nname: {name}\ndescription: Other workflow\n---\n".encode()}
+            packages = {**self.packages, name: extra}
+            pin = package_digest(packages)
+            mixed = self.stage("review", intent="delivery", packages=packages, pin=pin,
+                               plan=dict(self.plan, pin=pin))
+            self.assertEqual((mixed["mode"], mixed["required"]), ("blocked", []))
 
     def test_delivery_keeps_confirmation_review_and_report_authority(self):
         entry = "deliver-spec/SKILL.md"

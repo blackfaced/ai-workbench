@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,29 @@ CONSUMER = "example/consumer"
 SENDER = "cf839224-b373-4296-a7a8-c77e425e2ea7"
 RECIPIENT = "922bd86a-9cbc-4573-b3f4-eb22dae3fb5b"
 MESSAGE = "ec44768d-08ca-4949-bdd6-f9ae31172e47"
+
+
+class PlanDecisions(unittest.TestCase):
+    def test_reuse_only_matching_decisions_never_reuses_read_authority(self):
+        from delivery_check import pending_decisions, read_handoff
+        identity = dict(repository="example/service", task_id="task-a")
+        approved = dict(identity, decisions={"goal": "export-v1", "tests": "local"})
+        current = json.loads(json.dumps(approved))
+        self.assertEqual(pending_decisions(current=current, confirmed=approved), [])
+        current["decisions"]["tests"] = "integration"
+        self.assertEqual(pending_decisions(current=current, confirmed=approved), ["tests"])
+        self.assertEqual(pending_decisions(current=current, confirmed=current), [])
+        scope = dict(identity, target="A", contract="integration")
+        result = read_handoff(current=scope, confirmed=scope, grant=None,
+                              lookup=lambda _: self.fail("unauthorized read"))
+        self.assertEqual(result["status"], "verify_read_authority")
+        for old in (None, dict(approved, task_id="other"), dict(approved, repository="example/other")):
+            self.assertEqual(pending_decisions(current=current, confirmed=old), ["goal", "tests"])
+        old = dict(current, decisions=dict(current["decisions"], publish="tickets"))
+        self.assertEqual(pending_decisions(current=current, confirmed=old), ["publish"])
+        for missing in ({}, {"goal": "export-v1"}, {"goal": "", "tests": "local"}):
+            with self.assertRaises(ValueError):
+                pending_decisions(current=dict(current, decisions=missing), confirmed=approved)
 
 
 class ReadRecovery(unittest.TestCase):
@@ -196,6 +220,37 @@ class DeliveryCheckTest(unittest.TestCase):
         self.assertEqual(result["base"], base)
         self.assertEqual(result["merge_base"], fork)
         self.assertEqual(result["status"], "observed")
+
+    def test_review_new_file_only_never_uses_empty_head_as_the_candidate(self):
+        base = self.git(PRODUCER, "rev-parse", "HEAD")
+        path = "new rules.md"
+        self.write(PRODUCER, path, "first")
+        self.assertEqual(self.git(PRODUCER, "diff", base + "...HEAD"), "")
+        # Exercise the invocation shipped to the reviewer, never shell-evaluate Markdown.
+        skill = CLI.parents[2] / "skills/deliver-spec/SKILL.md"
+        commands = [shlex.split(line) for line in skill.read_text().splitlines()
+                    if line.startswith("python3 -B ") and "review_candidate.py" in line]
+        self.assertEqual(len(commands), 1)
+        template = commands[0]
+        self.assertEqual(template, ["python3", "-B", "$AIWB_ROOT/tools/delivery-check/review_candidate.py",
+                                    "--repository", "$repo", "--root", "$checkout", "--base", "$base",
+                                    "--mode", "worktree"])
+        values = {"python3": sys.executable, template[2]: str(CLI.with_name("review_candidate.py")),
+                  "$repo": PRODUCER, "$checkout": str(self.repos[PRODUCER]), "$base": base}
+        worktree = [values.get(arg, arg) for arg in template]
+        cli = worktree[:-1]
+        fixed = json.loads(subprocess.check_output(cli + ["fixed", "--commit", base], env=self.env))
+        self.assertEqual(fixed["status"], "empty")
+        review = json.loads(subprocess.check_output(worktree, env=self.env))
+        self.assertEqual(review["status"], "observed")
+        self.assertEqual(review["untracked"][path]["sha256"], hashlib.sha256(b"first").hexdigest())
+        self.assertNotEqual(review["digest"], fixed["digest"])
+        self.write(PRODUCER, path, "other")
+        check = subprocess.run(worktree + ["--expect", review["digest"]], env=self.env, capture_output=True)
+        self.assertEqual(check.returncode, 2)
+        self.assertEqual(json.loads(check.stdout)["reason"], "candidate_changed")
+        self.assertEqual(self.git(PRODUCER, "rev-parse", "HEAD"), base)
+        self.assertEqual(self.git(PRODUCER, "diff", "--cached", "--name-only"), "")
 
     def test_review_current_worktree_distinguishes_all_layers(self):
         base = self.git(PRODUCER, "rev-parse", "HEAD")

@@ -157,9 +157,54 @@ def load_skill(*, name, operation, packages, pin, plan=None, manual=False):
     return _load(name, operation, packages, pin, plan, manual, stage=False)
 
 
-def load_stage(*, name, operations, packages, pin, plan=None, manual=False):
-    """One owner and one verified snapshot per call. Never cache action results."""
+# The original package reader also serves callers with no workflow intent.
+_TEXT_ONLY = object()
+
+
+def _entry_gap(intent, name, packages, scope, grant, ticket_mode):
+    """Use the client's explicit intent and separately verified current authority."""
+    entries = {
+        "delivery": ("deliver-spec", ()),
+        "standalone-implement": ("implement", ("commit",)),
+        "publish-spec": ("to-spec", ("publish-spec", "label")),
+        "publish-tickets": ("to-tickets", ("publish-tickets", "label")),
+        "named-memory": ("memorynexus-task-entry", ()),
+        "bound-memory": ("memorynexus-task-memory", ()),
+    }
+    if not isinstance(intent, str) or intent not in entries:
+        return "unknown_intent"
+    owner, needed = entries[intent]
+    drivers = {"implement-spec", "implement-batch"} | {n for n, _ in entries.values()}
+    if name != owner or (isinstance(packages, dict) and (drivers - {owner}).intersection(packages)):
+        return "owner_conflict"
+    if ticket_mode != "tracker":
+        if intent != "publish-tickets" or ticket_mode not in ("no-label", "local"):
+            return "invalid_ticket_mode"
+        needed = ("write-tickets",) if ticket_mode == "local" else ("publish-tickets",)
+    if not needed:
+        return None
+    if (not isinstance(scope, dict) or set(scope) != {"repository", "task_id", "target", "contract"}
+            or not all(isinstance(v, str) and v.strip() for v in scope.values())
+            or not isinstance(grant, dict) or set(grant) != {"scope", "actions"}
+            or grant["scope"] != scope or not isinstance(grant["actions"], list)
+            or not all(isinstance(a, str) for a in grant["actions"])
+            or not set(needed).issubset(grant["actions"])):
+        return "verify_authority"
+    return None
+
+
+def load_stage(*, name, operations, packages, pin, plan=None, manual=False,
+               intent=_TEXT_ONLY, scope=None, grant=None, ticket_mode="tracker"):
+    """One owner per call. Omit intent for the original text-only loader."""
+    if intent is not _TEXT_ONLY or scope is not None or grant is not None or ticket_mode != "tracker":
+        direct = intent in ("read", "fix", "draft", "continue", "files")
+        reason = intent if direct else _entry_gap(intent, name, packages, scope, grant, ticket_mode)
+        if reason:
+            return dict(mode="direct" if direct else "blocked", reason=reason,
+                        owner=None, operations=[], documents={}, required=[], required_bytes=0)
     result = _load(name, operations, packages, pin, plan, manual, stage=True)
+    if intent == "publish-tickets" and result["documents"]:
+        result["ticket_mode"] = ticket_mode
     entry = name + "/SKILL.md" if result["documents"] else None
     required = [entry] if entry else []
     if result["mode"] == "selected":

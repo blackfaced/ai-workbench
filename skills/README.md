@@ -66,7 +66,7 @@ import json
 from skill_read import load_stage
 
 plan = json.loads((env_dir / "delivery-stage.json").read_bytes())
-result = load_stage(name="deliver-spec", operations=["review"], packages=packages,
+result = load_stage(intent="delivery", name="deliver-spec", operations=["review"], packages=packages,
                     pin=current_trusted_digest, plan=plan, manual=requested_full)
 if result["mode"] == "blocked":
     raise ValueError(result["reason"])
@@ -76,6 +76,21 @@ initial = {path: result["documents"][path] for path in result["required"]}
 Choose `preflight`, `design`, `review`, `closeout` or `retro`. Confirmation, role boundaries, review and feedback rules stay common. In `selected`, unlisted companions are required. An `on_demand` path joins the initial read for its listed operations. An empty list leaves it for explicit use, e.g. open `deliver-spec/references/staged-review.md` when that mode or the default review axes apply. Follow necessary references from the local inventory. In `full`, start again from the chosen original entry only. Never append it to a selection. Reverify after a version change.
 
 Run `python3 -B tools/environment/tests/compare_skill_stage.py` for fixed offline requests. It counts UTF-8 card, initial text and serialized request bytes, repeated paths and direct subprocesses (including fixture setup). The delivery comparison holds companions fixed and runs local checks. It cannot measure model tokens or client behavior.
+
+### Select one workflow before loading
+
+Pass `intent` from the current user request separately from the suggested package name and its section list. Only consume `required` on `selected` or `full`. The client controls actions and approvals. Omitting the intent and authority inputs preserves the original text-only API.
+
+| Intent | Entry or result |
+|---|---|
+| `draft`, `read`, `fix`, `files`, ordinary `continue` | `direct` with no workflow text. Use the project and its current task record. |
+| `delivery` | `deliver-spec` alone. Check the plan, then recheck authority before each dispatch, commit or publication. |
+| `publish-spec` | `to-spec` requires `publish-spec` and `label`. |
+| `publish-tickets` | `to-tickets` defaults to `ticket_mode="tracker"` with `publish-tickets` and `label`. Explicit `"no-label"` requires only `publish-tickets`. A local file tracker uses `"local"` and `write-tickets` only. Carry the returned mode into the original invocation, explicitly suppress labels or use local files as selected. |
+| `standalone-implement` | Only for explicit independent `implement` with `commit` authority. |
+| `named-memory` or `bound-memory` | Use `memorynexus-task-entry` for name lookup or `memorynexus-task-memory` for an explicit existing binding. Never create a binding or infer write authority from history. |
+
+For the publishing and standalone implementation rows, supply `scope` with exactly `repository`, `task_id`, `target` and `contract` (nonempty strings identifying the current destination, operation and revision). Pass a separately verified live `grant={"scope": approved_scope, "actions": approved_actions}` with a list of action names. Include the destination and authorized effects in the contract. Missing authority, ambiguous intent or competing workflow packages return `blocked`. Resolve the reported gap before loading. Manual full text cannot override this check. Recheck before acting, including any ticket relationships. See [plan reuse and independent read authority](../tools/delivery-check/README.md#recheck-a-read-handoff).
 
 ## Index
 

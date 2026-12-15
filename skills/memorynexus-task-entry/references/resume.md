@@ -79,4 +79,4 @@ result = build_brief(task_id="a", project="garden", candidate="r2", facts={
 - `history` 保留绑定 helper 的 revision、结构化记录、候选、覆盖情况和并发订正。`decisions` 只列可见且未见争议的当前 owner 决定，保留每条记录的来源及引用。首读或补读中有争议的决定留给 owner 确认。当前执行自报留在 history。
 - 默认一次有界读取。已知缺项用完整 UUID 指定，最多 20 个，同一次最多补读一次。精确补读保留 superseded、stale、retracted 等状态和该次读取的覆盖情况。若补读时 revision 已变，重新用同一任务入口读取。只在本机做只读恢复，临时请求清理后可重复执行。
 
-退出 0 表示收到 `ok`、`choose` 或 `not_found`；退出 3 表示 `incomplete`，检查 omissions 或补读原因；退出 2 表示 `history_not_loaded` 或输入 `error`。查看 JSON 状态及本次实际返回的字段。运行包缺失时，仍可使用当前 Issue、Git 和项目证据接班。关闭本入口时沿用原[单 Issue 路径](../../../workflows/single-issue-trial.md#接手进行中的单票)。
+退出 0 表示收到 `ok`、`choose` 或 `not_found`；退出 3 表示 `incomplete`，检查 omissions 或补读原因；退出 2 表示 `history_not_loaded` 或输入 `error`。查看 JSON 状态及本次实际返回的字段。运行包缺失时，仍可使用当前 Issue、Git 和项目证据接班。关闭本入口时沿用已固定 AIWB 源版本中的 `workflows/single-issue-trial.md#接手进行中的单票`。
