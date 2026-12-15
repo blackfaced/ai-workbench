@@ -64,10 +64,14 @@ class Entry(unittest.TestCase):
             self.assertEqual(self.request("implement", intent)["mode"], "blocked")
 
     def test_named_memory_and_existing_binding_are_separate(self):
-        for intent, name, other in (("named-memory", "memorynexus-task-entry", "memorynexus-task-memory"),
-                                    ("bound-memory", "memorynexus-task-memory", "memorynexus-task-entry")):
-            self.assertEqual(self.request(name, intent)["required"], [name + "/SKILL.md"])
-            self.assertEqual(self.request(other, intent)["mode"], "blocked")
+        named, native = "memorynexus-task-entry", "memorynexus-task-memory"
+        self.assertEqual(self.request(native, "named-memory")["mode"], "blocked")
+        self.assertEqual(self.request(named, "bound-memory")["mode"], "blocked")
+        # A freestanding namesake cannot stand in for the verified native installation.
+        result = self.request(native, "bound-memory", manual=True)
+        self.assertEqual((result["mode"], result["reason"], result["required"]),
+                         ("blocked", "use_native_binding", []))
+        for name in (named, native):
             self.assertEqual(self.request(name, "continue")["mode"], "direct")
             self.assertEqual(self.request(name, "files")["required"], [])
 

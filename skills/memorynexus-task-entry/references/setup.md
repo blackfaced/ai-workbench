@@ -27,6 +27,10 @@ Traex 按所选项目启用完整资源，例如 `<项目>/.trae/skills/memoryne
 升级前比较目标的已登记摘要；无归属或有用户编辑时停止。备份原文件与清单，验证新资源完整后切换，保留备份用于恢复。
 不复制个人目录进 Git，不修改 binding 或自动替换仍有 pending 请求的运行包。
 
+## 显式绑定
+
+直接使用已验证的原生安装包及当前明确选择的任务。先核对上游完整安装清单。可从本 Skill 的 `scripts/binding_runtime.py` 调用 `bound_entry({"task_id": task_id, "binding": absolute_binding}, pin=package_sha256)`。任务 UUID 和完整包摘要分别取自已选项目任务与可信安装记录，不从待核绑定反推。按返回路径读取上游 `SKILL.md`、同版 `PROTOCOL.md` 和 `references/daily-interface.md` 后遵循原协议。缺绑定、资源或核验失败时停止，不切换身份、创建任务或回退同名副本。读取路径不授予写权。
+
 ## 理解 Lens 资源
 
 AIWB 只接线，Lens 规则仍由 MemoryNexus 维护。可选规则依赖的仓库、完整 revision、路径和 SHA-256 见 [来源清单](understanding-lens-source.json)，其版本与下方运行包版本独立。

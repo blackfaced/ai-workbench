@@ -74,3 +74,18 @@ def bound_reader(task):
     argv = [str(python), '-I', '-S', '-B', str(package / 'daily.py'), 'read',
             '--binding', task['binding']]
     return binding, argv
+
+
+def bound_entry(task, *, pin):
+    """Return native reading paths for an explicit binding, without running the helper."""
+    canonical_id(task['task_id'])
+    binding, _ = bound_reader(task)
+    # The trusted installation manifest is independent of the mutable binding.
+    check(binding['package_sha256'] == pin, 'invalid_package_pin')
+    parent = Path(binding['package']) / 'integrations/task-memory'
+    entry = parent / 'memorynexus-task-memory'
+    required = (entry / 'SKILL.md', parent / 'PROTOCOL.md', entry / 'references/daily-interface.md')
+    for path in required:
+        check(path.is_file() and path.stat().st_size > 0, 'missing_native_resource')
+        checked_path(path, 'invalid_package_pin')
+    return required

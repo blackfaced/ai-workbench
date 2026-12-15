@@ -88,7 +88,8 @@ Pass `intent` from the current user request separately from the suggested packag
 | `publish-spec` | `to-spec` requires `publish-spec` and `label`. |
 | `publish-tickets` | `to-tickets` defaults to `ticket_mode="tracker"` with `publish-tickets` and `label`. Explicit `"no-label"` requires only `publish-tickets`. A local file tracker uses `"local"` and `write-tickets` only. Carry the returned mode into the original invocation, explicitly suppress labels or use local files as selected. |
 | `standalone-implement` | Only for explicit independent `implement` with `commit` authority. |
-| `named-memory` or `bound-memory` | Use `memorynexus-task-entry` for name lookup or `memorynexus-task-memory` for an explicit existing binding. Never create a binding or infer write authority from history. |
+| `named-memory` | Load `memorynexus-task-entry` for name lookup. Never create a binding or infer write authority from history. |
+| `bound-memory` | Skip the generic loader and [open the verified native entry](memorynexus-task-entry/references/setup.md#显式绑定). A Skill subtree passed to `load_stage` returns `blocked / use_native_binding`. |
 
 For the publishing and standalone implementation rows, supply `scope` with exactly `repository`, `task_id`, `target` and `contract` (nonempty strings identifying the current destination, operation and revision). Pass a separately verified live `grant={"scope": approved_scope, "actions": approved_actions}` with a list of action names. Include the destination and authorized effects in the contract. Missing authority, ambiguous intent or competing workflow packages return `blocked`. Resolve the reported gap before loading. Manual full text cannot override this check. Recheck before acting, including any ticket relationships. See [plan reuse and independent read authority](../tools/delivery-check/README.md#recheck-a-read-handoff).
 

@@ -177,6 +177,9 @@ def _entry_gap(intent, name, packages, scope, grant, ticket_mode):
     drivers = {"implement-spec", "implement-batch"} | {n for n, _ in entries.values()}
     if name != owner or (isinstance(packages, dict) and (drivers - {owner}).intersection(packages)):
         return "owner_conflict"
+    if intent == "bound-memory":
+        # Its protocol is a sibling in the verified native installation.
+        return "use_native_binding"
     if ticket_mode != "tracker":
         if intent != "publish-tickets" or ticket_mode not in ("no-label", "local"):
             return "invalid_ticket_mode"

@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -135,6 +136,51 @@ class ResumeTest(unittest.TestCase):
                 task_id, [row(f'Current decision {label}', 1),
                           row('OLD REPORT: all checks passed', 2, kind='execution')]))
         write_json(self.index, {'schema_version': 1, 'tasks': tasks})
+
+    def test_explicit_binding_keeps_native_package_layout(self):
+        runtime = runpy.run_path(str(SCRIPT.with_name('binding_runtime.py')))
+        parent = self.package / 'integrations/task-memory'
+        entry = parent / 'memorynexus-task-memory/SKILL.md'
+        protocol = parent / 'PROTOCOL.md'
+        interface = entry.parent / 'references/daily-interface.md'
+        interface.parent.mkdir(parents=True)
+        entry.write_text('---\nname: memorynexus-task-memory\ndescription: Existing binding\n---\n'
+                         '[protocol](../PROTOCOL.md) [daily](references/daily-interface.md)')
+        protocol.write_text('Protocol v1')
+        interface.write_text('Use the pinned helper')
+        binding = self.home / 'A.binding.json'
+        task = {'task_id': A, 'binding': str(binding)}
+
+        def repin():
+            inventory = [{'path': p.relative_to(self.package).as_posix(),
+                          'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}
+                         for p in sorted(self.package.rglob('*')) if p.is_file()]
+            raw = json.dumps(inventory, separators=(',', ':'), sort_keys=True).encode()
+            pin = hashlib.sha256(raw).hexdigest()
+            write_json(binding, dict(json.loads(binding.read_bytes()), package_sha256=pin))
+            return pin
+
+        pin = repin()
+        self.index.unlink()  # No name lookup, rebinding or implicit history read.
+        result = runtime['bound_entry'](task, pin=pin)
+        self.assertEqual(result, (entry, protocol, interface))
+        self.assertEqual([p.read_text() for p in result[1:]], ['Protocol v1', 'Use the pinned helper'])
+        self.assertFalse(self.index.exists())
+        self.assertFalse(list(self.home.glob('*.calls')))
+        with self.assertRaisesRegex(runtime['BindingError'], 'binding_task_mismatch'):
+            runtime['bound_entry'](dict(task, task_id=B), pin=pin)
+        protocol.write_text('Different package')
+        with self.assertRaisesRegex(runtime['BindingError'], 'invalid_package_pin'):
+            runtime['bound_entry'](task, pin=pin)
+        repin()  # Even a self-consistent replacement cannot supply its own trusted pin.
+        with self.assertRaisesRegex(runtime['BindingError'], 'invalid_package_pin'):
+            runtime['bound_entry'](task, pin=pin)
+        for missing in (protocol, interface, entry):
+            original = missing.read_bytes()
+            missing.unlink()
+            with self.assertRaisesRegex(runtime['BindingError'], 'missing_native_resource'):
+                runtime['bound_entry'](task, pin=repin())
+            missing.write_bytes(original)
 
     def git(self, path, *args):
         return subprocess.check_output(['git', '-C', str(path), *args], env=self.env,
