@@ -19,6 +19,29 @@ final integration. It also exercises unavailable evidence, destination receipt
 filtering, a successful write with a lost response, and the temporary resume
 handoff. The fixture uses local commands and synthetic events.
 
+## Review the selected candidate
+
+Choose a trusted checkout and a full baseline commit. The manifest binds both the requested `base` and its unique `merge_base` with the target, as in a three-dot diff. Resolve unavailable or ambiguous history before review. `status=empty` has no change to review. Neither `empty` nor `observed` is a review verdict. Keep this local manifest with the existing review handoff. It lists paths and hashes, so give the reviewer access to the actual checkout or matching patch as well.
+
+```sh
+python3 -B tools/delivery-check/review_candidate.py --repository example/service-a \
+  --root "$checkout" --base "$base_sha" --mode worktree
+```
+
+- `branch` compares the baseline to a clean, attached HEAD. Use `fixed --commit "$commit_sha"` for an immutable commit even when the checkout has moved.
+- `worktree` binds the committed change, staged patch, unstaged patch and nonignored untracked files (including link targets as link text). Inspect every layer. Use an isolated checkout. Ignored inputs and nested repositories require separate evidence.
+- Rerun with the same arguments and `--expect "$digest"` after review and before reusing the verdict. A changed candidate or unavailable input exits 2. Resolve the gap and repeat affected checks. A successful manifest comparison only establishes identity.
+
+## Recheck a read handoff
+
+For a positive read after a failed default lookup, a project adapter can import `read_handoff` from `delivery_check.py`. Supply the independently selected current scope and confirmed plan scope, each containing exactly `task_id`, `repository`, `target` and `contract` (the approved plan revision covering all conditions). A change requires reconfirmation. Reuse of the plan grants no access.
+
+```python
+decision = read_handoff(current=scope, confirmed=plan_scope, grant=live_grant, lookup=lookup)
+```
+
+Use a separately verified current read grant with `scope`, `access="read"`, `role` and a non-secret `reference`. Pass `None` for missing authority, a pause, fixed identity or an expected denial. This skips even the registry lookup. For eligible reads the caller's trusted `lookup(target)` returns the registered pair `[role, reference]`. Only `matched` returns that exact pair. On other outcomes verify the indicated gap and continue unaffected checks. The client retains control of the actual read and repeats the original assertion and compatibility checks.
+
 ## Reconcile check evidence
 
 Export the relevant observations from the project's
@@ -33,6 +56,8 @@ schema-1 input has these fields.
 | `repositories` | GitHub repository IDs mapped to absolute checkout roots. The checker verifies each checkout's local `origin`, current commit and clean status. |
 | `checks` | Required check IDs mapped to definitions. Include `repository`, checkout-relative `test`, checkout-relative `fixtures`, exact `command` argv, `runtime` identity, `requires` check IDs, and `consumes` artifact edges. An edge contains the producer `repository`, its checkout-relative `export` path and the consumer's checkout-relative `input` path. Provide empty arrays for observed empty dependency and fixture sets. Set `final: true` on required integration checks. Nonfinal checks with a known complete input closure may provide `input_closure`. |
 | `results` | Independently observed rows in run-record order, with `check`, unique `attempt_id`, `snapshot`, `status` (`pass` or `fail`), nonempty `evidence_refs`, and an `assertion` for a failure. Keep prior attempts in the existing record. |
+
+For a required independent QA check, add `"independent_qa": {"author":"builder","designer":"planner","executor":"tester","expected":"ok"}` to its definition **before** obtaining the snapshot. Bind canonical principal IDs from verified assignments, with a different executor from both author and designer. Include the observed `executor`, `transport_status` and `observation` in the result alongside the existing fields. Only completed transport with the assigned executor, matching observation and valid result evidence can satisfy this check. Unverified identities must be omitted. The checker cannot authenticate identities or evidence supplied by the caller. Existing checks without this declaration retain their previous meaning and cannot establish independent QA.
 
 Read the check's `snapshot` from the checker before running the declared command
 in its checkout. Recheck the snapshot before recording the result. Use the hash

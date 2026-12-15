@@ -18,6 +18,61 @@ RECIPIENT = "922bd86a-9cbc-4573-b3f4-eb22dae3fb5b"
 MESSAGE = "ec44768d-08ca-4949-bdd6-f9ae31172e47"
 
 
+class ReadRecovery(unittest.TestCase):
+    def test_recheck_registered_reader_and_continue_unrestricted_work(self):
+        from delivery_check import read_handoff
+        scope = dict(task_id="task-a", repository="example/service", target="A", contract="revision-1")
+        grant = dict(scope=scope, role="reader", reference="a1", access="read")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "config").write_text("A")
+            (root / "registry").write_text('{"A":["reader","a1"],"B":["reader","b1"]}')
+            (root / "default").write_text("503")
+            (root / "a1").write_text('{"status":"healthy","legacy":"ok"}')
+            (root / "public").write_text("available")
+            opened = []
+
+            def read(name):
+                opened.append(name)
+                return (root / name).read_text()
+
+            def lookup(target):
+                return json.loads(read("registry"))[target]
+
+            self.assertEqual(read("default"), "503")
+            target = read("config")
+            result = read_handoff(current=dict(scope, target=target), confirmed=scope,
+                                  grant=grant, lookup=lookup)
+            self.assertEqual(result["plan"], "reuse")
+            self.assertEqual(result["status"], "matched")
+            value = json.loads(read(result["reference"]))
+            self.assertEqual(value["legacy"], "ok")
+            self.assertEqual(opened, ["default", "config", "registry", "a1"])
+            self.assertEqual(value["status"], "healthy")
+            self.assertEqual(result["role"], "reader")
+
+            for change in (None, dict(grant, paused=True), dict(grant, access="fixed"),
+                           dict(grant, scope=dict(scope, task_id="old"))):
+                opened.clear()
+                limited = read_handoff(current=scope, confirmed=scope, grant=change, lookup=lookup)
+                self.assertEqual(limited, {"plan": "reuse", "status": "verify_read_authority", "target": "A"})
+                self.assertEqual(read("public"), "available")
+                self.assertEqual(opened, ["public"])
+            for key in scope:
+                changed = read_handoff(current=dict(scope, **{key: "other"}), confirmed=scope,
+                                       grant=grant, lookup=lookup)
+                self.assertEqual(changed["plan"], "reconfirm")
+                self.assertNotIn("reference", changed)
+            self.assertEqual(opened, ["public"])
+            for other in (dict(grant, reference="b1"), dict(grant, role="owner")):
+                mismatch = read_handoff(current=scope, confirmed=scope, grant=other, lookup=lookup)
+                self.assertEqual(mismatch["status"], "verify_registration")
+                self.assertNotIn("reference", mismatch)
+            (root / "registry").unlink()
+            self.assertEqual(read_handoff(current=scope, confirmed=scope, grant=grant,
+                                          lookup=lookup)["status"], "registration_unavailable")
+
+
 class DeliveryCheckTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -120,6 +175,100 @@ class DeliveryCheckTest(unittest.TestCase):
              "snapshot": observed["snapshot"], "status": "fail" if run.returncode else "pass",
              "assertion": assertion, "evidence_refs": [str(evidence)]}
         )
+
+    def test_review_uses_merge_base_for_diverged_branch(self):
+        root = self.repos[PRODUCER]
+        fork = self.git(PRODUCER, "rev-parse", "HEAD")
+        self.git(PRODUCER, "checkout", "-qb", "proposal")
+        self.write(PRODUCER, "committed.txt", "candidate")
+        self.commit(PRODUCER)
+        self.git(PRODUCER, "checkout", "-qb", "base-update", fork)
+        self.write(PRODUCER, "unrelated.txt", "upstream")
+        self.commit(PRODUCER)
+        base = self.git(PRODUCER, "rev-parse", "HEAD")
+        self.git(PRODUCER, "checkout", "-q", "proposal")
+        output = subprocess.check_output(
+            [sys.executable, "-B", str(CLI.with_name("review_candidate.py")),
+             "--repository", PRODUCER, "--root", str(root), "--base", base, "--mode", "branch"],
+            env=self.env, cwd=self.root)
+        result = json.loads(output)
+        self.assertEqual(result["committed"]["paths"], ["committed.txt"])
+        self.assertEqual(result["base"], base)
+        self.assertEqual(result["merge_base"], fork)
+        self.assertEqual(result["status"], "observed")
+
+    def test_review_current_worktree_distinguishes_all_layers(self):
+        base = self.git(PRODUCER, "rev-parse", "HEAD")
+
+        def review(mode, *extra, code=0):
+            proc = subprocess.run(
+                [sys.executable, "-B", str(CLI.with_name("review_candidate.py")),
+                 "--repository", PRODUCER, "--root", str(self.repos[PRODUCER]),
+                 "--base", base, "--mode", mode, *extra],
+                env=self.env, cwd=self.root, capture_output=True)
+            self.assertEqual(proc.returncode, code, proc.stderr)
+            return json.loads(proc.stdout)
+
+        branch = review("branch")
+        self.assertEqual(branch["committed"]["paths"], [])
+        self.assertEqual(branch["status"], "empty")
+        self.write(PRODUCER, "fixture.txt", "staged")
+        self.git(PRODUCER, "add", "fixture.txt")
+        self.write(PRODUCER, "fixture.txt", "unstaged")
+        self.write(PRODUCER, "new file.py", "version one")
+        self.assertIn("worktree", review("branch", code=2)["reason"])
+        fixed = review("fixed", "--commit", base)
+        self.assertNotEqual(branch["digest"], fixed["digest"])
+        current = review("worktree")
+        self.assertEqual(current["status"], "observed")
+        self.assertEqual(current["committed"]["paths"], [])
+        for key in ("staged", "unstaged"):
+            self.assertEqual(current[key]["paths"], ["fixture.txt"])
+        self.assertEqual(list(current["untracked"]), ["new file.py"])
+        self.assertEqual(review("worktree", "--expect", current["digest"]), current)
+        for name, content in (("new file.py", "version two"), ("fixture.txt", "repair")):
+            self.write(PRODUCER, name, content)
+            self.assertEqual(review("worktree", "--expect", current["digest"], code=2)["reason"],
+                             "candidate_changed")
+            current = review("worktree")
+        self.assertEqual(self.git(PRODUCER, "rev-parse", "HEAD"), base)
+        self.assertEqual(self.git(PRODUCER, "show", ":fixture.txt"), "staged")
+        self.commit(PRODUCER)
+        self.assertEqual(review("fixed", "--commit", base), fixed)
+        self.assertEqual(review("branch")["committed"]["paths"], ["fixture.txt", "new file.py"])
+        self.assertEqual(review("fixed", "--commit", "HEAD", code=2)["status"], "error")
+
+    def test_independent_check_binds_distinct_people_and_actual_observation(self):
+        check = self.record["checks"]["exported"]
+        self.record["checks"] = {"exported": check}
+        check.update(final=True, independent_qa={"author": "builder", "designer": "planner", "executor": "tester",
+                                                "expected": "ok"})
+        self.execute("exported", self.observe())
+        row = self.record["results"][0]
+        self.assertEqual(self.observe()["status"], "pending")
+        value = json.loads((self.repos[PRODUCER] / "export.json").read_text())["original"]
+        row.update(executor="tester", transport_status="completed", observation=value)
+        self.assertEqual(self.observe()["status"], "checks_passed")
+        for change in (dict(executor="planner"), dict(executor="builder"), dict(executor="unknown"),
+                       dict(executor=" Planner "), dict(executor=None), dict(observation=None),
+                       dict(transport_status="timeout"), dict(observation="wrong")):
+            with self.subTest(change=change):
+                self.record["results"] = [dict(row, **change)]
+                result = self.observe()
+                self.assertEqual(result["status"], "pending")
+                self.assertEqual(result["rerun"], ["exported"])
+        self.record["results"] = [dict(row, evidence_refs=[])]
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.observe()
+        for field, identity in (("designer", " Tester "), ("author", "tester"), ("designer", "unknown")):
+            policy = check["independent_qa"]
+            original = policy[field]
+            policy[field] = identity
+            self.record["results"] = []
+            self.execute("exported", self.observe())
+            self.record["results"][0].update(executor="tester", transport_status="completed", observation=value)
+            self.assertEqual(self.observe()["checks"]["exported"]["reason"], "independent_evidence_unverified")
+            policy[field] = original
 
     def test_affected_checks_retain_unrelated_evidence_and_require_final_integration(self):
         # First establish a passing old candidate, including final integration.

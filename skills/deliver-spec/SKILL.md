@@ -47,6 +47,8 @@ After confirmation, before dispatch:
 
 ### Prepare role handoffs {#prepare-role-handoffs}
 
+Reuse a confirmed plan only for the same task and unchanged scope. Recheck current authority separately. For review, specify the baseline and one target. Use a clean branch tip, an exact fixed commit, or the working tree including committed, staged, unstaged and new task files. Bind the actual patches and new file digests before review and compare again at handoff. An empty committed diff cannot clear a dirty tree. Recheck affected evidence on drift. Never commit just to prepare review.
+
 Reference checkpoint fields (no spec/chat copy): run/attempt, Issue/spec revision, role, invariants, scope, prerequisites, base/candidate/patch, worktree, ownership, model, repo rules, entrypoints/seams, unresolved facts + resume conditions, checks, evidence boundary, return route, authority, stop conditions.
 
 **Mandatory review gate:** Give reviewers candidate artifacts + criteria (not worker chat). Every review handoff (ordinary and staged) must evaluate identity/auth/ownership impact under the contract-probe rule without prompting. Integrator rejects review completion lacking an explicit outcome: `verified with authoritative evidence`, `defect found`, `evidence missing (not passed)`, or `not applicable with a reason`. Specialist reviews never establish overall completion.

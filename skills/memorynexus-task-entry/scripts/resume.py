@@ -156,16 +156,23 @@ def git(root, *args):
     return proc.stdout.decode('utf-8', 'surrogateescape').rstrip('\n')
 
 
-def observe_project(root, issue_path):
+def observe_project(root, issue_path, *, brief=False):
     check(root.is_absolute() and root.resolve() == Path(git(root, 'rev-parse', '--show-toplevel')).resolve(),
           'project_root_mismatch')
     origins = git(root, 'config', '--local', '--get-all', 'remote.origin.url').splitlines()
     origin = re.fullmatch(ORIGIN_URL, origins[0]) if len(origins) == 1 else None
     check(origin is not None, 'project_origin_unavailable')
     repository = origin.group(1).removesuffix('.git').lower()
-    issue = read_json(issue_path, 'invalid_issue')
-    url = re.fullmatch(ISSUE_URL, issue['html_url'])
-    body = issue['body']
+    try:
+        issue = read_json(issue_path, 'invalid_issue')
+        url = re.fullmatch(ISSUE_URL, issue['html_url'])
+        body = issue['body']
+        if brief:
+            check('state' in issue, 'invalid_issue')
+    except READ_ERRORS as exc:
+        if not brief:
+            raise
+        raise BindingError('invalid_issue') from exc
     check(url is not None and type(issue.get('number')) is int and int(url.group(2)) == issue['number']
           and isinstance(issue.get('title'), str) and issue['title'].strip()
           and issue.get('state') in ('open', 'closed')
@@ -279,7 +286,36 @@ def compact(scope, result, status, history, writes):
     return brief
 
 
+def trusted_project(project, root):
+    """Repair only a missing repeated suffix under a separately selected checkout."""
+    check(root.is_absolute() and root.is_dir() and project.is_absolute(), 'project_root_mismatch')
+    if project == root:
+        return root
+    check(not os.path.lexists(project) and project.is_relative_to(root), 'project_root_mismatch')
+    suffix = project.relative_to(root).parts
+    check(suffix and '..' not in suffix and root.parts[-len(suffix):] == suffix,
+          'project_root_mismatch')
+    check(not os.path.lexists(root / suffix[0]), 'project_root_mismatch')
+    return root
+
+
+def recovery(code):
+    if code in ('project_root_mismatch', 'git_unavailable'):
+        return 'verify_project_root'
+    if code in ('project_origin_unavailable', 'issue_repository_mismatch', 'task_project_mismatch'):
+        return 'verify_repository'
+    if code in ('invalid_issue', 'issue_contract_changed'):
+        return 'verify_issue_source'
+    if code == 'invalid_machine_evidence':
+        return 'verify_check_source'
+    if code in ('branch_changed', 'candidate_changed', 'candidate_unverified'):
+        return 'verify_candidate'
+    return 'verify_task_binding'
+
+
 def resume(args):
+    if args.trusted_root:
+        args.project = trusted_project(args.project, args.trusted_root)
     try:
         reply = lookup(args.index, args.name, include_project=args.project is not None)
     except READ_ERRORS:
@@ -287,7 +323,7 @@ def resume(args):
         if args.brief:
             # Repository facts only. No task association, binding, checks or history.
             canonical_id(args.task_id)
-            project, goal = observe_project(args.project, args.issue)
+            project, goal = observe_project(args.project, args.issue, brief=True)
             candidate = observe_candidate(args.project, with_branch=True)
             check(len(project['issue_url']) <= 512, 'invalid_issue')
             error['project_snapshot'] = dict(project=project['repository'], source_ref=goal['source_ref'],
@@ -307,7 +343,7 @@ def resume(args):
     task = matches[0]
     result = {'task': public_task(task), 'verified': [], 'unresolved': [], 'decisions': []}
     if args.project:
-        project, goal = observe_project(args.project, args.issue)
+        project, goal = observe_project(args.project, args.issue, brief=args.brief)
         issue_url = task.get('issue_url')
         association = re.fullmatch(ISSUE_URL, issue_url) if isinstance(issue_url, str) else None
         check(association is not None, 'task_project_association_unavailable')
@@ -335,7 +371,11 @@ def resume(args):
             item.update(review)
             result['verified' if item['status'] == 'pass' else 'unresolved'].append(item)
         if args.brief:
-            return compact(scope, result, status, history, writes)
+            brief = compact(scope, result, status, history, writes)
+            if pending_reason in ('candidate_changed', 'candidate_unverified', 'branch_changed',
+                                  'issue_contract_changed', 'machine_scope_mismatch', 'invalid_machine_evidence'):
+                brief['recovery'] = recovery(pending_reason)
+            return brief
     return {**result, 'status': status, 'history': history}
 
 
@@ -345,11 +385,14 @@ def main():
     parser.add_argument('--task-id')
     parser.add_argument('--index', type=Path, default=Path.home() / '.local/share/memorynexus/task-index.json')
     parser.add_argument('--project', type=Path)
+    parser.add_argument('--trusted-root', type=Path, help='independently selected checkout for --brief')
     parser.add_argument('--issue', type=Path)
     parser.add_argument('--checks', type=Path)
     parser.add_argument('--brief', action='store_true', help='bounded read-only project handoff')
     parser.add_argument('--record-id', action='append', default=[])
     args = parser.parse_args()
+    if args.trusted_root and not args.brief:
+        parser.error('--trusted-root requires --brief')
     if (args.brief or args.project or args.issue or args.checks) and not (args.project and args.issue and args.task_id):
         parser.error('--project, --issue and --task-id are required together for project resume')
     try:
@@ -360,6 +403,8 @@ def main():
     except (BindingError, subprocess.TimeoutExpired, *READ_ERRORS) as exc:
         code = str(exc) if isinstance(exc, BindingError) else 'resume_input_unavailable_or_invalid'
         result = {'status': 'error', 'code': code}
+        if args.brief:
+            result['next_step'] = dict(action=recovery(code), target=args.task_id)
     print(json.dumps({'schema_version': 1, **result}, ensure_ascii=True, separators=(',', ':')))
     return {'error': 2, 'history_not_loaded': 2, 'incomplete': 3}.get(result['status'], 0)
 
