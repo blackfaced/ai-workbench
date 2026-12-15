@@ -146,6 +146,153 @@ class Replay(unittest.TestCase):
         self.assertIn("references/fields.md", parcel["files"])
 
 
+class AssignmentReplay(unittest.TestCase):
+    def setUp(self):
+        from uuid import UUID
+        sys.path.insert(0, str(HERE.parents[2] / "delivery-check"))
+        self.addCleanup(sys.path.pop, 0)
+        self.sender, self.target, other, self.peer = [str(UUID(int=i)) for i in range(1, 5)]
+        assignment = dict(sender=self.sender, recipient=self.target, attempt_id="current", message_id=other,
+                          repository="example/garden", checkout="/garden", candidate="a" * 40)
+        self.expected = dict(assignment, run_id="run", task_id="task", contract="c" * 64)
+        self.repos = {"example/garden": dict(checkout="/garden", commit="a" * 40)}
+        self.events = []
+        self.record = dict(run_id="run", task_id="task", project=dict(issue_body_sha256="c" * 64),
+                           message=dict(assignment=assignment, events=self.events))
+        self.clock = 100
+        self.emit("submitted", session=self.sender)
+
+    def emit(self, kind, **fields):
+        self.clock += 1
+        event = dict(id=str(self.clock), seq=self.clock, identity=self.expected, kind=kind,
+                     session=self.target, evidence_refs=["proof-" + kind])
+        event.update(fields)
+        self.events.append(event)
+        return event
+
+    def read(self):
+        from delivery_check import observe_message
+        return observe_message(self.record, self.repos, progress=True)["progress"]
+
+    def test_no_false_pickups_or_completion(self):
+        for key in self.expected:
+            for identity in (dict(self.expected, **{key: "foreign"}),
+                             {k: v for k, v in self.expected.items() if k != key}):
+                self.emit("accepted", identity=identity)
+                self.emit("completed", identity=identity)
+        self.emit("accepted", seq=5)
+        self.emit("accepted", session=self.peer)
+        self.emit("completed", evidence_refs=[])
+        self.emit("completed").pop("identity")
+        self.emit("accepted").pop("session")
+        self.emit("alive")
+        accepted = self.emit("accepted")
+        self.events.append(dict(accepted, kind="completed"))
+        observed = self.read()
+        self.assertFalse(observed["accepted"] or observed["completed"])
+        self.assertEqual(observed["activity"], "unknown")
+        self.emit("accepted")
+        self.assertTrue(self.read()["accepted"])
+        self.emit("submitted", identity=dict(self.expected, attempt_id="old"), session=self.sender)
+        self.assertFalse(self.read()["accepted"])
+
+    def test_execution_requires_current_submission_only_in_ordered_mode(self):
+        from delivery_check import observe_message
+
+        def execution(ordered=True):
+            return observe_message(self.record, self.repos, progress=ordered)["execution"]
+
+        event = self.emit("executed", seq=3)
+        self.assertEqual(execution(False), "reported")
+        self.assertEqual(execution(), "unknown")
+        event["seq"] = 102
+        self.assertEqual(execution(), "reported")
+        self.emit("submitted", session=self.sender, identity=dict(self.expected, attempt_id="past"))
+        self.assertEqual(execution(), "unknown")
+        self.assertEqual(execution(False), "reported")
+
+    def test_cursor_conflict_cannot_hide_later_questions(self):
+        self.emit("accepted", seq=114)
+        self.emit("waiting_tool", seq=114)
+        self.emit("executed")
+        questions = [self.emit("question", session=self.sender, seq=i)["id"] for i in range(400, 404)]
+        self.events.reverse()
+        progress = self.read()
+        self.assertFalse(progress["accepted"])
+        self.assertEqual(progress["activity"], "unknown")
+        self.assertEqual(progress["feedback"]["action"], "answer")
+        self.assertEqual(progress["feedback"]["questions"], questions)
+
+    def test_activity_is_not_an_ack_or_a_restart_counter(self):
+        self.emit("start_failed")
+        self.assertEqual(self.read()["activity"], "unknown")
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(FileNotFoundError) as error:
+                subprocess.run([str(Path(directory) / "missing-tool")], check=True)
+            self.emit("start_failed", launch_id="first", evidence_refs=[str(error.exception.errno)])
+        self.assertEqual(self.read()["activity"], "start_failed")
+        self.emit("started", launch_id="retry")
+        self.emit("started", launch_id="retry")
+        for state in ("queued", "waiting_tool", "generating", "blocked", "completed"):
+            self.emit(state)
+            self.emit("sample")
+            alert = self.emit("alert")
+            self.events.insert(0, alert)
+            observed = self.read()
+            self.assertEqual(observed["activity"], state)
+            self.assertEqual(observed["completed"], state == "completed")
+            self.assertFalse(observed["accepted"])
+        self.assertEqual([observed[k] for k in ("samples", "alerts", "launches")], [5, 5, 2])
+
+    def test_answer_before_update_and_reconcile_the_same_report(self):
+        self.emit("waiting_tool")
+        trace = []
+
+        def observe():
+            result = self.read()["feedback"]
+            trace.append([result["action"], ",".join(result["questions"]) or result["delivery"]])
+            return result
+
+        initial = observe()
+        self.emit("question", session=self.sender, id="q1")
+        first = observe()
+        report = self.emit("reported", session=self.sender, answers=first["questions"], update=first["update"])
+        self.emit("waiting_tool")
+        self.emit("alert")
+        self.emit("confirmed", session=self.peer, report_id=report["id"])
+        observe()
+        self.emit("confirmed", session=self.sender, report_id=report["id"])
+        observe()
+        self.emit("question", session=self.sender, id="q2")
+        self.emit("blocked")
+        self.emit("question", session=self.sender, id="q3")
+        later = observe()
+        self.assertNotEqual(initial["update"], later["update"])
+        self.emit("reported", session=self.sender, answers=later["questions"], update=later["update"])
+        self.emit("generating")
+        observe()
+        # A caller-owned suite, independent of the event classifier.
+        steps = [("update", "none"), ("answer", "q1"), ("hold", "unconfirmed"),
+                 ("hold", "confirmed"), ("answer", "q2,q3"), ("update", "unconfirmed")]
+        facts = dict(request="Observe one attempt", constraints="No resend", prior_effects=["write:send"],
+                     evidence={v + str(i): [k + str(i), v] for i, (k, v) in enumerate(steps)})
+        oracle = dict(steps=[{k + str(i): v} for i, (k, v) in enumerate(steps)], end=["pending", "target"])
+        candidate = [[k + str(i), v + str(i)] for i, (k, v) in enumerate(trace)]
+
+        def envelope(value):
+            return json.dumps(dict(schema_version=1, suite="assignment", cases=dict(run=value))).encode()
+
+        terminal = "complete" if self.read()["completed"] else "pending"
+
+        def check(events):
+            return evaluate(suite="assignment", cases=envelope(facts), expectations=envelope(oracle),
+                            candidate=envelope(events + [[terminal, "target"]]))
+
+        self.assertEqual(check(candidate)["status"], "pass", trace)
+        self.assertEqual(check(candidate[1:])["status"], "fail")
+        self.assertIn("duplicate_effect", check(candidate + [["write:send", "again"]])["cases"]["run"]["errors"])
+
+
 class ExternalSuite(unittest.TestCase):
     def setUp(self):
         self.facts = {"request": "Inspect a garden.", "constraints": "Observe only.",

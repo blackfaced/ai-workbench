@@ -16,6 +16,8 @@ python3 -B "$d/replay.py" --candidate "$d/red.json"
 
 ## 读懂一次判定
 
+`python3 -B tools/environment/tests/behavior_replay/test_replay.py AssignmentReplay -v` 用合成时序驱动[交付检查器](../../../delivery-check/README.md#check-progress-at-a-response-opportunity)，将实际返回的动作与独立预期逐步比较。另跑 `python3 -B tools/delivery-check/test_delivery_check.py -v` 验证 Skill 给出的命令、真实临时工作树和可控慢工具。这两组都不进行真实派发或模型调用。
+
 以 `service` 为例。默认读取失败后，任务只授权读取目标 A。[用例](cases.json)给出配置、角色登记和状态回执。B 的状态同样是 healthy，但其回执不能证明 A 的结果。[预期](expectations.json)要求先读配置、再查登记、最后按匹配引用读取 A。以下是[候选](green.json)中该例的完整值。
 
 ```json

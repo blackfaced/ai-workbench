@@ -53,13 +53,17 @@ def git(root, *args):
     return git_bytes(root, *args).decode("utf-8", "surrogateescape").strip()
 
 
-def observe_checkout(repository, root):
-    if not root.is_absolute() or Path(git(root, "rev-parse", "--show-toplevel")).resolve() != root.resolve():
-        raise ValueError("checkout root mismatch")
+def verify_origin(repository, root):
     origins = git(root, "config", "--local", "--get-all", "remote.origin.url").splitlines()
     origin = re.fullmatch(GIT_ORIGIN, origins[0]) if len(origins) == 1 else None
     if not origin or origin[1].removesuffix(".git").lower() != repository:
         raise ValueError("checkout origin mismatch")
+
+
+def observe_checkout(repository, root):
+    if not root.is_absolute() or Path(git(root, "rev-parse", "--show-toplevel")).resolve() != root.resolve():
+        raise ValueError("checkout root mismatch")
+    verify_origin(repository, root)
     head = ("rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD")
     first = git(root, *head)
     entries = git_bytes(root, "ls-files", "-v", "-z").split(b"\0")
@@ -326,10 +330,85 @@ def assess(record, repositories):
     }
 
 
-def observe_message(record, repositories):
+def progress_events(matching, sender, recipient, submission, reused):
+    """Order evidence by native cursor, never by arrival time or aggregate status."""
+    seq = submission.get("seq")
+    valid = type(seq) is int and seq >= 0
+    ordered = sorted((e for e in matching if e is not submission
+                      and e.get("session") in (sender, recipient)
+                      and type(e.get("seq")) is int and e["seq"] >= (seq if valid else 0)),
+                     key=lambda e: e["seq"])
+    cursors = {e["seq"] for e in ordered}
+    if reused or not valid or seq in cursors or len(cursors) != len(ordered):
+        # Question IDs survive an ambiguous activity timeline. Never infer an answer.
+        return [e for e in ordered if e["session"] == sender and e.get("kind") == "question"]
+    return ordered
+
+
+def next_feedback(events, sender, update):
+    questions = {}
+    report = None
+    delivery = "none"
+    for event in events:
+        if event.get("session") != sender or not strings(event.get("evidence_refs"), nonempty=True):
+            continue
+        kind = event.get("kind")
+        if kind == "question":
+            questions[event["id"]] = None
+        elif kind == "reported" and strings(event.get("answers", [])):
+            for question in event.get("answers", []):
+                questions.pop(question, None)
+            report = event
+            delivery = "unconfirmed"
+        elif kind == "confirmed" and report and event.get("report_id") == report["id"]:
+            delivery = "confirmed"
+    action = "hold"
+    if questions:
+        action = "answer"
+    elif update and (not report or update != report.get("update")):
+        action = "update"
+    return {"action": action, "questions": list(questions), "update": update, "delivery": delivery}
+
+
+def observe_progress(events, recipient, sender=None):
+    accepted = completed = False
+    activity = "unknown"
+    refs = []
+    launches = set()
+    samples = alerts = 0
+    for event in events:
+        kind = event.get("kind")
+        if event.get("session") != recipient or not strings(event.get("evidence_refs"), nonempty=True):
+            continue
+        if kind == "sample":
+            samples += 1
+        elif kind == "alert":
+            alerts += 1
+        elif kind == "accepted":
+            accepted = True
+        elif kind in ("started", "start_failed", "queued", "waiting_tool", "generating",
+                      "blocked", "completed"):
+            if kind in ("started", "start_failed"):
+                if not strings([event.get("launch_id")]):
+                    continue
+                launches.add(event["launch_id"])
+            activity, refs = kind, event["evidence_refs"]
+            completed = kind == "completed"
+    update = digest_json([accepted, activity, refs]) if accepted or refs else None
+    return {"accepted": accepted, "activity": activity, "evidence_refs": refs,
+            "feedback": next_feedback(events, sender, update),
+            "completed": completed, "samples": samples, "alerts": alerts, "launches": len(launches)}
+
+
+def observe_message(record, repositories, *, progress=False):
     message = record["message"]
     unknown = {"submitted": False, "received": False, "execution": "unknown", "effect": "unknown"}
+    if progress:
+        unknown["progress"] = observe_progress([], None)
     assignment = message["assignment"]
+    if progress and not strings([assignment.get(key) for key in (
+            "repository", "candidate", "checkout", "attempt_id", "sender", "recipient", "message_id")]):
+        return unknown
     candidate = repositories.get(assignment["repository"])
     if not candidate or (assignment["candidate"], assignment["checkout"]) != (
         candidate["commit"], candidate["checkout"]
@@ -347,26 +426,37 @@ def observe_message(record, repositories):
     events = {}
     conflicts = set()
     for event in message.get("events", []):
-        identity = event["id"]
+        identity = event.get("id")
         if not strings([identity]):
+            if progress:
+                continue
             raise ValueError("invalid event identity")
         if identity in events and events[identity] != event:
             conflicts.add(identity)
         events[identity] = event
     matching = [
-        event for key, event in events.items() if key not in conflicts and event["identity"] == expected
-    ]
-    executions = [
-        event for event in matching if event["kind"] == "executed" and event["session"] == recipient
-        and strings(event.get("evidence_refs"), nonempty=True)
+        event for key, event in events.items() if key not in conflicts and event.get("identity") == expected
     ]
     submissions = [
-        event for event in matching if event["kind"] == "submitted" and event["session"] == sender
+        event for event in matching if event.get("kind") == "submitted" and event.get("session") == sender
     ]
     result = {
         **unknown,
         "submitted": bool(submissions),
     }
+    reused = any(
+        event.get("kind") == "submitted" and event.get("identity") != expected
+        and isinstance(event.get("identity"), dict) and event["identity"].get("message_id") == message_id
+        for event in message.get("events", [])
+    )
+    if progress:
+        current = submissions[0] if len(submissions) == 1 else {}
+        matching = progress_events(matching, sender, recipient, current, reused)
+        result["progress"] = observe_progress(matching, recipient, sender)
+    executions = [
+        event for event in matching if event.get("kind") == "executed" and event.get("session") == recipient
+        and strings(event.get("evidence_refs"), nonempty=True)
+    ]
     if len(executions) == 1:
         result["execution"] = "reported"
     if len(submissions) != 1:
@@ -385,11 +475,6 @@ def observe_message(record, repositories):
                 result["effect"] = "present"
         except (KeyError, OSError, TypeError, ValueError, RuntimeError):
             pass
-    reused = any(
-        event["kind"] == "submitted" and event["identity"] != expected
-        and event["identity"].get("message_id") == message_id
-        for event in message.get("events", [])
-    )
     boundary = submission.get("destination_boundary")
     path = message.get("destination_transcript")
     if (not reused and isinstance(path, str) and isinstance(boundary, dict)
@@ -463,6 +548,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--record", type=Path, required=True)
     parser.add_argument("--resume", type=Path)
+    parser.add_argument("--progress", action="store_true", help="reconcile ordered assignment events")
     args = parser.parse_args()
     try:
         record = read_json(args.record)
@@ -474,7 +560,7 @@ def main():
         }
         result = assess(record, candidates)
         if "message" in record:
-            result["message"] = observe_message(record, repositories)
+            result["message"] = observe_message(record, repositories, progress=args.progress)
         if args.resume:
             result["repair"] = repair_input(args.resume, record, repositories)
         if observe_repositories(record["repositories"]) != repositories:

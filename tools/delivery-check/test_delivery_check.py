@@ -443,6 +443,134 @@ class DeliveryCheckTest(unittest.TestCase):
         closure["paths"] = ["local-input.txt"]
         self.assertIsNone(self.observe()["checks"]["unrelated"]["snapshot"])
 
+    def test_search_stays_in_selected_worktree_even_from_another_checkout(self):
+        tree = self.root / "W"
+        self.git(CONSUMER, "worktree", "add", "-q", "--detach", str(tree))
+        sibling = self.root / "W-other"
+        sibling.mkdir()
+        (tree / "src").mkdir()
+        nested = tree / "src/nested"
+        self.git(PRODUCER, "worktree", "add", "-q", "--detach", str(nested))
+        for directory in (sibling, self.repos[CONSUMER], nested, self.repos[PRODUCER]):
+            (directory / "outside").write_text("needle")
+        (tree / "src/right").write_text("needle")
+        (tree / "src/link").symlink_to(sibling)
+        (tree / "src/file").symlink_to(sibling / "outside")
+
+        def search(path, root=tree, repository=CONSUMER, code=0):
+            command = self.skill_command("SKILL.md", "scoped_search.py", {
+                "$repository": repository, "$verified_root": str(root), "$relative_path": str(path),
+                "$literal": "needle"})
+            run = subprocess.run(
+                command,
+                cwd=self.repos[CONSUMER], env=self.env, text=True, capture_output=True)
+            self.assertEqual(run.returncode, code, run.stderr + run.stdout)
+            return json.loads(run.stdout)
+
+        self.assertEqual(search("src")["matches"], ["src/right"])
+        self.assertEqual(search("src/right")["matches"], ["src/right"])
+        self.assertEqual(search("outside", self.repos[PRODUCER], PRODUCER)["matches"], ["outside"])
+        for path in ("..", "../W-other", sibling, self.repos[PRODUCER], "src/link/outside",
+                     "src/file", "src/nested/outside", ".git", "src/../src", ":(glob)**"):
+            with self.subTest(path=path):
+                self.assertEqual(search(path, code=2)["status"], "unverified")
+        for root, repo in ((self.root, CONSUMER), (tree, PRODUCER), (tree / "src", CONSUMER)):
+            self.assertEqual(search(".", root, repo, code=2)["status"], "unverified")
+
+    def test_bound_caller_owns_origin_but_still_needs_a_physical_tree(self):
+        from scoped_search import search_bound
+        tree = self.repos[PRODUCER]
+        self.git(PRODUCER, "remote", "remove", "origin")
+        (tree / "alias").symlink_to(self.repos[CONSUMER])
+        self.git(CONSUMER, "worktree", "add", "-q", "--detach", str(tree / "other"))
+        self.assertEqual(search_bound(tree, ".", "fixture")["matches"], ["fixture.txt"])
+        for root, path in ((tree, "../consumer"), (tree, "alias/effect.txt"), (tree, "other"),
+                           (tree / "alias", "."), (self.root, ".")):
+            with self.assertRaises(ValueError):
+                search_bound(root, path, "original")
+
+    def test_search_background_collection_and_limits(self):
+        from scoped_search import collect
+        import shutil
+        git = shutil.which("git")
+        wrapper = self.root / "git"
+        wrapper.write_text(
+            '#!/bin/sh\ncase " $* " in *" ls-files "*)\n'
+            '  echo scan >> "$HOME/starts"\n'
+            '  while ! test -f "$HOME/ready"; do sleep 0.03; done;;\n'
+            'esac\nexec ' + shlex.quote(git) + ' "$@"\n')
+        wrapper.chmod(0o700)
+        home = Path(self.env["HOME"])
+
+        def start(path):
+            job = subprocess.Popen(
+                [sys.executable, "-B", str(CLI.with_name("scoped_search.py")),
+                 "--repository", CONSUMER, "--root", str(self.repos[CONSUMER]), "--path", path, "token"],
+                cwd=self.root, env=dict(self.env, PATH=str(self.root) + os.pathsep + self.env["PATH"]),
+                stdout=subprocess.PIPE)
+            self.addCleanup(job.wait, timeout=15)
+            self.addCleanup((home / "ready").touch)
+            return job
+
+        for number in range(25):
+            self.write(CONSUMER, f"item-{number}", "token")
+        job = start(".")
+        for _ in range(2):
+            self.assertEqual(collect(job, 0.05), {"status": "running", "pid": job.pid})
+        # Independent work releases the tool. Only the original job may finish.
+        self.assertEqual(self.git(PRODUCER, "show", "HEAD:fixture.txt"), "fixture")
+        (home / "ready").touch()
+        result = collect(job, 15)
+        self.assertEqual((result["status"], len(result["matches"])), ("partial", 20))
+        self.assertEqual((home / "starts").read_text().splitlines(), ["scan"])
+        self.assertEqual(collect(start("item-1"), 15)["matches"], ["item-1"])
+        self.assertEqual(collect(start("effect.txt"), 15), {"status": "no_match", "matches": []})
+        self.write(CONSUMER, "long", "x" * 1048576 + "token")
+        self.assertEqual(collect(start("long"), 15), {"status": "partial", "matches": []})
+        wrapper.write_text("#!/bin/sh\nexit 4\n")
+        self.assertEqual(collect(start("effect.txt"), 15)["status"], "failed")
+
+    def skill_command(self, document, script, values):
+        skill = CLI.parents[2] / "skills/deliver-spec" / document
+        commands = [shlex.split(line) for line in skill.read_text().splitlines()
+                    if line.startswith("python3 -B ") and script in line]
+        self.assertEqual(len(commands), 1)
+        prefix = ["python3", "-B", "$AIWB_ROOT/tools/delivery-check/" + script]
+        self.assertEqual(commands[0][:3], prefix)
+        return [sys.executable, "-B", str(CLI.with_name(script)),
+                *(values.get(arg, arg) for arg in commands[0][3:])]
+
+    def test_progress_keeps_target_pickup_execution_and_completion_independent(self):
+        assignment = dict(repository=CONSUMER, checkout=str(self.repos[CONSUMER]),
+                          candidate=self.git(CONSUMER, "rev-parse", "HEAD"), attempt_id="current",
+                          sender=SENDER, recipient=RECIPIENT, message_id=MESSAGE)
+        identity = dict(assignment, task_id=self.record["task_id"], run_id=self.record["run_id"],
+                        contract=self.record["project"]["issue_body_sha256"])
+        send = dict(id="send", seq=1, session=SENDER, kind="submitted", identity=identity)
+        accept = dict(id="ack", seq=2, session=RECIPIENT, kind="accepted", identity=identity,
+                      evidence_refs=["pickup"])
+        events = [send, dict(accept, session=MESSAGE), dict(accept, id="old", seq=3,
+                                                           identity=dict(identity, attempt_id="old"))]
+        self.record["message"] = dict(assignment=assignment, events=events, aggregate="success")
+        self.assertNotIn("progress", self.observe()["message"])
+        command = self.skill_command("references/threads.md", CLI.name,
+                                     {"$record": str(self.root / "record.json")})
+        observed = json.loads(subprocess.check_output(command, cwd=self.root, env=self.env))["message"]
+        self.assertTrue(observed["submitted"])
+        self.assertFalse(observed["received"])
+        progress = observed["progress"]
+        self.assertFalse(progress["accepted"] or progress["completed"])
+        self.assertEqual(progress["activity"], "unknown")
+        events.extend([dict(accept, id="work", seq=5, kind="generating"),
+                       dict(accept, id="mine", seq=4), send])
+        progress = self.observe("--progress")["message"]["progress"]
+        self.assertTrue(progress["accepted"])
+        self.assertEqual(progress["activity"], "generating")
+        self.assertEqual(progress["feedback"]["action"], "update")
+        self.assertFalse(progress["completed"])
+        events.append(dict(accept, id="done", seq=6, kind="completed", evidence_refs=["result"]))
+        self.assertTrue(self.observe("--progress")["message"]["progress"]["completed"])
+
     def test_receipt_requires_an_attempt_bound_transcript_boundary_and_its_own_cwd(self):
         target = self.repos[CONSUMER]
         log = self.root / f"{RECIPIENT}.jsonl"

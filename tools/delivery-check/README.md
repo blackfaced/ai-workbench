@@ -19,6 +19,45 @@ final integration. It also exercises unavailable evidence, destination receipt
 filtering, a successful write with a lost response, and the temporary resume
 handoff. The fixture uses local commands and synthetic events.
 
+## Search one verified worktree
+
+Resolve an ambiguous parent or conflicting identity before searching. Select each
+authorized root separately. Verify Git root, common directory, branch and origin
+against the assignment. Use an applicable index only for this worktree and check
+each returned path here. For literal fallback run from the AIWB source tree.
+
+```sh
+python3 -B tools/delivery-check/scoped_search.py --repository example/service-a \
+  --root "$verified_root" --path src -- "field name"
+```
+
+The CLI checks a canonical absolute GitHub checkout and a literal relative file
+or directory. It scans tracked and nonignored untracked working files, excluding
+links, Git metadata and nested worktrees. It prints relative filenames only.
+Use a stable local tree. This is a read aid, not isolation from concurrent edits.
+
+| Exit | Observation | Next step |
+|---|---|---|
+| 0 | matched | Inspect the relevant local input |
+| 1 | no_match | No literal hit in the selected inputs |
+| 2 | unverified or failed | Recheck the binding, path or tool |
+| 3 | partial | Narrow the path, even with no hits |
+
+Limits are 10 seconds per Git call, then a two-second scan budget checked
+between files, 1,000 entries, 1 MiB per file, 8 MiB total and 20 matches.
+Use a short native wait. Keep the original handle and scope in the existing
+checkpoint, do independent work and retrieve that job. Never restart on timeout.
+
+For a Python caller put this source directory on the import path. Only
+`scoped_search.py`, `delivery_check.py`, Python 3.9+ and Git are needed.
+After verifying the repository independently, call
+`search_bound(root: Path, path: str, literal: str)` from `scoped_search`. It
+checks the physical tree and returns the same search result. Treat ValueError,
+RuntimeError, OS and subprocess errors as unresolved. For a slow CLI invocation
+started once with `job = subprocess.Popen(argv, stdout=subprocess.PIPE)`, use
+`scoped_search.collect(job, 0.2)`. A running result carries the PID for
+diagnostics. Pass the same job object again to retrieve the result.
+
 ## Review the selected candidate
 
 Choose a trusted checkout and a full baseline commit. The manifest binds both the requested `base` and its unique `merge_base` with the target, as in a three-dot diff. Resolve unavailable or ambiguous history before review. `status=empty` has no change to review. Neither `empty` nor `observed` is a review verdict. Keep this local manifest with the existing review handoff. It lists paths and hashes, so give the reviewer access to the actual checkout or matching patch as well.
@@ -128,6 +167,37 @@ the recorded pre-dispatch state gives `present`. Use that result to skip replay.
 After HEAD moves, or if the effect's association is unavailable or ambiguous,
 the result stays `unknown`. Consult the project's authoritative readback before
 considering replay. Independent checks still require a clean candidate.
+
+### Check progress at a response opportunity
+
+Add `--progress` to the record command to read `message.progress`. Without
+the flag the original message fields suffice. Use verified native events from
+the existing assignment, never infer them from a topic summary. Keep stable
+event IDs and add a unique nonnegative integer `seq` from the source timeline
+including submission. Only execution after one unambiguous submission counts.
+On cursor collision or message ID reuse, reconcile the timeline and answer
+independently identified new questions first. Use the same complete identity on every event, with
+nonempty `evidence_refs` on the following observations.
+
+| Session | Kind | Meaning |
+|---|---|---|
+| recipient | accepted | Explicit pickup |
+| recipient | started, start_failed | Identified launch attempt with `launch_id` |
+| recipient | queued, waiting_tool, generating, blocked, completed | Latest activity and evidence. Completion is a report awaiting verification |
+| recipient | sample, alert | Distinct observation IDs, counted separately from launches |
+| sender | question | A user question observed by the coordinator. Use a new ID even for the same text |
+| sender | reported | A return attempt with `answers` (question IDs addressed) and the emitted `update` digest |
+| sender | confirmed | Verified return receipt referencing the latest report's ID in `report_id` |
+
+For example, a submitted event at 1 followed by a target waiting_tool at 2
+and a question at 3 yields `feedback.action=answer`. Answer the listed
+questions first and combine current evidence, blockers and next step in one
+response. With no open questions, `update` requests a changed status and
+`hold` avoids a duplicate. Use only the authorized return channel. Record
+the attempt even on uncertain delivery. Reconcile `unconfirmed` before retry.
+If the timeline is incomplete or ambiguous, answer direct questions from
+known facts and look up the missing evidence. The checker cannot observe
+questions itself, send a response, restart a worker or authorize an action.
 
 Pass `--resume` with an export from
 [task resume](../../skills/memorynexus-task-entry/references/resume.md#使用恢复结果).
