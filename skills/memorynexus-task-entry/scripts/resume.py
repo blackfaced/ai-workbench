@@ -87,9 +87,9 @@ def unavailable(exc):
     return {'status': 'history_not_loaded', 'code': code}
 
 
-def read_history(task, record_ids):
+def read_history(task, record_ids, *, pin=None):
     try:
-        binding, argv = bound_reader(task)
+        binding, argv = bound_reader(task, pin=pin)
         timeout = binding['timeout_seconds']
         check(type(timeout) is int and 1 <= timeout <= 300, 'invalid_binding')
         timeout = 2 * timeout + 5
@@ -202,7 +202,7 @@ def criteria(body):
     return list(found.values())
 
 
-def machine_checks(path, task, project, goal, candidate, *, brief_scope=None):
+def machine_checks(path, task, project, goal, candidate, *, scope, run_id=None):
     if not candidate['clean']:
         return {}, 'candidate_unverified', None
     if path is None:
@@ -210,6 +210,7 @@ def machine_checks(path, task, project, goal, candidate, *, brief_scope=None):
     try:
         value = read_json(path, 'invalid_machine_evidence')
         check(envelope(value), 'invalid_machine_evidence')
+        check(run_id is None or value.get('run_id') == run_id, 'machine_scope_mismatch')
         check(value['task_id'] == task['task_id'] and value['issue_url'] == project['issue_url'],
               'machine_scope_mismatch')
         check(value['issue_body_sha256'] == project['issue_body_sha256'] and
@@ -230,13 +231,21 @@ def machine_checks(path, task, project, goal, candidate, *, brief_scope=None):
     except (BindingError, *READ_ERRORS) as exc:
         reason = str(exc) if isinstance(exc, BindingError) else 'invalid_machine_evidence'
         return {}, reason, None
-    if brief_scope is not None:
-        from brief import ScopeMismatch, verify_rows
-        try:
-            verify_rows([value, *rows], brief_scope)
-        except ScopeMismatch as exc:
-            raise BindingError(str(exc)) from exc
-    return checks, 'machine_check_missing', value.get('pending_writes')
+    from brief import ScopeMismatch, verify_rows
+    # Check before projecting the rows. A reference outside the preview still matters.
+    expected = dict(scope, branch=candidate['branch'], repository=project['repository'],
+                    issue_url=project['issue_url'], issue_body_sha256=project['issue_body_sha256'],
+                    issue_title=goal['title'], issue_number=project['issue_number'])
+    if 'run_id' in value:
+        expected['run_id'] = value['run_id']  # Already matched to the checkpoint if supplied.
+    writes = value.get('pending_writes')
+    try:
+        verify_rows([value, *rows], expected)
+        if writes is not None:
+            verify_rows(writes, expected)
+    except ScopeMismatch as exc:
+        raise BindingError(str(exc)) from exc
+    return checks, 'machine_check_missing', writes
 
 
 def observe_candidate(root, *, with_branch=False):
@@ -244,9 +253,12 @@ def observe_candidate(root, *, with_branch=False):
     if with_branch:
         args = ('rev-parse', 'HEAD^{commit}', '--symbolic-full-name', 'HEAD')
     first = git(root, *args)
+    # Same guard as delivery_check.observe_checkout, also in standalone installations.
+    entries = git(root, 'ls-files', '-v', '-z').split('\0')
+    hidden = any(item.startswith('S') or item[:1].islower() for item in entries)
     status = git(root, 'status', '--porcelain=v1', '--untracked-files=normal', '--ignore-submodules=none')
     last = git(root, *args)
-    result = {'clean': not status and first == last}
+    result = {'clean': not hidden and not status and first == last}
     if with_branch:
         last, branch = last.splitlines()
         check(0 < len(branch) <= 512, 'git_unavailable')
@@ -313,9 +325,7 @@ def recovery(code):
     return 'verify_task_binding'
 
 
-def resume(args):
-    if args.trusted_root:
-        args.project = trusted_project(args.project, args.trusted_root)
+def named_task(args):
     try:
         reply = lookup(args.index, args.name, include_project=args.project is not None)
     except READ_ERRORS:
@@ -340,7 +350,25 @@ def resume(args):
         matches = [task for task in matches if task['task_id'] == canonical_id(args.task_id)]
     if len(matches) != 1:
         return {'status': 'choose' if matches else 'not_found', 'matches': [public_task(task) for task in matches]}
-    task = matches[0]
+    return matches[0]
+
+
+def resume(args):
+    if args.trusted_root:
+        args.project = trusted_project(args.project, args.trusted_root)
+    run_id = None
+    if args.binding is not None:
+        # Explicit bindings have no name lookup. The project owns the task association.
+        checkpoint = read_json(args.checkpoint, 'invalid_checkpoint')
+        run_id = checkpoint.get('run_id')
+        check(envelope(checkpoint) and isinstance(run_id, str) and run_id.strip()
+              and checkpoint.get('task_id') == canonical_id(args.task_id), 'invalid_checkpoint')
+        task = dict(task_id=args.task_id, binding=args.binding, name=args.task_id, description='',
+                    issue_url=checkpoint['project']['issue_url'])
+    else:
+        task = named_task(args)
+        if 'binding' not in task:
+            return task
     result = {'task': public_task(task), 'verified': [], 'unresolved': [], 'decisions': []}
     if args.project:
         project, goal = observe_project(args.project, args.issue, brief=args.brief)
@@ -350,7 +378,13 @@ def resume(args):
         check((association[1].lower(), int(association[2])) ==
               (project['repository'], project['issue_number']), 'task_project_mismatch')
         result.update(project=project, goal=goal)
-    history, supplement = read_history(task, args.record_id)
+        if run_id is not None:
+            repo = project['repository']
+            check(checkpoint['project']['repository'] == repo and
+                  checkpoint['repositories'][repo] == str(args.project.resolve()), 'task_project_mismatch')
+            check(checkpoint['project']['issue_body_sha256'] == project['issue_body_sha256'],
+                  'issue_contract_changed')
+    history, supplement = read_history(task, args.record_id, pin=args.package_pin)
     result['decisions'] = decisions(history, supplement)
     status = history['status']
     if supplement is not None:
@@ -358,10 +392,11 @@ def resume(args):
         if supplement['status'] != 'ok':
             status = 'incomplete'
     if args.project:
-        candidate = observe_candidate(args.project, with_branch=args.brief)
+        candidate = observe_candidate(args.project, with_branch=True)
         scope = dict(task_id=task['task_id'], project=project['repository'], candidate=candidate['commit'])
+        evidence = None if run_id is not None and status == 'history_not_loaded' else args.checks
         checks, pending_reason, writes = machine_checks(
-            args.checks, task, project, goal, candidate, brief_scope=scope if args.brief else None)
+            evidence, task, project, goal, candidate, scope=scope, run_id=run_id)
         result['candidate'] = candidate
         assertions = criteria(goal['body'])
         if not assertions:
@@ -370,18 +405,28 @@ def resume(args):
             review = checks.get(item['id'], {'reason': pending_reason})
             item.update(review)
             result['verified' if item['status'] == 'pass' else 'unresolved'].append(item)
-        if args.brief:
+        if args.brief or run_id is not None:
             brief = compact(scope, result, status, history, writes)
             if pending_reason in ('candidate_changed', 'candidate_unverified', 'branch_changed',
                                   'issue_contract_changed', 'machine_scope_mismatch', 'invalid_machine_evidence'):
                 brief['recovery'] = recovery(pending_reason)
-            return brief
+            if run_id is not None:
+                brief['run_id'] = run_id
+                result['checkpoint'] = dict(run_id=run_id, branch=candidate['branch'],
+                                            next_step=brief['next_step'])
+            if args.brief:
+                return brief
+        del candidate['branch']  # Preserve the full resume export's candidate shape.
     return {**result, 'status': status, 'history': history}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('--name', required=True)
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument('--name')
+    selection.add_argument('--binding')
+    parser.add_argument('--package-pin')
+    parser.add_argument('--checkpoint', type=Path)
     parser.add_argument('--task-id')
     parser.add_argument('--index', type=Path, default=Path.home() / '.local/share/memorynexus/task-index.json')
     parser.add_argument('--project', type=Path)
@@ -391,6 +436,11 @@ def main():
     parser.add_argument('--brief', action='store_true', help='bounded read-only project handoff')
     parser.add_argument('--record-id', action='append', default=[])
     args = parser.parse_args()
+    if args.binding is not None:
+        if not (args.project and args.package_pin and args.checkpoint):
+            parser.error('--binding requires --project, --package-pin and --checkpoint')
+    elif args.package_pin is not None or args.checkpoint is not None:
+        parser.error('--package-pin and --checkpoint require --binding')
     if args.trusted_root and not args.brief:
         parser.error('--trusted-root requires --brief')
     if (args.brief or args.project or args.issue or args.checks) and not (args.project and args.issue and args.task_id):

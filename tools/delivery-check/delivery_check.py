@@ -60,13 +60,17 @@ def observe_checkout(repository, root):
     origin = re.fullmatch(GIT_ORIGIN, origins[0]) if len(origins) == 1 else None
     if not origin or origin[1].removesuffix(".git").lower() != repository:
         raise ValueError("checkout origin mismatch")
-    head = ("rev-parse", "--verify", "HEAD^{commit}")
+    head = ("rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD")
     first = git(root, *head)
+    entries = git_bytes(root, "ls-files", "-v", "-z").split(b"\0")
+    hidden = any(item.startswith(b"S") or item[:1].islower() for item in entries)
     status = git(root, "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
     last = git(root, *head)
-    if not re.fullmatch(COMMIT, last) or first != last:
+    commit, branch = last.splitlines()
+    if not re.fullmatch(COMMIT, commit) or first != last:
         raise ValueError("unstable checkout")
-    return {"commit": last, "checkout": str(root.resolve()), "clean": not status}
+    return {"commit": commit, "branch": branch, "checkout": str(root.resolve()), "clean": not status and not hidden,
+            "hidden": hidden}
 
 
 def observe_repositories(repositories):
@@ -116,7 +120,8 @@ def active_results(rows):
                 (row["status"] == "fail" and not strings([row.get("assertion")], nonempty=True))):
             raise ValueError("invalid independent check result")
         active[row["check"], row["snapshot"]] = row
-    return active
+    # First occurrence defines order. An identical replay cannot refresh a receipt.
+    return active, {attempt: i for i, attempt in enumerate(attempts)}
 
 
 def observe_check(check, repositories):
@@ -180,6 +185,25 @@ def snapshot_inputs(check, identity):
     return {"checkout": candidate["checkout"], "files": tracked, "consumed": consumed}
 
 
+def pending_decisions(*, current, confirmed):
+    """Compare independently versioned plan decisions. Returns no action grants."""
+    def valid(plan):
+        if not isinstance(plan, dict) or set(plan) != {"repository", "task_id", "decisions"}:
+            return False
+        items = plan["decisions"]
+        return (strings([plan["repository"], plan["task_id"]])
+                and isinstance(items, dict) and {"goal", "tests"} <= items.keys()
+                and strings(list(items)) and strings(list(items.values())))
+
+    if not valid(current):
+        raise ValueError("incomplete current plan")
+    now = current["decisions"]
+    if not valid(confirmed) or any(current[k] != confirmed[k] for k in ("repository", "task_id")):
+        return sorted(now)
+    before = confirmed["decisions"]
+    return sorted(key for key in now.keys() | before.keys() if now.get(key) != before.get(key))
+
+
 def read_handoff(*, current, confirmed, grant, lookup):
     """Compare a confirmed plan with a separately verified, live read grant.
 
@@ -222,7 +246,7 @@ def independent_result(policy, result):
 
 def assess(record, repositories):
     checks = record["checks"]
-    results = active_results(record["results"])
+    results, order = active_results(record["results"])
     final = [name for name, check in checks.items() if check.get("final") is True]
     nonfinal = [name for name in checks if name not in final]
     project = record["project"]
@@ -268,6 +292,10 @@ def assess(record, repositories):
                     result = results.get((name, item["snapshot"]))
                     if any(result["status"] != "pass" for result in prerequisite.values()):
                         item["reason"] = "dependency_not_passed"
+                    elif result and result["status"] == "pass" and any(
+                            order[result["attempt_id"]] <= order[dep["attempt_id"]]
+                            for dep in prerequisite.values()):
+                        item["reason"] = "dependency_retested"
                     elif (result and result["status"] == "pass" and "independent_qa" in check
                           and not independent_result(check["independent_qa"], result)):
                         item["reason"] = "independent_evidence_unverified"
@@ -409,8 +437,16 @@ def repair_input(path, record, repositories):
                 or any(resumed["project"].get(key) != value for key, value in project.items())):
             return {"status": "pending", "reason": "resume_scope_mismatch"}
         current = repositories.get(project["repository"])
-        if not current or resumed["candidate"] != {"commit": current["commit"], "clean": True}:
+        if not current or not current["clean"] or resumed["candidate"] != {"commit": current["commit"], "clean": True}:
             return {"status": "pending", "reason": "resume_candidate_mismatch"}
+        if "checkpoint" in resumed:
+            checkpoint = resumed["checkpoint"]
+            if checkpoint["run_id"] != record["run_id"] or checkpoint["branch"] != current["branch"]:
+                return {"status": "pending", "reason": "resume_scope_mismatch"}
+            action = checkpoint["next_step"]["action"]
+            if resumed["status"] != "ok" or action not in ("inspect_failure", "review_evidence",
+                                                           "verify_assertion", "verify_criteria"):
+                return {"status": "pending", "reason": "reconcile_checkpoint"}
         failures = []
         for assertion in resumed["unresolved"]:
             if assertion["status"] != "fail":
@@ -440,7 +476,7 @@ def main():
         if "message" in record:
             result["message"] = observe_message(record, repositories)
         if args.resume:
-            result["repair"] = repair_input(args.resume, record, candidates)
+            result["repair"] = repair_input(args.resume, record, repositories)
         if observe_repositories(record["repositories"]) != repositories:
             result = {"status": "pending", "reason": "checkout_changed_during_observation"}
     except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):

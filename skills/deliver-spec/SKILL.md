@@ -1,10 +1,12 @@
 ---
 name: deliver-spec
-description: 按需用于功能规格、spec 父 Issue 或关联 Issue 集的交付，需要拆解依赖、协调实施与评审、整体集成验收，或继续这类交付时触发。简单单点修复、文案或配置小改、只读问答走项目轻量流程。自动选用仅启动只读核查与计划，实施前按既有规则确认。
+description: 交付或续接需要拆解依赖、协调实施与评审、整体验收的规格或关联 Issue 集。单点修复、只读问答和只写方案走项目轻量流程。自动选用仅启动只读核查与计划。
 author: blackfaced
 ---
 
-Use for spec delivery/continuation needing dependency coordination and whole-spec acceptance. Route standalone fixes, small edits, and read-only Q&A to the project's lightweight workflow before batching or assigning roles.
+Own complex delivery end to end. Never launch `implement-spec`, `implement-batch` or a second implementation workflow. Keep upstream `implement` for explicit standalone use with commit authority.
+
+For a question, small fix or draft, use the project directly and stop at the requested result. A draft grants no publication. Use `to-spec` or `to-tickets` only for requested publication with authority for the actual destination and effects, including labels when applicable. Publishing grants no implementation, dispatch or commit rights.
 
 **First-turn hard gate:** Require explicit user confirmation of the concrete execution plan. Without it, inspect read-only, present the [execution plan](#confirm-the-execution-plan), ask for confirmation, and **end the turn** (zero edits, checks, or dispatches). A delivery request, skill invocation, or small edit is not confirmation. On resumption, reuse confirmation for unchanged remaining steps.
 
@@ -24,13 +26,13 @@ Start from goal + spec/Issue ref. Gather prerequisites, prior evidence, checkpoi
 
 ## 2. Confirm the execution plan {#confirm-the-execution-plan}
 
-Present a compact plan and **wait for confirmation** (no response ≠ approval):
+Reuse the confirmed goal, test boundary and other unchanged decisions for this repository and task. Present only outstanding decisions in a compact plan and **wait for confirmation** (no response ≠ approval):
 - **Scope & Git:** Parent boundary, child classifications, Mermaid/edge-list graph, batches (incl. tracer bullet), blockers, overlap risks, base commit, integration branch, persistent worktree/evidence/checkpoint paths, starting patch.
 - **Models & capacity:** Worker, integrator, and low-cost final executor models/efforts (explicit/`unverified`; never guess pricing/availability); max workers (reserving integrator/review capacity).
 - **Verification & compat:** Checks, seams, guides, acceptance doc, [backward-compatibility coverage](references/spec-acceptance.md#backward-compatibility-coverage), [self-test report](references/spec-acceptance.md#self-test-report-and-delivery) location/readers/access, run-record path, review policy, per-role [feedback cadence](#development-feedback-loops) + evidence (or default).
 - **Readiness & authority:** Env readiness (no secrets); for apps, first E2E slice, browser/API or human check, dev-service owner; explicit authority (commits/integration, merge, push, Issue updates/closure, deploy/data/API/cleanup), separating prior vs new grants.
 
-Run unchanged batches without re-asking; re-confirm material scope/dependency/model/permission/verification changes while continuing unaffected work. Lead decisions with recommendation, observable result, cost/risk, and diff, then alternatives; record Q&A against plan revision. Post updates only on decisions, milestones, blockers, failures, or delivery.
+Reconfirm only affected decisions on scope, dependency, model, permission or verification changes. Continue unaffected work. For versioned plans, AIWB's `tools/delivery-check/delivery_check.py` provides `pending_decisions`. Recheck current authority for each effect. Reuse valid grants without asking twice. Lead with a recommendation, outcome, cost/risk and diff, then alternatives. Record decisions against the plan revision and report milestones, blockers, failures or delivery.
 
 ## 3. Acceptance design & run record
 
@@ -47,7 +49,15 @@ After confirmation, before dispatch:
 
 ### Prepare role handoffs {#prepare-role-handoffs}
 
-Reuse a confirmed plan only for the same task and unchanged scope. Recheck current authority separately. For review, specify the baseline and one target. Use a clean branch tip, an exact fixed commit, or the working tree including committed, staged, unstaged and new task files. Bind the actual patches and new file digests before review and compare again at handoff. An empty committed diff cannot clear a dirty tree. Recheck affected evidence on drift. Never commit just to prepare review.
+Keep one named Case from `test-design` through worker checks (including optional `tdd`) to `self-test-report`. Reference its original evidence and give each execution its own Attempt. Design and reporting neither run checks nor establish independent QA.
+
+Review one target against the full base SHA on both **Standards** (project rules) and **Spec** (acceptance criteria). For a working tree inspect committed, staged, unstaged and new files, even with an empty HEAD diff. Never commit just to prepare review. With a trusted AIWB checkout use:
+
+```sh
+python3 -B "$AIWB_ROOT/tools/delivery-check/review_candidate.py" --repository "$repo" --root "$checkout" --base "$base" --mode worktree
+```
+
+For a clean branch use `--mode branch`, for a fixed commit use `--mode fixed --commit "$sha"`. Supply actual patches and new file contents for both axes. Repeat with `--expect "$digest"` at handoff. Without the helper bind and compare equivalent patches and file digests. Empty or incomplete evidence cannot clear review. On drift repeat affected checks and review.
 
 Reference checkpoint fields (no spec/chat copy): run/attempt, Issue/spec revision, role, invariants, scope, prerequisites, base/candidate/patch, worktree, ownership, model, repo rules, entrypoints/seams, unresolved facts + resume conditions, checks, evidence boundary, return route, authority, stop conditions.
 
@@ -55,7 +65,7 @@ Reference checkpoint fields (no spec/chat copy): run/attempt, Issue/spec revisio
 
 ## 5. Serial integration & batch verification
 
-- **Sole writer & review:** Integrator is sole writer to the integration worktree and reviews each complete candidate (incl. uncommitted/untracked; never commit to hide an auth gap) against base and tip. Follow repo review axes or [references/staged-review.md](references/staged-review.md). Self-review ≠ independent acceptance.
+- **Sole writer & review:** Integrator alone writes to the integration worktree and reviews the complete candidate against base and tip. Apply both axes above and any additional repo criteria. Use [staged review](references/staged-review.md) only if selected. Self-review ≠ independent acceptance.
 - **Serial merge & checks:** Merge serially; return semantic conflicts/repairs to owning worker (reconcile to tip without rewriting others' branches); repeated failures without new evidence trigger diagnosis/replanning. Run batch-end checks + mandatory per-change gates; review test/gate edits (weaker check ≠ fix). Evidence requires commit/patch, command, exit status, scope/counts, env, and sanitized output; reuse only when code/config/deps/expectations/env are unchanged (cite origin/applicability). Parent inspects evidence and accepts the batch before next dispatch.
 
 ## 6. Development feedback loops {#development-feedback-loops}

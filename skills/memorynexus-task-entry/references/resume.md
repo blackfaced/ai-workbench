@@ -14,6 +14,21 @@
 
 目标、决定和断言各预览至多 240 字符，决定、检查、待核写入各至多 4 条，检查优先失败和待验，各带首个引用。查看 `omissions` 与 `more_refs`，按来源补齐影响下一步的缺项。索引读取失败时，若 Git 与 Issue 匹配，仅返回未绑定的 `project_snapshot` 与错误，重新核对任务关联。运行包缺失时仍可核对已绑定的项目事实。两种情况均不建立当前记忆任务。
 
+## 用显式绑定继续项目任务
+
+从当前项目已选任务和运行记录取得任务 UUID、仓根与检查点。按[显式绑定](setup.md#显式绑定)独立核对完整包摘要并读取三份原生说明。确认本轮允许访问目标后，使用同一个只读入口。此时不查名称目录，不能用候选绑定自报的摘要替代可信安装记录。
+
+```sh
+python3 -B "$skill/scripts/resume.py" --binding "$binding" --package-pin "$package_sha256" \
+  --task-id "$task_id" --project "$checkout" --issue "$issue_json" \
+  --checkpoint "$run_record" --checks "$checks_json" --brief
+```
+
+- `--checkpoint` 取项目现有运行记录的绝对路径或其只读导出。沿用 schema_version 1、`task_id`、`run_id`、`project` 中的 `repository`、`issue_url`、`issue_body_sha256` 和 `repositories[repository]` 对应的规范仓根绝对路径。超过 256 KiB 时只导出这些字段。先从权威来源核对记录仍有效。仓库、任务、Issue、正文摘要和仓根匹配后才打开绑定。
+- `--checks` 使用下方检查报告，并提供同一 `run_id`。没有当前证据就省略该参数，保留待核验。写入状态缺失或不明时先查原记录或目标效果，不能重发。权限、暂停和撤回以当前客户端为准，历史决定不能授权执行。
+- 绑定、运行包或协议不可用时，退出 2，保留能核对的项目事实，不带入历史或该绑定的检查结论。先核对缺项，禁止改绑、自动切换同名任务或新建任务。
+- 交接返修时，去掉 `--brief`，只在受控位置临时保存完整结果。显式绑定下额外返回 `checkpoint` 的运行标识、分支和下一步。检查工具核对同一运行记录和当前候选，待核写入或决定优先。执行前再查授权。
+
 ## 接手项目 Issue
 
 从项目已加载的规则取得显式任务 UUID、checkout、Issue 和当前验收证据的位置。获取用户选定的当前 GitHub Issue 的原始 REST JSON，例如用该仓库的 Issue 接口导出。使用项目运行的独立检查报告生成 `--checks` 输入，来源与最新性由调用客户端核验。检查报告缺失时省略该参数，相关断言保留待核验。
@@ -48,7 +63,11 @@ Issue JSON 提供 `number`、`html_url`、`title`、`body`、`state`。Issue 正
 }
 ```
 
-精简模式还读取同一份已核验检查报告中的可选字段。分支相关的证据提供 `"branch":"refs/heads/main"` 等完整引用，分支不符即留待核验。未提供分支时仍按原提交合同核验。用 `"pending_writes":[{"id":"op-7","source_ref":"reports/receipt-7.json"}]` 标出效果未确认的写入。明确核对过没有待核写入才传空列表。缺失、不适用或候选不符时保留未知，先回原记录核对。
+两种模式都核对检查报告中声明的分支。分支相关的证据提供 `"branch":"refs/heads/main"` 等完整引用，分支不符即留待核验。未提供分支时仍按原提交合同核验。索引含 assume-unchanged 或 skip-worktree 标志时无法证明工作区干净，不沿用旧检查，不修改索引。
+
+摘要或显式绑定恢复时，用 `"pending_writes":[{"id":"op-7","source_ref":"reports/receipt-7.json"}]` 标出效果未确认的写入。明确核对过没有待核写入才传空列表。缺失、不适用或候选不符时保留未知，先回原记录核对。
+
+检查与待核写入的条目可省略重复身份。显式提供的任务、项目、提交、分支、运行 ID 或 Issue 信息须与本次已核实的范围一致。完整与摘要模式都核对所有行，冲突时停止并回查原报告，不使用冲突引用。
 
 ## 其他项目的已核验事实
 
@@ -79,4 +98,4 @@ result = build_brief(task_id="a", project="garden", candidate="r2", facts={
 - `history` 保留绑定 helper 的 revision、结构化记录、候选、覆盖情况和并发订正。`decisions` 只列可见且未见争议的当前 owner 决定，保留每条记录的来源及引用。首读或补读中有争议的决定留给 owner 确认。当前执行自报留在 history。
 - 默认一次有界读取。已知缺项用完整 UUID 指定，最多 20 个，同一次最多补读一次。精确补读保留 superseded、stale、retracted 等状态和该次读取的覆盖情况。若补读时 revision 已变，重新用同一任务入口读取。只在本机做只读恢复，临时请求清理后可重复执行。
 
-退出 0 表示收到 `ok`、`choose` 或 `not_found`；退出 3 表示 `incomplete`，检查 omissions 或补读原因；退出 2 表示 `history_not_loaded` 或输入 `error`。查看 JSON 状态及本次实际返回的字段。运行包缺失时，仍可使用当前 Issue、Git 和项目证据接班。关闭本入口时沿用原[单 Issue 路径](../../../workflows/single-issue-trial.md#接手进行中的单票)。
+退出 0 表示收到 `ok`、`choose` 或 `not_found`；退出 3 表示 `incomplete`，检查 omissions 或补读原因；退出 2 表示 `history_not_loaded` 或输入 `error`。查看 JSON 状态及本次实际返回的字段。运行包缺失时，仍可使用当前 Issue、Git 和项目证据接班。关闭本入口时沿用已固定 AIWB 源版本中的 `workflows/single-issue-trial.md#接手进行中的单票`。

@@ -14,7 +14,7 @@ MemoryNexus 的 `daily.py`、CLI、私有 binding 和 ledger 仍由其原安装 
 
 ## 安装与升级
 
-按 [AIWB 安装约定](../../README.md#installation-policy) 选择固定版本和客户端范围。
+按已固定的 AIWB 源版本中 `skills/README.md#installation-policy` 选择版本和客户端范围。
 一般项目按项目启用；若 owner 明确要求在任意新 Codex 聊天按名称接续，可仅将本入口作为个人全局例外安装到 `~/.codex/skills/memorynexus-task-entry/`。
 此例外不改变其他 Skill 的项目激活默认值。
 Traex 按所选项目启用完整资源，例如 `<项目>/.trae/skills/memorynexus-task-entry/`，并用其原生 `skills/list` 与实际新会话分别验证。新写入需 owner 提供 `client:"traex"` 的独立私有 binding；它可指向同一已核验任务及 pinned 运行包，不能改写已有 Codex binding、运行包身份或个人默认索引来冒充接入。
@@ -26,6 +26,12 @@ Traex 按所选项目启用完整资源，例如 `<项目>/.trae/skills/memoryne
 本页的 AIWB 安装约定是源仓导航，安装后按记录的固定源查阅；日常运行只需要本 Skill、名称目录和既有 MemoryNexus 绑定/运行包。
 升级前比较目标的已登记摘要；无归属或有用户编辑时停止。备份原文件与清单，验证新资源完整后切换，保留备份用于恢复。
 不复制个人目录进 Git，不修改 binding 或自动替换仍有 pending 请求的运行包。
+
+## 显式绑定
+
+直接使用已验证的原生安装包及当前明确选择的任务。先核对上游完整安装清单。可从本 Skill 的 `scripts/binding_runtime.py` 调用 `bound_entry({"task_id": task_id, "binding": absolute_binding}, pin=package_sha256)`。任务 UUID 和完整包摘要分别取自已选项目任务与可信安装记录，不从待核绑定反推。按返回路径读取上游 `SKILL.md`、同版 `PROTOCOL.md` 和 `references/daily-interface.md` 后遵循原协议。缺绑定、资源或核验失败时停止，不切换身份、创建任务或回退同名副本。读取路径不授予写权。
+
+若本轮还要接续已有项目检查点，按[用显式绑定继续项目任务](resume.md#用显式绑定继续项目任务)执行只读恢复。
 
 ## 理解 Lens 资源
 

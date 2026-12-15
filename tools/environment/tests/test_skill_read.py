@@ -36,6 +36,228 @@ def parcel():
     return packages, routes
 
 
+class Entry(unittest.TestCase):
+    scope = dict(repository="example/garden", task_id="lilac", target="proposal", contract="v1")
+
+    def request(self, name, intent, **options):
+        raw = f"---\nname: {name}\ndescription: Synthetic entry\n---\n# Original\n".encode()
+        packages = {name: {"SKILL.md": raw}}
+        return load_stage(name=name, intent=intent, operations=[intent], packages=packages,
+                          pin=package_digest(packages), **options)
+
+    def test_draft_does_not_load_a_publisher(self):
+        for name in ("to-spec", "to-tickets"):
+            result = self.request(name, "draft")
+            self.assertEqual(result["required"], [])
+            self.assertIsNone(result["owner"])
+            self.assertEqual(result["documents"], {})
+
+    def test_lightweight_and_exclusive_owners(self):
+        for intent in ("read", "fix", "draft", "continue", "files"):
+            for name in ("deliver-spec", "implement", "memorynexus-task-entry"):
+                result = self.request(name, intent, manual=True)
+                self.assertEqual((result["mode"], result["required"]), ("direct", []))
+        for name in ("implement-spec", "implement-batch", "implement", "to-spec", "to-tickets"):
+            result = self.request(name, "delivery", manual=True)
+            self.assertEqual((result["mode"], result["documents"]), ("blocked", {}))
+        for intent in ("unknown", "", None, ["delivery", "standalone-implement"]):
+            self.assertEqual(self.request("implement", intent)["mode"], "blocked")
+
+    def test_named_memory_and_existing_binding_are_separate(self):
+        named, native = "memorynexus-task-entry", "memorynexus-task-memory"
+        self.assertEqual(self.request(native, "named-memory")["mode"], "blocked")
+        self.assertEqual(self.request(named, "bound-memory")["mode"], "blocked")
+        # A freestanding namesake cannot stand in for the verified native installation.
+        result = self.request(native, "bound-memory", manual=True)
+        self.assertEqual((result["mode"], result["reason"], result["required"]),
+                         ("blocked", "use_native_binding", []))
+        for name in (named, native):
+            self.assertEqual(self.request(name, "continue")["mode"], "direct")
+            self.assertEqual(self.request(name, "files")["required"], [])
+
+    def test_named_memory_package_reaches_read_only_selection(self):
+        name = "memorynexus-task-entry"
+        root = HERE.parents[2] / "skills" / name
+        files = {"SKILL.md": (root / "SKILL.md").read_bytes()}
+        for pattern in ("scripts/*.py", "references/*.md", "references/*.json"):
+            files.update({path.relative_to(root).as_posix(): path.read_bytes() for path in root.glob(pattern)})
+        packages = {name: files}
+        result = load_stage(name=name, operations=["lookup"], intent="named-memory",
+                            packages=packages, pin=package_digest(packages))
+        self.assertEqual(result["required"], [name + "/SKILL.md"], result["reason"])
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            index = home / "index.json"
+            tasks = [dict(name="Garden", description="Fixture", aliases=[],
+                          task_id=f"ded45041-3186-45f3-9a25-50982c30c81{i}",
+                          binding=str(home / f"absent-{i}.json")) for i in (1, 2)]
+            index.write_text(json.dumps(dict(schema_version=1, tasks=tasks)))
+            index.chmod(0o600)
+            before = index.read_bytes()
+            output = subprocess.check_output(
+                [sys.executable, "-IB", str(root / "scripts/lookup.py"),
+                 "--index", str(index), "--name", "Garden"], env={"HOME": directory, "PATH": os.environ["PATH"]})
+            self.assertEqual(json.loads(output)["status"], "choose")
+            self.assertEqual(index.read_bytes(), before)
+            self.assertEqual(list(home.iterdir()), [index])
+
+    def test_ticket_destination_and_label_are_independent(self):
+        def tickets(actions, **options):
+            return self.request("to-tickets", "publish-tickets", scope=self.scope,
+                                grant=dict(scope=self.scope, actions=actions), **options)
+
+        self.assertEqual(tickets(["publish-tickets"])["reason"], "verify_authority")
+        for mode, action, wrong in (("no-label", "publish-tickets", "write-tickets"),
+                                    ("local", "write-tickets", "publish-tickets")):
+            result = tickets([action], ticket_mode=mode)
+            self.assertEqual((result["ticket_mode"], result["required"]), (mode, ["to-tickets/SKILL.md"]))
+            for missing in ([], [wrong], ["label"], None):
+                self.assertEqual(tickets(missing, ticket_mode=mode)["mode"], "blocked")
+        for invalid in ("", None, "other"):
+            self.assertEqual(tickets(["publish-tickets", "label"], ticket_mode=invalid)["mode"], "blocked")
+        spec = self.request("to-spec", "publish-spec", scope=self.scope, ticket_mode="no-label",
+                            grant=dict(scope=self.scope, actions=["publish-spec"]))
+        self.assertEqual(spec["mode"], "blocked")
+
+    def test_live_action_checks_precede_even_full_selection(self):
+        for intent, name, actions in (("publish-spec", "to-spec", ["publish-spec", "label"]),
+                                      ("publish-tickets", "to-tickets", ["publish-tickets", "label"]),
+                                      ("standalone-implement", "implement", ["commit"])):
+            def read(grant):
+                return self.request(name, intent, scope=self.scope, grant=grant, manual=True)
+
+            grant = dict(scope=self.scope, actions=actions)
+            self.assertEqual(read(grant)["required"], [name + "/SKILL.md"])
+            for stale in (None, dict(grant, paused=True), dict(grant, actions=actions[:-1]),
+                          dict(grant, actions=["read", "dispatch", "label"]),
+                          dict(grant, scope=dict(self.scope, task_id="other")),
+                          dict(grant, scope=dict(self.scope, contract="v2"))):
+                result = read(stale)
+                self.assertEqual((result["reason"], result["required"]), ("verify_authority", []))
+            self.assertIsNone(self.request(name, "draft", scope=self.scope, grant=grant)["owner"])
+
+
+class ProjectPolicy(unittest.TestCase):
+    def read(self, intent, name, *deps, actions=(), capabilities=(), change=None, **options):
+        packages = {n: {"SKILL.md": f"---\nname: {n}\ndescription: Original\n---\n{n}\n".encode()}
+                    for n in (name, *deps)}
+        policy = dict(sources={n: [package_digest({n: files})] for n, files in packages.items()},
+                      capabilities=list(capabilities))
+        if change:
+            change(packages, policy)
+        return load_stage(intent=intent, name=name, packages=packages, pin=package_digest(packages),
+                          operations=options.pop("operations", [intent]), policy=policy,
+                          scope=Entry.scope, grant=dict(scope=Entry.scope, actions=list(actions)), **options)
+
+    def test_original_and_enhanced_share_a_single_interview(self):
+        caps = ["fresh-context"]
+        plain = self.read("clarify", "grilling", capabilities=caps)
+        self.assertEqual(plain["required"], ["grilling/SKILL.md"])
+        for manual in (True, False):
+            enhanced = self.read("steelman", "steelman-grill", "grilling",
+                                 capabilities=caps, manual=manual)
+            self.assertEqual(enhanced["owner"], "steelman-grill")
+            self.assertEqual(enhanced["required"], ["steelman-grill/SKILL.md", "grilling/SKILL.md"])
+            self.assertEqual(enhanced["required_bytes"], sum(len(s.encode()) for s in enhanced["documents"].values()))
+            for deps in [(), ("grilling", "implement"), ("grilling", "domain-modeling")]:
+                self.assertEqual(self.read("steelman", "steelman-grill", *deps,
+                                           capabilities=caps, manual=manual)["documents"], {})
+        self.assertEqual(self.read("clarify", "grilling")["reason"], "missing_capability")
+        self.assertEqual(self.read("clarify", "grilling", operations=["clarify", "publish-spec"],
+                                   capabilities=caps)["mode"], "blocked")
+
+    def test_conflict_stale_or_false_dependency_never_uses_a_namesake(self):
+        def impostor(packages, policy):
+            packages["grilling"]["SKILL.md"] = packages["steelman-grill"]["SKILL.md"]
+            policy["sources"]["grilling"] = [package_digest({"grilling": packages["grilling"]})]
+
+        for change in (lambda p, c: c["sources"].pop("grilling"),
+                       lambda p, c: c["sources"]["grilling"].append("other"),
+                       lambda p, c: p["grilling"].update({"extra": b"changed"}), impostor):
+            result = self.read("steelman", "steelman-grill", "grilling", capabilities=["fresh-context"],
+                               manual=True, change=change)
+            self.assertEqual((result["mode"], result["documents"]), ("blocked", {}))
+
+    def test_compatibility_alias_delegates_once_and_needs_native_support(self):
+        for caps in ([], ["fresh-context"], ["skill-tool"], ["fresh-context", "skill-tool"]):
+            result = self.read("grill-me", "grill-me", "grilling", capabilities=caps, manual=True)
+            self.assertEqual(result["required"], ["grill-me/SKILL.md", "grilling/SKILL.md"]
+                             if len(caps) == 2 else [])
+        self.assertEqual(self.read("clarify", "grill-me", capabilities=["fresh-context"])["mode"], "blocked")
+
+    def test_only_closed_markdown_examples_can_omit_relative_targets(self):
+        for fence in ("```", "~~~~"):
+            example = f"{fence}md\n- [Example](./src/order/GLOSSARY.md)\n"
+            closed = example + fence + "\n"
+            for body, valid in ((closed, True), (example, False), (example + fence[:-1], False),
+                                (example + fence + "oops", False), (closed + "[Required](missing.md)", False),
+                                ("[Required](missing.md)\n" + closed, False),
+                                (closed.replace("md\n", "sh\n"), False)):
+                def change(packages, policy):
+                    files = packages["domain-modeling"]
+                    files["SKILL.md"] += b"[Guide](GUIDE.md)\n"
+                    files["GUIDE.md"] = body.encode()
+                    policy["sources"]["domain-modeling"] = [package_digest(packages)]
+                for manual in (True, False):
+                    result = self.read("domain", "domain-modeling", actions=["write-domain"],
+                                       change=change, manual=manual)
+                    self.assertEqual(result["mode"], "full" if valid else "blocked", body)
+                    if valid:
+                        self.assertEqual(result["documents"]["domain-modeling/GUIDE.md"], body)
+
+    def test_delivery_policy_rejects_unrelated_entries(self):
+        self.assertEqual(self.read("delivery", "deliver-spec", "retro")["mode"], "blocked")
+        self.assertEqual(self.read("delivery", "deliver-spec", "handoff-to-dev")["mode"], "blocked")
+        self.assertEqual(self.read("delivery", "deliver-spec", "setup-matt-pocock-skills")["mode"], "blocked")
+
+    def test_project_policy_cannot_imply_upstream_review_or_activation(self):
+        read = Entry().request("grilling", "clarify", manual=True)
+        self.assertEqual(read["mode"], "blocked")
+        for caps in ([], ["skill-tool"], ["parallel-review"], ["skill-tool", "parallel-review"]):
+            result = self.read("standalone-implement", "implement", capabilities=caps, actions=["commit"])
+            self.assertEqual(result["mode"], "full" if len(caps) == 2 else "blocked")
+
+    def test_domain_interview_requires_both_tools_and_the_write_grant(self):
+        for caps in ([], ["fresh-context"], ["skill-tool"], ["fresh-context", "skill-tool"]):
+            for actions in ([], ["write-domain"]):
+                result = self.read("grill-with-docs", "grill-with-docs", "grilling", "domain-modeling",
+                                   actions=actions, capabilities=caps)
+                self.assertEqual(result["mode"], "full" if actions and len(caps) == 2 else "blocked")
+
+    def test_capability_and_effect_are_separate(self):
+        for intent, entry, action, caps in [
+            ("handoff", "handoff-to-dev", "handoff", []),
+            ("launch", "handoff-to-dev", "launch", ["remote-launch"]),
+            ("resume", "handoff-to-dev", "resume", ["remote-resume"]),
+            ("collect", "collect-from-dev", "collect", []),
+            ("domain", "domain-modeling", "write-domain", []),
+        ]:
+            for other in ("setup", "resume", "handoff", "launch", "collect", "write-domain"):
+                result = self.read(intent, entry, actions=[other], capabilities=caps)
+                self.assertEqual(result["mode"], "full" if action == other else "blocked", intent)
+            if caps:
+                self.assertEqual(self.read(intent, entry, actions=[action])["mode"], "blocked")
+        self.assertEqual(self.read("continue", "handoff-to-dev", actions=["resume"])["mode"], "direct")
+
+    def test_independent_roles_and_hard_dependencies(self):
+        for intent, entry, deps, caps in [
+            ("design", "codebase-design", [], []), ("test-design", "test-design", [], []),
+            ("tdd", "tdd", [], []), ("review", "code-review", [], ["parallel-review"]),
+            ("write-agents", "writing-for-agents", [], []),
+            ("write-docs", "writing-docs", ["writing-for-agents"], []),
+            ("report", "self-test-report", ["writing-docs", "writing-for-agents"], []),
+            ("retro", "retro", ["writing-for-agents"], ["skill-tool"]),
+            ("reflect", "reflect-bug", [], []), ("lessons", "review-lessons", [], []),
+            ("setup", "setup-aiwb", ["setup-matt-pocock-skills"], ["verified-baseline"]),
+        ]:
+            args = dict(capabilities=caps, actions=["setup"])
+            result = self.read(intent, entry, *deps, **args)
+            self.assertEqual(result["required"], [n + "/SKILL.md" for n in [entry, *deps]], intent)
+            if deps:
+                self.assertEqual(self.read(intent, entry, **args)["mode"], "blocked")
+            self.assertEqual(self.read(intent, entry, *deps, "implement", **args)["mode"], "blocked")
+
+
 class Selection(unittest.TestCase):
     def setUp(self):
         self.packages, routes = parcel()
@@ -248,6 +470,28 @@ class DeliveryStages(unittest.TestCase):
         args = dict(name="deliver-spec", operations=list(ops), packages=self.packages,
                     pin=self.pin, plan=self.plan)
         return load_stage(**dict(args, **changes))
+
+    def test_initial_read_beats_the_fixed_pre_composition_budget(self):
+        for op, budget in (("preflight", 30115), ("review", 35615)):
+            result = self.stage(op, intent="delivery")
+            self.assertEqual(result["mode"], "selected")
+            self.assertLess(result["required_bytes"], budget)
+
+    def test_delivery_cannot_embed_a_second_driver(self):
+        selected = self.stage("review", intent="delivery")
+        self.assertEqual(selected["mode"], "selected")
+        self.assertEqual(selected["owner"], "deliver-spec")
+        commands = [line for line in self.packages["deliver-spec"]["SKILL.md"].decode().splitlines()
+                    if line.startswith("python3 -B ") and "review_candidate.py" in line]
+        self.assertEqual(len(commands), 1)
+        self.assertIn(commands[0], selected["documents"]["deliver-spec/SKILL.md"])
+        for name in ("implement", "implement-batch", "implement-spec", "to-spec", "to-tickets"):
+            extra = {"SKILL.md": f"---\nname: {name}\ndescription: Other workflow\n---\n".encode()}
+            packages = {**self.packages, name: extra}
+            pin = package_digest(packages)
+            mixed = self.stage("review", intent="delivery", packages=packages, pin=pin,
+                               plan=dict(self.plan, pin=pin))
+            self.assertEqual((mixed["mode"], mixed["required"]), ("blocked", []))
 
     def test_delivery_keeps_confirmation_review_and_report_authority(self):
         entry = "deliver-spec/SKILL.md"

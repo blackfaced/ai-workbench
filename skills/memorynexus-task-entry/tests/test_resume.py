@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -136,6 +137,51 @@ class ResumeTest(unittest.TestCase):
                           row('OLD REPORT: all checks passed', 2, kind='execution')]))
         write_json(self.index, {'schema_version': 1, 'tasks': tasks})
 
+    def test_explicit_binding_keeps_native_package_layout(self):
+        runtime = runpy.run_path(str(SCRIPT.with_name('binding_runtime.py')))
+        parent = self.package / 'integrations/task-memory'
+        entry = parent / 'memorynexus-task-memory/SKILL.md'
+        protocol = parent / 'PROTOCOL.md'
+        interface = entry.parent / 'references/daily-interface.md'
+        interface.parent.mkdir(parents=True)
+        entry.write_text('---\nname: memorynexus-task-memory\ndescription: Existing binding\n---\n'
+                         '[protocol](../PROTOCOL.md) [daily](references/daily-interface.md)')
+        protocol.write_text('Protocol v1')
+        interface.write_text('Use the pinned helper')
+        binding = self.home / 'A.binding.json'
+        task = {'task_id': A, 'binding': str(binding)}
+
+        def repin():
+            inventory = [{'path': p.relative_to(self.package).as_posix(),
+                          'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}
+                         for p in sorted(self.package.rglob('*')) if p.is_file()]
+            raw = json.dumps(inventory, separators=(',', ':'), sort_keys=True).encode()
+            pin = hashlib.sha256(raw).hexdigest()
+            write_json(binding, dict(json.loads(binding.read_bytes()), package_sha256=pin))
+            return pin
+
+        pin = repin()
+        self.index.unlink()  # No name lookup, rebinding or implicit history read.
+        result = runtime['bound_entry'](task, pin=pin)
+        self.assertEqual(result, (entry, protocol, interface))
+        self.assertEqual([p.read_text() for p in result[1:]], ['Protocol v1', 'Use the pinned helper'])
+        self.assertFalse(self.index.exists())
+        self.assertFalse(list(self.home.glob('*.calls')))
+        with self.assertRaisesRegex(runtime['BindingError'], 'binding_task_mismatch'):
+            runtime['bound_entry'](dict(task, task_id=B), pin=pin)
+        protocol.write_text('Different package')
+        with self.assertRaisesRegex(runtime['BindingError'], 'invalid_package_pin'):
+            runtime['bound_entry'](task, pin=pin)
+        repin()  # Even a self-consistent replacement cannot supply its own trusted pin.
+        with self.assertRaisesRegex(runtime['BindingError'], 'invalid_package_pin'):
+            runtime['bound_entry'](task, pin=pin)
+        for missing in (protocol, interface, entry):
+            original = missing.read_bytes()
+            missing.unlink()
+            with self.assertRaisesRegex(runtime['BindingError'], 'missing_native_resource'):
+                runtime['bound_entry'](task, pin=repin())
+            missing.write_bytes(original)
+
     def git(self, path, *args):
         return subprocess.check_output(['git', '-C', str(path), *args], env=self.env,
                                        stderr=subprocess.PIPE, text=True).strip()
@@ -198,7 +244,8 @@ class ResumeTest(unittest.TestCase):
         b = self.invoke(*self.args('B', repo_b, issue_b))
         resumed = self.invoke(*self.args('A', repo_a, issue_a), cwd=repo_b)
         calls = [json.loads(line) for line in self.git_log.read_text().splitlines()]
-        self.assertEqual(len(calls), 15)
+        self.assertEqual(len(calls), 18)
+        self.assertEqual(sum(c['argv'][-3:] == ['ls-files', '-v', '-z'] for c in calls), 3)
         self.assertEqual(private_inputs(), before)
         self.assertTrue(all(not list((self.root / f'state-{label}').iterdir()) for label in ('A', 'B')))
         if os.environ.get('AIWB_REPORT_RESUME_SIZES') == '1':
@@ -206,8 +253,8 @@ class ResumeTest(unittest.TestCase):
                 'case': 'A, B, new process A', 'index_bytes_per_resume': self.index.stat().st_size,
                 'resume_A_binding_bytes': (self.home / 'A.binding.json').stat().st_size,
                 'resume_A_issue_bytes': issue_a.stat().st_size,
-                'resume_A_git_reads': len(calls[-5:]),
-                'resume_A_git_stdout_bytes': sum(item['stdout_bytes'] for item in calls[-5:]),
+                'resume_A_git_reads': len(calls[-6:]),
+                'resume_A_git_stdout_bytes': sum(item['stdout_bytes'] for item in calls[-6:]),
                 'resume_A_daily_reads': self.calls('A')[-1:],
                 'resume_A_rows': len(resumed['history']['context']['result']['entries']),
             }))
@@ -334,6 +381,165 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(result['supplement']['code'], 'record_scope_mismatch')
         self.assertNotIn('Unrequested record body', json.dumps(result))
         self.assertEqual(result['decisions'][0]['text'], 'Current decision A')
+
+    def test_hidden_index_cannot_restore_full_or_brief_pass(self):
+        repo, issue = self.project('A')
+        args = (*self.args('A', repo, issue), '--checks', str(self.checks(repo, issue)))
+        path = repo / 'artifact.txt'
+        for flag in ('assume-unchanged', 'skip-worktree'):
+            self.git(repo, 'update-index', '--' + flag, path.name)
+            path.write_text('B artifact')
+            self.assertEqual(self.git(repo, 'status', '--porcelain'), '')
+            before = (repo / '.git/index').read_bytes()
+            full = self.invoke(*args)
+            self.assertEqual(full['verified'], [])
+            self.assertEqual(full['unresolved'][0]['reason'], 'candidate_unverified')
+            brief = self.invoke(*args, '--brief')
+            self.assertFalse(brief['clean'])
+            self.assertEqual(brief['recovery'], 'verify_candidate')
+            self.assertEqual((repo / '.git/index').read_bytes(), before)
+            path.write_text('A artifact')
+            self.git(repo, 'update-index', '--no-' + flag, path.name)
+        self.assertTrue(self.invoke(*args)['verified'])
+
+    def test_full_repair_cannot_reuse_another_branch_or_task(self):
+        repo, issue = self.project('A')
+        checks = self.checks(repo, issue, status='fail')
+        report = json.loads(checks.read_bytes())
+        args = (*self.args('A', repo, issue), '--checks', str(checks))
+        write_json(checks, dict(report, branch='refs/heads/old'))
+        stale = self.invoke(*args)
+        self.assertEqual(stale['unresolved'][0]['reason'], 'branch_changed')
+        self.assertNotIn('actual-check', json.dumps(stale))
+        report['checks'][0]['task_id'] = B
+        write_json(checks, report)
+        mismatch = self.invoke(*args, code=2)
+        self.assertNotIn('actual-check', json.dumps(mismatch))
+
+    def bound_fixture(self):
+        self.env['PATH'] = os.environ['PATH']  # This matrix needs real Git, not call counting.
+        self.index.unlink()
+        parent = self.package / 'integrations/task-memory'
+        entry = parent / 'memorynexus-task-memory'
+        (entry / 'references').mkdir(parents=True)
+        for path in (parent / 'PROTOCOL.md', entry / 'SKILL.md', entry / 'references/daily-interface.md'):
+            path.write_text('Synthetic protocol fixture')
+        runtime = runpy.run_path(str(SCRIPT.with_name('binding_runtime.py')))
+        pin = runtime['package_digest'](self.package)
+        repo, issue = self.project('A')
+        checks = self.checks(repo, issue, status='fail')
+        report = dict(json.loads(checks.read_bytes()), run_id='run-A', pending_writes=[])
+        write_json(checks, report)
+
+        def select(label, task_id, number):
+            binding = self.home / f'{label}.binding.json'
+            write_json(binding, dict(json.loads(binding.read_bytes()), package_sha256=pin))
+            url = f'https://github.com/example/service-a/issues/{number}'
+            source = write_json(self.home / f'issue-{label}', dict(json.loads(issue.read_bytes()), number=number,
+                                                                   html_url=url, title=f'Goal {label}'))
+            record = write_json(self.home / f'run-{label}', dict(
+                schema_version=1, task_id=task_id, run_id=f'run-{label}',
+                project=dict(repository='example/service-a', issue_url=url,
+                             issue_body_sha256=report['issue_body_sha256']),
+                repositories={'example/service-a': str(repo)}))
+            return ['--binding', str(binding), '--task-id', task_id, '--package-pin', pin,
+                    '--project', str(repo), '--issue', str(source), '--checkpoint', str(record)]
+
+        a, b = select('A', A, 42), select('B', B, 43)
+        a.extend(['--checks', str(checks)])
+        return repo, a, b, checks, report
+
+    def test_bound_checkpoint_restart_uses_only_the_selected_native_reader(self):
+        repo, a, b, checks, report = self.bound_fixture()
+        first = self.invoke(*a, '--brief')
+        other = self.invoke(*b, '--brief')
+        last = self.invoke(*a, '--brief', cwd=repo)
+        self.assertEqual(first, last)
+        self.assertEqual(last['next_step']['action'], 'inspect_failure')
+        self.assertEqual(other['next_step']['action'], 'inspect_run_record')
+        self.assertEqual(last['decisions'][0]['text'], 'Current decision A')
+        self.assertEqual(other['decisions'][0]['text'], 'Current decision B')
+        self.assertNotIn('decision B', json.dumps(last))
+        self.assertEqual([len(self.calls(n)) for n in 'AB'], [2, 1])
+        self.assertFalse(self.index.exists())
+
+        for option, bad in (('--binding', b[1]), ('--package-pin', '0' * 64),
+                            ('--checkpoint', b[-1]), ('--issue', b[9]),
+                            ('--checkpoint', str(self.home / 'missing'))):
+            args = list(a)
+            args[args.index(option) + 1] = bad
+            denied = self.invoke(*args, '--brief', code=2)
+            self.assertNotIn('decision A', json.dumps(denied))
+            self.assertNotIn('decision B', json.dumps(denied))
+            self.assertNotIn('actual-check', json.dumps(denied))
+        self.assertEqual([len(self.calls(n)) for n in 'AB'], [2, 1])
+
+        for state, step in (({}, 'inspect_run_record'),
+                            ({'pending_writes': [{'id': 'op', 'source_ref': 'batch:7'}]}, 'verify_effect'),
+                            ({'pending_writes': [], 'run_id': 'old'}, 'inspect_run_record')):
+            current = {k: v for k, v in report.items() if k != 'pending_writes'}
+            write_json(checks, {**current, **state})
+            result = self.invoke(*a, '--brief')
+            self.assertEqual(result['next_step']['action'], step)
+            self.assertNotIn('grant', result)
+            if state.get('run_id') == 'old':
+                self.assertNotIn('actual-check', json.dumps(result))
+
+    def test_bound_checkpoint_rejects_conflicting_check_and_write_rows(self):
+        repo, a, _, checks, report = self.bound_fixture()
+        branch = self.git(repo, 'rev-parse', '--symbolic-full-name', 'HEAD')
+        identity = dict(run_id=report['run_id'], branch=branch, issue_url=report['issue_url'],
+                        issue_body_sha256=report['issue_body_sha256'], repository='example/service-a')
+        check = dict(report['checks'][0], status='pass', **identity)
+        write = dict(id='op', source_ref='batch:7', **identity)
+        for mode in ([], ['--brief']):
+            write_json(checks, dict(report, checks=[check], pending_writes=[write]))
+            current = self.invoke(*a, *mode)
+            self.assertIn('actual-check', json.dumps(current))
+            self.assertIn('batch:7', json.dumps(current))
+            for field in identity:
+                for key, row_data in (('checks', check), ('pending_writes', write)):
+                    changed = dict(report, checks=[check], pending_writes=[write])
+                    changed[key] = [dict(row_data, **{field: 'other'})]
+                    write_json(checks, changed)
+                    rejected = self.invoke(*a, *mode, code=2)
+                    self.assertEqual(rejected['code'], 'brief_scope_mismatch')
+                    self.assertNotIn('actual-check', json.dumps(rejected))
+                    self.assertNotIn('batch:7', json.dumps(rejected))
+
+    def test_bound_checkpoint_requires_reconciliation_before_repair(self):
+        repo, a, _, checks, report = self.bound_fixture()
+        # Pass the actual full export to the existing local checker. It must recheck
+        # the live branch, task and run before suggesting any repair.
+        checker = SCRIPT.parents[3] / 'tools/delivery-check/delivery_check.py'
+        checkpoint = Path(a[a.index('--checkpoint') + 1])
+        record = dict(json.loads(checkpoint.read_bytes()), checks={}, results=[])
+        resume_file = self.home / 'resume.json'
+
+        def repair(source=record):
+            write_json(checkpoint, source)
+            output = subprocess.check_output([sys.executable, '-B', str(checker), '--record',
+                                              str(checkpoint), '--resume', str(resume_file)], env=self.env)
+            return json.loads(output)['repair']
+
+        write_json(checks, report)
+        write_json(resume_file, self.invoke(*a))
+        self.assertEqual(repair()['failures'][0]['assertion'], ASSERTION)
+        self.assertEqual(repair(dict(record, run_id='other'))['status'], 'pending')
+        self.git(repo, 'checkout', '-qb', 'other')
+        self.assertEqual(repair()['status'], 'pending')
+        for pending in (None, [{'id': 'op', 'source_ref': 'batch:7'}]):
+            write_json(checks, dict(report, pending_writes=pending))
+            write_json(resume_file, self.invoke(*a))
+            self.assertEqual(repair()['status'], 'pending')
+            self.assertNotIn('actual-check', json.dumps(repair()))
+
+        write_json(checks, report)
+        (self.package / 'daily.py').unlink()
+        unavailable = self.invoke(*a, '--brief', code=2)
+        self.assertEqual(unavailable['goal'], 'Goal A')
+        self.assertNotIn('Current decision', json.dumps(unavailable))
+        self.assertNotIn('actual-check', json.dumps(unavailable))
 
     def test_missing_runtime_allows_original_project_handoff(self):
         repo, issue = self.project('A')
@@ -517,7 +723,7 @@ class ResumeTest(unittest.TestCase):
         self.assertNotIn('Current decision B', json.dumps(final))
         self.assertEqual(final['next_step'], dict(action='verify_assertion', target='check-a'))
         self.assertEqual(final['checks'][0]['reason'], 'machine_check_missing')
-        self.assertEqual(len(self.git_log.read_text().splitlines()), 5)
+        self.assertEqual(len(self.git_log.read_text().splitlines()), 6)
         if os.environ.get('AIWB_REPORT_RESUME_SIZES') == '1':
             self.measure_resume(args, issue_a, report)
 

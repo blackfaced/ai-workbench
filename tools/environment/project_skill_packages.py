@@ -111,6 +111,28 @@ def dependency_pin(name, records):
     return pin
 
 
+def _reference_text(text):
+    """Exclude only complete md/markdown examples. Never rewrite the package."""
+    lines = text.splitlines(keepends=True)
+    fence = None
+    for i, line in enumerate(lines):
+        raw = line.rstrip("\r\n")
+        if fence:
+            if re.fullmatch(r" {0,3}" + fence + fence[0] + r"*[ \t]*", raw):
+                if example:
+                    lines[start:i + 1] = ["\n"] * (i + 1 - start)
+                fence = None
+        elif match := re.fullmatch(r" {0,3}(`{3,}|~{3,})(.*)", raw):
+            marker, info = match.groups()
+            if marker[0] == "`" and "`" in info:
+                continue
+            fence, start = marker, i
+            example = info.strip() in ("md", "markdown")
+    if fence and example:
+        raise ValueError("unclosed Markdown example")
+    return "".join(lines)
+
+
 def validate_references(packages):
     files = {f"{name}/{relative}": content
              for name, mapped in packages.items() for relative, content in mapped.items()}
@@ -118,7 +140,7 @@ def validate_references(packages):
         if not path.endswith(".md"):
             continue
         # The mapped documents use inline Markdown links for package resources.
-        for link in re.findall(r"\]\(([^)#\s]+)(?:#[^)]*)?\)", content.decode("utf-8")):
+        for link in re.findall(r"\]\(([^)#\s]+)(?:#[^)]*)?\)", _reference_text(content.decode("utf-8"))):
             if re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:", link):
                 continue
             destination = os.path.normpath(os.path.join(os.path.dirname(path), link))
