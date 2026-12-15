@@ -426,6 +426,30 @@ class ResumeTest(unittest.TestCase):
         self.assertNotIn('actual-check', json.dumps(result))
         self.assertEqual(result['next_step']['action'], 'inspect_run_record')
 
+    def test_trusted_resume_root_and_recovery_actions(self):
+        repo, issue = self.project('A')
+        checks = self.checks(repo, issue)
+        dup = repo / repo.name
+        args = (*self.args('A', dup, issue), '--brief', '--trusted-root', str(repo))
+        brief = self.invoke(*args, '--checks', str(checks))
+        self.assertEqual(brief['checks'][0]['status'], 'pass')
+        failure = self.invoke(*self.args('A', dup, issue), '--brief', code=2)
+        self.assertEqual(failure['next_step']['action'], 'verify_project_root')
+        missing = self.invoke(*self.args('A', repo, self.home / 'missing'), '--brief', code=2)
+        self.assertEqual(missing['next_step']['action'], 'verify_issue_source')
+        broken = self.home / 'broken'
+        broken.write_text('{')
+        invalid = self.invoke(*self.args('A', repo, broken), '--brief', code=2)
+        self.assertEqual(invalid['next_step']['action'], 'verify_issue_source')
+        other, foreign = self.project('B')
+        wrong = self.invoke(*self.args('A', repo, foreign), '--brief', code=2)
+        self.assertEqual(wrong['next_step']['action'], 'verify_repository')
+        self.invoke(*self.args('A', other, issue), '--brief', '--trusted-root', str(repo), code=2)
+        dup.mkdir()
+        self.git(dup, 'init', '-q')
+        self.assertEqual(self.invoke(*args, code=2)['code'], 'project_root_mismatch')
+        self.assertEqual(len(self.calls('A')), 1)
+
     def test_brief_unbound_index_and_unavailable_history(self):
         repo, issue = self.project('A')
         args = (*self.args('A', repo, issue), '--brief', '--checks', str(self.checks(repo, issue)))
@@ -584,6 +608,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         changed = self.invoke(*args)
         self.assertEqual(changed['candidate'], v2)
         self.assertEqual(changed['checks'][0]['reason'], 'candidate_changed')
+        self.assertEqual(changed['recovery'], 'verify_candidate')
         self.assertEqual(changed['checks'][0]['status'], 'pending')
         self.assertNotIn('actual-check', json.dumps(changed))
         current = 'v2' if changed['candidate'] == v2 else 'v1'

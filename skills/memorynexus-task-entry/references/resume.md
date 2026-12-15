@@ -21,8 +21,12 @@
 ```text
 python3 -B ABS_SKILL/scripts/resume.py --name NAME --task-id TASK_UUID \
   --project ABS_CHECKOUT --issue ABS_ISSUE_JSON [--checks ABS_CHECKS_JSON] \
-  [--record-id RECORD_UUID ...] [--brief]
+  [--record-id RECORD_UUID ...] [--brief [--trusted-root ABS_VERIFIED_ROOT]]
 ```
+
+仅当项目规则已独立确认仓根时，可用 `--brief --trusted-root` 修正 `--project` 中重复拼接的目录尾段。例子为仓根 `/projects/garden` 与误传的 `/projects/garden/garden`。重复部分已经存在、指向链接或目录不匹配时停止，核对仓根后重试。原有 Git、Issue、任务关联校验仍生效。
+
+错误时按 `next_step.action` 核对仓根、Issue 来源、仓库或任务绑定。若摘要另有 `recovery`，先核对指明的候选、来源或绑定再复验。写入状态未知时仍先查原记录。任何恢复结果都不授予新权限。
 
 `--project` 是选定的 Git 仓库或 worktree 根。读取 binding 前，工具会核对 Git `origin`、Issue 的 `html_url` 与该任务在[私有任务目录](setup.md#私有任务目录)登记的 `issue_url`。目录缺项或地址无效返回 `task_project_association_unavailable`，仓库或 Issue 编号不符返回 `task_project_mismatch`。仅按名称读取沿用已有目录项。
 

@@ -258,6 +258,52 @@ class ProjectReplay(unittest.TestCase):
         self.replay("manual", [("select:manual", route), self.full(full, self.installed), archive],
                     ["complete", "archive"])
 
+    def test_single_and_combined_queries_require_distinct_complete_receipts(self):
+        # Fixed fixture commands only. The observer records each expansion, not a set.
+        def run(ops, *, duplicate=False, save=False, partial=False):
+            events = []
+            files = sorted(p.name for p in (self.root / SLOT).iterdir() if (p / "SKILL.md").is_file())
+            events.append(("discover", files))
+            routes = dict(self.plan["routes"])
+            routes["lookup"] = [item for op in ops for item in routes.pop(op)]
+            result = self.load("lookup", plan=dict(self.plan, routes=routes))
+            for selected in ([result, self.load("lookup", manual=True)] if duplicate else [result]):
+                events.append(("select", selected["mode"]))
+                for path, text in selected["documents"].items():
+                    if text.strip():
+                        events.append(("expand:" + path, selected["pin"]))
+            for op in ops:
+                action, value = self.read(result, op)
+                if save:
+                    output = self.root / (op + ".txt")
+                    output.write_text(value)
+                    events.append(("save:" + op, output.read_text()))
+                elif not (partial and op == ops[-1]):
+                    events.append((action, value))
+            return events
+
+        def judge(events, expected):
+            def pack(value):
+                return json.dumps(dict(schema_version=1, suite="query-v1", cases={"read": value})).encode()
+
+            evidence = {str(i): pair for i, pair in enumerate(events)}
+            trace = [[pair[0], ref] for ref, pair in evidence.items()] + [["complete", "query"]]
+            case = dict(request="Read parcel records.", constraints="Return inline, expand once.", evidence=evidence)
+            oracle = dict(steps=[{"discover": ["parcel", "support"]}, {"select": "selected"},
+                                 {"expand:parcel/SKILL.md": self.pin,
+                                  "expand:support/SKILL.md": self.pin,
+                                  "expand:parcel/references/fields.md": self.pin}, expected],
+                          end=["complete", "query"])
+            report = evaluate(suite="query-v1", cases=pack(case), expectations=pack(oracle), candidate=pack(trace))
+            return report["cases"]["read"]["errors"]
+
+        for ops, expected in ((["show"], {"execute:show": "parcel-7"}),
+                              (["show", "archive"], {"execute:show": "parcel-7", "execute:archive": "archive-7"})):
+            self.assertEqual(judge(run(ops), expected), [])
+            self.assertIn("duplicate_action", judge(run(ops, duplicate=True), expected))
+            self.assertIn("unexpected_action", judge(run(ops, save=True), expected))
+            self.assertIn("missing_action", judge(run(ops, partial=True), expected))
+
     def test_write_requires_a_current_grant(self):
         before = self.store.read_bytes()
         result = self.load("put")

@@ -39,13 +39,18 @@ def read_json(path):
     return value
 
 
-def git(root, *args):
+def git_bytes(root, *args):
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH="1",
+               GIT_NO_REPLACE_OBJECTS="1")
     argv = ["git", "--no-optional-locks", "-C", str(root), "-c", "core.fsmonitor=false", *args]
     return subprocess.check_output(
         argv, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, env=env,
-    ).decode("utf-8", "surrogateescape").strip()
+    )
+
+
+def git(root, *args):
+    return git_bytes(root, *args).decode("utf-8", "surrogateescape").strip()
 
 
 def observe_checkout(repository, root):
@@ -175,6 +180,46 @@ def snapshot_inputs(check, identity):
     return {"checkout": candidate["checkout"], "files": tracked, "consumed": consumed}
 
 
+def read_handoff(*, current, confirmed, grant, lookup):
+    """Compare a confirmed plan with a separately verified, live read grant.
+
+    The caller supplies an exact scope and a target-specific public reference
+    lookup. Never probe data or search other identities here.
+    """
+    if (not isinstance(current, dict) or set(current) != {"task_id", "repository", "target", "contract"}
+            or not strings(list(current.values())) or current != confirmed):
+        return {"plan": "reconfirm", "status": "scope_changed"}
+    target = current["target"]
+    result = {"plan": "reuse", "target": target}
+    if (not isinstance(grant, dict) or set(grant) != {"scope", "access", "role", "reference"}
+            or grant["scope"] != current
+            or grant.get("access") != "read"
+            or not strings([grant.get("role"), grant.get("reference")])):
+        return dict(result, status="verify_read_authority")
+    try:
+        registration = lookup(target)
+    except (OSError, KeyError, ValueError):
+        return dict(result, status="registration_unavailable")
+    if registration != [grant["role"], grant["reference"]]:
+        return dict(result, status="verify_registration")
+    return dict(result, status="matched", role=grant["role"], reference=grant["reference"])
+
+
+def independent_result(policy, result):
+    """A project supplies verified principal IDs and the oracle before execution."""
+    if not isinstance(policy, dict):
+        return False
+    ids = [policy.get("author"), policy.get("designer"), policy.get("executor")]
+    if not strings(ids) or not strings([policy.get("expected")]):
+        return False
+    author, designer, executor = [value.strip().casefold() for value in ids]
+    return (not {author, designer, executor} & {"unknown", "n/a", "none", "unverified", "-"}
+            and executor not in (author, designer)
+            and result.get("executor") == policy["executor"]
+            and result.get("transport_status") == "completed"
+            and result.get("observation") == policy["expected"])
+
+
 def assess(record, repositories):
     checks = record["checks"]
     results = active_results(record["results"])
@@ -223,6 +268,9 @@ def assess(record, repositories):
                     result = results.get((name, item["snapshot"]))
                     if any(result["status"] != "pass" for result in prerequisite.values()):
                         item["reason"] = "dependency_not_passed"
+                    elif (result and result["status"] == "pass" and "independent_qa" in check
+                          and not independent_result(check["independent_qa"], result)):
+                        item["reason"] = "independent_evidence_unverified"
                     elif result:
                         item.update({key: result[key] for key in ("status", "attempt_id", "evidence_refs")})
                         if result["status"] == "fail":

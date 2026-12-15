@@ -1071,8 +1071,9 @@ def case_self_test_report_v2_contract():
     check("外部执行器区分 transport 与测试状态",
           all(term in report for term in
               ("source_type", "transport_status", "transport_status=completed", "≠ `PASS`")))
+    # Keep the distributed rule aligned with the independent result checks below.
     check("QA 助手设计执行不冒充独立 QA",
-          "QA 助手" in report and "独立 QA" in report)
+          report.count("同一 QA 助手兼设计与执行 ≠ 独立 QA") == 1)
     check("归一化字段保留原始状态、判据、证据和审查者",
           all(term in report for term in
               ("Case ID", "Design Revision", "Attempt", "Candidate Identity", "Raw Status",
@@ -1516,9 +1517,19 @@ def _run_subsuite_cmd(home_dir, cmd, cwd=None, extra_env=None):
 
 
 def _subsuite_specs():
+    delivery_dir = os.path.normpath(os.path.join(ENV_DIR, "..", "delivery-check"))
     claude_dir = os.path.normpath(os.path.join(ENV_DIR, "..", "claude-confirm"))
     dispatch_dir = os.path.normpath(os.path.join(ENV_DIR, "..", "cc-dispatch"))
     return [
+        {
+            "slug": "delivery-check",
+            "log": "delivery-check.log",
+            "label": "Candidate-bound delivery and independent QA",
+            "dir": delivery_dir,
+            "script": os.path.join(delivery_dir, "test_delivery_check.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
         {
             "slug": "behavior-replay",
             "log": "behavior-replay.log",
