@@ -87,11 +87,46 @@ Pass `intent` from the current user request separately from the suggested packag
 | `delivery` | `deliver-spec` alone. Check the plan, then recheck authority before each dispatch, commit or publication. |
 | `publish-spec` | `to-spec` requires `publish-spec` and `label`. |
 | `publish-tickets` | `to-tickets` defaults to `ticket_mode="tracker"` with `publish-tickets` and `label`. Explicit `"no-label"` requires only `publish-tickets`. A local file tracker uses `"local"` and `write-tickets` only. Carry the returned mode into the original invocation, explicitly suppress labels or use local files as selected. |
-| `standalone-implement` | Only for explicit independent `implement` with `commit` authority. |
+| `standalone-implement` | Only for explicit independent `implement` with `commit` authority. With project policy, verify `skill-tool` and `parallel-review` for its upstream review step. |
 | `named-memory` | Load `memorynexus-task-entry` for name lookup. Never create a binding or infer write authority from history. |
 | `bound-memory` | Skip the generic loader and [open the verified native entry](memorynexus-task-entry/references/setup.md#显式绑定). A Skill subtree passed to `load_stage` returns `blocked / use_native_binding`. |
 
 For the publishing and standalone implementation rows, supply `scope` with exactly `repository`, `task_id`, `target` and `contract` (nonempty strings identifying the current destination, operation and revision). Pass a separately verified live `grant={"scope": approved_scope, "actions": approved_actions}` with a list of action names. Include the destination and authorized effects in the contract. Missing authority, ambiguous intent or competing workflow packages return `blocked`. Resolve the reported gap before loading. Manual full text cannot override this check. Recheck before acting, including any ticket relationships. See [plan reuse and independent read authority](../tools/delivery-check/README.md#recheck-a-read-handoff).
+
+### Optional project combinations
+
+Use one row for one explicit request. Pass the original owner name, `operations=[intent]`, no section plan and the complete mapped packages for exactly that row. The new intents require a project `policy`. Existing callers can omit it. Manual mode keeps the originals and their required entries together. Load each path in `required` once, follow relevant local references and keep one conversation for the decisions. Reuse the [confirmed scope](../tools/delivery-check/README.md#recheck-a-read-handoff) and ask only about changed or unresolved choices.
+
+| Intent | Owner | Other entries to read | Current evidence or grant |
+|---|---|---|---|
+| `clarify` | `grilling` | — | `fresh-context` for fact finding |
+| `grill-me` | `grill-me` | `grilling` | Explicit compatibility alias. Requires `skill-tool` and `fresh-context`. |
+| `steelman` | `steelman-grill` | `grilling` | `fresh-context`. Add alternatives in the same interview. |
+| `grill-with-docs` | `grill-with-docs` | `grilling`, `domain-modeling` | `skill-tool`, `fresh-context`, grant `write-domain` |
+| `design` / `domain` | `codebase-design` / `domain-modeling` respectively | — | Design vocabulary is read-only. Domain updates require `write-domain`. |
+| `test-design` / `tdd` / `review` | `test-design` / `tdd` / `code-review` respectively | — | Original review requires `parallel-review`. Keep review separate from execution. |
+| `write-agents` / `write-docs` | `writing-for-agents` / `writing-docs` respectively | Human writing reads `writing-for-agents` for style only | For proposals use the project format. Request design vocabulary only if needed. |
+| `report` | `self-test-report` | `writing-docs`, `writing-for-agents` | Summarize existing results. No execution or acceptance. |
+| `retro` | `retro` | `writing-for-agents` | `skill-tool` for session retrospective |
+| `reflect` / `lessons` | `reflect-bug` / `review-lessons` respectively | — | Analyze one escape or maintain the lesson index. |
+| `setup` | `setup-aiwb` | passive `setup-matt-pocock-skills` | Grant `setup` and `verified-baseline` from the [project verifier](setup-aiwb/references/matt-project-baseline.md). Read the passive entry by path. |
+| `handoff` / `launch` / `resume` | `handoff-to-dev` | — | Each requires its own same-named grant. Starting or resuming a verified handoff also needs `remote-launch` or `remote-resume` respectively. |
+| `collect` | `collect-from-dev` | — | Grant `collect`. Consult the [handoff record](handoff-to-dev/references/handoff.md) when needed. Recheck integration separately. |
+
+Use `draft` for a plan or ticket breakdown without publication. Use the publishing rows above only for the requested destination and effects. Keep the original named Skills available independently. Choosing an entry never grants project writes, delegation, remote access or invocation of a helper.
+
+```python
+# Verified by the caller for this checkout and client. Example assumes fresh contexts are supported.
+policy = {"sources": observed_sources, "capabilities": ["fresh-context"]}
+result = load_stage(intent="steelman", name="steelman-grill", operations=["steelman"],
+                    packages=packages, pin=trusted_pair_digest, policy=policy)
+```
+
+Supply the trusted combined pin independently of discovery. For each selected name, `observed_sources[name]` lists one `package_digest({name: files})` **per observed match**. Verify the expected project path, package contents and activation first. Keep duplicates even for identical bytes. For a passive entry use the verified project mapping. Unavailable discovery, an unexpected path or an unresolved conflict stops that selection. Never assume a project copy wins. A picker or `skills/list` entry cannot establish support for native Skill calls, parallel review, isolated contexts or remote execution.
+
+On `blocked`, surface the missing capability, source or grant. Continue independent work. For example, prepare an authorized handoff without launch, or offer direct clarification without claiming the upstream interview ran. Do not silently switch owners, start a second interview or infer a grant from `continue`. For an explicit original read, keep the same checks. Only closed `md` and `markdown` example fences exclude illustrative links from file resolution. Verify real resources against the fixed source.
+
+For offline comparison, run `python3 -IB tools/environment/tests/compare_project_entries.py "$matt_checkout"` from the trusted candidate with the pinned Matt Git objects available locally. Run that same script by absolute path with `--original` from the trusted earlier checkout to measure separate original reads. It measures initial local JSON requests. Run `compare_skill_stage.py` for the execution probes. Neither measures client billing or user effort.
 
 ## Index
 

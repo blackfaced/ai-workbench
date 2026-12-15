@@ -161,6 +161,58 @@ def load_skill(*, name, operation, packages, pin, plan=None, manual=False):
 _TEXT_ONLY = object()
 
 
+# Explicit choices only. Each row is (owner, required entries, effects, client evidence).
+# An entry supplies text, never another driver, approval or execution receipt.
+_COMPOSITIONS = {
+    "clarify": ("grilling", (), (), ("fresh-context",)),
+    "grill-me": ("grill-me", ("grilling",), (), ("fresh-context", "skill-tool")),
+    "steelman": ("steelman-grill", ("grilling",), (), ("fresh-context",)),
+    "grill-with-docs": ("grill-with-docs", ("grilling", "domain-modeling"),
+                        ("write-domain",), ("fresh-context", "skill-tool")),
+    "design": ("codebase-design", (), (), ()),
+    "domain": ("domain-modeling", (), ("write-domain",), ()),
+    "test-design": ("test-design", (), (), ()),
+    "tdd": ("tdd", (), (), ()),
+    "review": ("code-review", (), (), ("parallel-review",)),
+    "write-agents": ("writing-for-agents", (), (), ()),
+    "write-docs": ("writing-docs", ("writing-for-agents",), (), ()),
+    "report": ("self-test-report", ("writing-docs", "writing-for-agents"), (), ()),
+    "retro": ("retro", ("writing-for-agents",), (), ("skill-tool",)),
+    "reflect": ("reflect-bug", (), (), ()),
+    "lessons": ("review-lessons", (), (), ()),
+    "setup": ("setup-aiwb", ("setup-matt-pocock-skills",), ("setup",), ("verified-baseline",)),
+    "handoff": ("handoff-to-dev", (), ("handoff",), ()),
+    "launch": ("handoff-to-dev", (), ("launch",), ("remote-launch",)),
+    "resume": ("handoff-to-dev", (), ("resume",), ("remote-resume",)),
+    "collect": ("collect-from-dev", (), ("collect",), ()),
+}
+
+
+def _policy_gap(policy, packages, capabilities):
+    """The client reports all matches, including conflicts, after project discovery."""
+    if (not isinstance(policy, dict) or set(policy) != {"sources", "capabilities"}
+            or not isinstance(policy["sources"], dict) or not isinstance(packages, dict)
+            or not isinstance(policy["capabilities"], list)
+            or not all(isinstance(item, str) for item in policy["capabilities"])):
+        return "invalid_policy"
+    if not set(capabilities).issubset(policy["capabilities"]):
+        return "missing_capability"
+    try:
+        for name, files in packages.items():
+            if policy["sources"].get(name) != [package_digest({name: files})]:
+                return "source_conflict"
+            _verify_entry(name, files["SKILL.md"].decode())
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return "unverified_source"
+    return None
+
+
+def _verify_entry(name, text):
+    meta, error = parse_frontmatter_text(text)
+    if error or meta.get("name", "").strip("'\"") != name or not meta.get("description"):
+        raise ValueError("invalid skill")
+
+
 def _entry_gap(intent, name, packages, scope, grant, ticket_mode):
     """Use the client's explicit intent and separately verified current authority."""
     entries = {
@@ -171,11 +223,23 @@ def _entry_gap(intent, name, packages, scope, grant, ticket_mode):
         "named-memory": ("memorynexus-task-entry", ()),
         "bound-memory": ("memorynexus-task-memory", ()),
     }
-    if not isinstance(intent, str) or intent not in entries:
+    if not isinstance(intent, str):
         return "unknown_intent"
-    owner, needed = entries[intent]
-    drivers = {"implement-spec", "implement-batch"} | {n for n, _ in entries.values()}
-    if name != owner or (isinstance(packages, dict) and (drivers - {owner}).intersection(packages)):
+    if intent in _COMPOSITIONS:
+        owner, deps, needed, _ = _COMPOSITIONS[intent]
+        if not isinstance(packages, dict) or set(packages) != {owner, *deps}:
+            return "package_mismatch"
+    elif intent in entries:
+        owner, needed = entries[intent]
+        drivers = {"implement-spec", "implement-batch"} | {n for n, _ in entries.values()}
+        drivers.update(n for driver, deps, _, _ in _COMPOSITIONS.values() for n in (driver, *deps))
+        if intent == "delivery":
+            drivers.difference_update({"test-design", "self-test-report", "writing-docs"})
+        if isinstance(packages, dict) and (drivers - {owner}).intersection(packages):
+            return "owner_conflict"
+    else:
+        return "unknown_intent"
+    if name != owner:
         return "owner_conflict"
     if intent == "bound-memory":
         # Its protocol is a sibling in the verified native installation.
@@ -197,11 +261,21 @@ def _entry_gap(intent, name, packages, scope, grant, ticket_mode):
 
 
 def load_stage(*, name, operations, packages, pin, plan=None, manual=False,
-               intent=_TEXT_ONLY, scope=None, grant=None, ticket_mode="tracker"):
+               intent=_TEXT_ONLY, scope=None, grant=None, ticket_mode="tracker", policy=None):
     """One owner per call. Omit intent for the original text-only loader."""
-    if intent is not _TEXT_ONLY or scope is not None or grant is not None or ticket_mode != "tracker":
+    deps = capabilities = ()
+    if (intent is not _TEXT_ONLY or scope is not None or grant is not None
+            or ticket_mode != "tracker" or policy is not None):
         direct = intent in ("read", "fix", "draft", "continue", "files")
         reason = intent if direct else _entry_gap(intent, name, packages, scope, grant, ticket_mode)
+        if not reason and intent in _COMPOSITIONS:
+            _, deps, _, capabilities = _COMPOSITIONS[intent]
+            if operations != [intent] or plan is not None:
+                reason = "invalid_operation"
+        if not reason and (policy is not None or intent in _COMPOSITIONS):
+            if intent == "standalone-implement":
+                capabilities = ("skill-tool", "parallel-review")
+            reason = _policy_gap(policy, packages, capabilities)
         if reason:
             return dict(mode="direct" if direct else "blocked", reason=reason,
                         owner=None, operations=[], documents={}, required=[], required_bytes=0)
@@ -209,7 +283,7 @@ def load_stage(*, name, operations, packages, pin, plan=None, manual=False,
     if intent == "publish-tickets" and result["documents"]:
         result["ticket_mode"] = ticket_mode
     entry = name + "/SKILL.md" if result["documents"] else None
-    required = [entry] if entry else []
+    required = [entry, *(dep + "/SKILL.md" for dep in deps)] if entry else []
     if result["mode"] == "selected":
         refs = plan.get("on_demand", {})
         chosen = set(operations)
@@ -228,9 +302,7 @@ def _load(name, operations, packages, pin, plan, manual, *, stage):
         documents = {f"{pkg}/{path}": data.decode("utf-8")
                      for pkg, files in packages.items() for path, data in files.items()
                      if path.endswith(".md")}
-        meta, error = parse_frontmatter_text(documents[package_name(name) + "/SKILL.md"])
-        if error or meta.get("name", "").strip("'\"") != name or not meta.get("description"):
-            raise ValueError("invalid skill")
+        _verify_entry(name, documents[package_name(name) + "/SKILL.md"])
     except (ValueError, KeyError, TypeError, AttributeError):
         return {"mode": "blocked", "reason": "unverified_source", "documents": {}}
 
