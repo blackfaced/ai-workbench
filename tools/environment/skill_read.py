@@ -1,6 +1,7 @@
 """Choose Markdown for an explicit operation in a caller-verified package set."""
 import hashlib
 import json
+import posixpath
 import re
 
 from env import parse_frontmatter_text
@@ -23,7 +24,7 @@ def package_digest(packages):
     return hashlib.sha256(raw).hexdigest()
 
 
-def sections(body):
+def sections(body, *, include_subheadings=False):
     """Split at level 1/2 ATX headings outside frontmatter and fenced examples."""
     header, fence = True, ""
     title, lines = "", []
@@ -37,7 +38,8 @@ def sections(body):
                 fence = ""
         elif match := re.match(r" {0,3}(`{3,}|~{3,})", raw):
             fence = match[1]
-        elif re.match(r" {0,3}#{1,2}[ \t]", raw):
+        elif re.match(r" {0,3}#{1,2}[ \t]", raw) or (
+                include_subheadings and re.match(r" {0,3}###[ \t]", raw)):
             yield title, lines
             title, lines = raw.strip(), []
         lines.append(line)
@@ -46,7 +48,7 @@ def sections(body):
     yield title, lines
 
 
-def catalog_lines(lines, optional, keep):
+def catalog_lines(lines, optional, keep, *, groups=()):
     selected = [lines[0]]
     found = set()
     for line in lines[1:]:
@@ -60,29 +62,46 @@ def catalog_lines(lines, optional, keep):
         found.add(links[0])
         if links[0] in keep:
             selected.append(line)
-    if not found & keep:
+    if not found & keep or any(found.isdisjoint(items) for items in groups):
         raise ValueError("catalog entry missing")
     return selected
 
 
-def select(packages, documents, name, plan, operation):
+def select(packages, documents, name, plan, operation, *, stage=False):
+    operations = operation if stage else [operation]
     routes, catalog = plan["routes"], plan.get("catalog")
-    if not isinstance(routes, dict) or set(plan) - {"pin", "routes", "catalog"}:
+    allowed = {"pin", "routes", "catalog"}
+    if stage:
+        allowed.update({"owner", "on_demand"})
+    if not isinstance(routes, dict) or set(plan) - allowed or plan.get("owner", name) != name:
         raise ValueError("invalid plan")
-    if operation not in routes:
+    if not isinstance(operations, list) or not operations or any(op not in routes for op in operations):
         return documents, "unknown_operation"
     entry = name + "/SKILL.md"
     optional = set()
     for key, items in routes.items():
         if not isinstance(key, str) or not key.strip() or not isinstance(items, list) or not items:
             raise ValueError("invalid route")
+        if len(set(items)) != len(items):
+            raise ValueError("duplicate route item")
         for item in items:
-            if not isinstance(item, str) or item in optional or item == catalog or item == "SKILL.md":
+            if not isinstance(item, str) or item == catalog or item == "SKILL.md":
+                raise ValueError("invalid route item")
+            if item in optional and (not stage or item.startswith("## ")):
                 raise ValueError("conflicting route")
             if not item.startswith("## ") and name + "/" + item not in documents:
                 raise ValueError("missing file")
             optional.add(item)
-    keep = set(routes[operation])
+    groups = [routes[op] for op in dict.fromkeys(operations)]
+    keep = {item for items in groups for item in items}
+    references = plan.get("on_demand", {})
+    if not isinstance(references, dict):
+        raise ValueError("invalid references")
+    routed = {name + "/" + item for item in optional}
+    for path, needs in references.items():
+        if (path not in documents or path == entry or path in routed
+                or not isinstance(needs, list) or any(op not in routes for op in needs)):
+            raise ValueError("invalid reference")
     selected = dict(documents)
     resources = dict(packages[name])
     for item in optional - keep:
@@ -101,7 +120,7 @@ def select(packages, documents, name, plan, operation):
                 raise ValueError("duplicate heading")
             seen.add(title)
             if title == catalog:
-                block = catalog_lines(block, optional, keep)
+                block = catalog_lines(block, optional, keep, groups=groups)
             elif title not in keep:
                 continue
         lines.extend(block)
@@ -110,11 +129,24 @@ def select(packages, documents, name, plan, operation):
     selected[entry] = "".join(lines)
     # The package checker resolves inline file links, not label definitions or
     # heading anchors. Keep the originals when trimming could break either.
-    if any(re.search(r"(?m)^ {0,3}\[[^\]\n]+\]:", text) for text in documents.values()):
-        raise ValueError("reference-style links")
-    if headings - keep and any(re.search(r"\]\((?:[^)\s]*SKILL\.md)?#", text)
-                               for text in selected.values()):
-        raise ValueError("unresolved section reference")
+    for path, text in documents.items():
+        for target in re.findall(r"(?m)^ {0,3}\[[^\]\n]+\]:[ \t]*(.*)$", text):
+            # External definitions in an unchanged companion cannot target a removed file.
+            if not (stage and path != entry and target.startswith(("https://", "http://"))):
+                raise ValueError("reference-style links")
+    if headings - keep:
+        anchors = [title.rsplit("{#", 1)[1][:-1]
+                   for title, _ in sections(selected[entry], include_subheadings=True)
+                   if "{#" in title and title.endswith("}")]
+        for path, text in selected.items():
+            for link, anchor in re.findall(r"\]\(([^)\s]*SKILL\.md|)#([^)]*)", text):
+                if not stage:
+                    raise ValueError("unresolved section reference")
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(path), link)) if link else path
+                if target != entry:
+                    continue  # This companion was not sliced.
+                if anchors.count(anchor) != 1:
+                    raise ValueError("unresolved section reference")
     resources["SKILL.md"] = selected[entry].encode()
     validate_references({**packages, name: resources})
     return selected, "matched"
@@ -122,6 +154,25 @@ def select(packages, documents, name, plan, operation):
 
 def load_skill(*, name, operation, packages, pin, plan=None, manual=False):
     """Return selected text, verified full text, or no documents on a source failure."""
+    return _load(name, operation, packages, pin, plan, manual, stage=False)
+
+
+def load_stage(*, name, operations, packages, pin, plan=None, manual=False):
+    """One owner and one verified snapshot per call. Never cache action results."""
+    result = _load(name, operations, packages, pin, plan, manual, stage=True)
+    entry = name + "/SKILL.md" if result["documents"] else None
+    required = [entry] if entry else []
+    if result["mode"] == "selected":
+        refs = plan.get("on_demand", {})
+        chosen = set(operations)
+        required.extend(path for path in sorted(result["documents"]) if path != entry
+                        and (path not in refs or not chosen.isdisjoint(refs[path])))
+    return dict(result, owner=name if entry else None,
+                operations=list(operations) if isinstance(operations, list) else [],
+                required=required, required_bytes=sum(len(result["documents"][p].encode()) for p in required))
+
+
+def _load(name, operations, packages, pin, plan, manual, *, stage):
     try:
         if package_digest(packages) != pin:
             raise ValueError("pin mismatch")
@@ -142,7 +193,7 @@ def load_skill(*, name, operation, packages, pin, plan=None, manual=False):
             reason = "changed_source"
         else:
             try:
-                documents, reason = select(packages, full, name, plan, operation)
+                documents, reason = select(packages, full, name, plan, operations, stage=stage)
                 if reason == "matched":
                     mode = "selected"
             except (ValueError, KeyError, TypeError):

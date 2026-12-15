@@ -1,0 +1,28 @@
+{
+  "owner": "deliver-spec",
+  "pin": "f1dfcc295dc6d4bcda7403a41b90f03e8bd420123bfec9240d4f6151c7a605a8",
+  "routes": {
+    "preflight": ["## 1. Read-only preflight inspection"],
+    "design": ["## 3. Acceptance design & run record"],
+    "review": ["## 5. Serial integration & batch verification"],
+    "closeout": ["## 7. Final acceptance & spec closeout"],
+    "retro": ["## 8. Optional retrospective"]
+  },
+  "on_demand": {
+    "deliver-spec/references/botmux.md": [],
+    "deliver-spec/references/threads.md": [],
+    "deliver-spec/references/thread-harnesses.md": [],
+    "deliver-spec/references/codex-desktop-coordination.md": [],
+    "deliver-spec/references/staged-review.md": [],
+    "test-design/SKILL.md": ["design"],
+    "test-design/assets/design-template.md": ["design"],
+    "self-test-report/SKILL.md": [
+      "design",
+      "review",
+      "closeout"
+    ],
+    "self-test-report/assets/report-template.md": ["closeout"],
+    "writing-docs/SKILL.md": ["closeout"],
+    "writing-docs/references/sources.md": ["closeout"]
+  }
+}

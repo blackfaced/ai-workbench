@@ -55,6 +55,28 @@ result = load_skill(name="parcel", operation=operation, packages=packages,
 
 Run `AIWB_REPORT_SKILL_SIZES=1 python3 -B tools/environment/tests/test_skill_read.py -v` for the offline project, local read receipts and size comparison. Client discovery and model behavior require separate observation.
 
+### Read a stage once
+
+Use `load_stage` for a list of operations on the **same verified snapshot**. Pass the user's chosen `name` as the sole workflow owner. Other Skills supply references. For example, pass `operations=["show", "archive"]` with the corresponding routes instead of building a combined route by hand. Shared files expand once. Keep separate execution, current authority and complete receipts for every operation, including repeats.
+
+For delivery, use the [reviewed plan](../tools/environment/delivery-stage.json) with the shared packages for `deliver-spec`, `test-design`, `self-test-report` and `writing-docs` from the [profile](../tools/environment/profiles/home-mac.json) at the same pinned revision. See [DeliveryStages](../tools/environment/tests/test_skill_read.py) for the mapped bytes, including rendered entries.
+
+```python
+import json
+from skill_read import load_stage
+
+plan = json.loads((env_dir / "delivery-stage.json").read_bytes())
+result = load_stage(name="deliver-spec", operations=["review"], packages=packages,
+                    pin=current_trusted_digest, plan=plan, manual=requested_full)
+if result["mode"] == "blocked":
+    raise ValueError(result["reason"])
+initial = {path: result["documents"][path] for path in result["required"]}
+```
+
+Choose `preflight`, `design`, `review`, `closeout` or `retro`. Confirmation, role boundaries, review and feedback rules stay common. In `selected`, unlisted companions are required. An `on_demand` path joins the initial read for its listed operations. An empty list leaves it for explicit use, e.g. open `deliver-spec/references/staged-review.md` when that mode or the default review axes apply. Follow necessary references from the local inventory. In `full`, start again from the chosen original entry only. Never append it to a selection. Reverify after a version change.
+
+Run `python3 -B tools/environment/tests/compare_skill_stage.py` for fixed offline requests. It counts UTF-8 card, initial text and serialized request bytes, repeated paths and direct subprocesses (including fixture setup). The delivery comparison holds companions fixed and runs local checks. It cannot measure model tokens or client behavior.
+
 ## Index
 
 - [单 Issue 轻量试用](../workflows/single-issue-trial.md) — 装好后做一个小 Issue，复用项目流程并区分试用与验收。

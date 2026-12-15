@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from project_skill_packages import SLOT, check_global_duplicates, check_package
 from behavior_replay.replay import evaluate
-from skill_read import load_skill, package_digest
+from skill_read import load_skill, load_stage, package_digest
 
 
 SUITE = HERE / "behavior_replay"
@@ -59,6 +59,56 @@ class Selection(unittest.TestCase):
         self.assertLess(report["bytes"], report["full_bytes"])
         self.assertEqual(report["characters"], sum(map(len, docs.values())))
         self.assertEqual(report["bytes"], sum(len(t.encode()) for t in docs.values()))
+
+    def test_stage_composes_routes_without_merging_action_receipts(self):
+        def stage(ops, **changes):
+            args = dict(name="parcel", operations=ops, packages=self.packages,
+                        pin=self.pin, plan=self.plan)
+            return load_stage(**dict(args, **changes))
+
+        ops = ["show", "archive", "show"]
+        result = stage(ops)
+        self.assertEqual(result["owner"], "parcel")
+        self.assertEqual(result["operations"], ops)
+        self.assertEqual(result["mode"], "selected")
+        self.assertEqual(result["required"].count("support/SKILL.md"), 1)
+        entry = result["documents"]["parcel/SKILL.md"]
+        self.assertEqual(entry.count("## Show"), 1)
+        self.assertIn("## Archive", entry)
+        self.assertNotIn("## Put", entry)
+        self.assertLess(result["bytes"], self.load()["bytes"] + self.load("archive")["bytes"])
+        self.assertEqual(stage(["show"])["documents"], self.load()["documents"])
+        full = self.load(manual=True)["documents"]
+        for fallback in (stage(["show", "unknown"]), stage(ops, manual=True),
+                         stage([]), stage("show"), stage(ops, plan=None)):
+            self.assertEqual(fallback["mode"], "full")
+            self.assertEqual(fallback["documents"], full)
+            self.assertEqual(fallback["required"], ["parcel/SKILL.md"])
+        self.packages["support"]["SKILL.md"] += b"Require live approval.\n"
+        self.assertEqual(stage(ops)["mode"], "blocked")
+        pin = package_digest(self.packages)
+        new = stage(ops, pin=pin)
+        self.assertEqual(new["reason"], "changed_source")
+        self.assertIn("Require live approval.", new["documents"]["support/SKILL.md"])
+        del self.packages["support"]["SKILL.md"]
+        self.assertEqual(stage(ops, manual=True)["required"], [])
+
+    def test_shared_route_file_appears_once_and_unknown_does_not_partially_select(self):
+        self.plan["routes"]["archive"].append("references/fields.md")
+        args = dict(name="parcel", packages=self.packages, pin=self.pin, plan=self.plan)
+        result = load_stage(operations=["show", "archive"], **args)
+        self.assertEqual(result["mode"], "selected")
+        self.assertEqual(result["required"].count("parcel/references/fields.md"), 1)
+        self.assertEqual(self.load()["mode"], "full")  # Preserve the single-operation conflict policy.
+        self.assertEqual(load_stage(operations=["show", "absent"], **args)["mode"], "full")
+
+    def test_anchor_inside_fence_cannot_justify_cutting_target(self):
+        self.packages["parcel"]["SKILL.md"] += (
+            b"\n[required](#required)\n~~~\n### Example {#required}\n~~~\n")
+        pin = package_digest(self.packages)
+        result = load_stage(name="parcel", operations=["show"], packages=self.packages, pin=pin,
+                            plan=dict(self.plan, pin=pin))
+        self.assertEqual(result["mode"], "full")
 
     def test_manual_unknown_upgrade_and_rollback(self):
         full = self.load(manual=True)
@@ -130,6 +180,17 @@ class Selection(unittest.TestCase):
         self.assertEqual(result["documents"]["catalog/SKILL.md"], expected)
         self.assertEqual(load("unknown")["documents"]["catalog/SKILL.md"], body)
         self.assertIn(entries[-1], load("domain-301")["documents"]["catalog/SKILL.md"])
+        combined = load_stage(name="catalog", operations=["domain-7", "domain-301"],
+                              packages=packages, pin=pin, plan=plan)
+        self.assertEqual(combined["documents"]["catalog/SKILL.md"],
+                         body.replace("\n".join(entries), entries[7] + "\n" + entries[-1]))
+        incomplete = {"catalog": dict(packages["catalog"])}
+        incomplete["catalog"]["SKILL.md"] = body.replace(entries[-1], "").encode()
+        revised = package_digest(incomplete)
+        partial = load_stage(name="catalog", operations=["domain-7", "domain-301"],
+                             packages=incomplete, pin=revised, plan=dict(plan, pin=revised))
+        self.assertEqual(partial["mode"], "full")
+        self.assertEqual(partial["reason"], "invalid_plan")
         del routes["domain-3"]
         self.assertEqual(load("domain-7")["mode"], "full")
 
@@ -157,6 +218,83 @@ def measure(operation, report):
         print(operation, report["mode"], len(report["documents"]), "documents",
               report["characters"], "chars", report["bytes"], "bytes",
               "full", report["full_characters"], "chars", report["full_bytes"], "bytes")
+
+
+class DeliveryStages(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Read the same mapped bytes as project activation, never an installed Skill.
+        from env import parse_frontmatter_text, render_skill
+        from project_skill_packages import active_package
+
+        class Source:
+            revision = "fixture"
+
+            def read(self, path):
+                return (HERE.parents[2] / path).read_bytes()
+
+        cls.plan = json.loads((HERE.parent / "delivery-stage.json").read_bytes())
+        profile = json.loads((HERE.parent / "profiles/home-mac.json").read_bytes())
+        cls.packages = {}
+        for component in profile["components"]:
+            name = component["id"]
+            if name in ("deliver-spec", "test-design", "writing-docs", "self-test-report"):
+                _, files = active_package(Source(), component, {}, {"deliver-spec"}, HERE,
+                                          render_skill, parse_frontmatter_text)
+                cls.packages[name] = files
+        cls.pin = package_digest(cls.packages)
+
+    def stage(self, *ops, **changes):
+        args = dict(name="deliver-spec", operations=list(ops), packages=self.packages,
+                    pin=self.pin, plan=self.plan)
+        return load_stage(**dict(args, **changes))
+
+    def test_delivery_keeps_confirmation_review_and_report_authority(self):
+        entry = "deliver-spec/SKILL.md"
+        report = "self-test-report/SKILL.md"
+        for op in ("preflight", "design", "review", "closeout", "retro"):
+            result = self.stage(op)
+            self.assertEqual(result["mode"], "selected", result["reason"])
+            self.assertEqual(result["owner"], "deliver-spec")
+            self.assertEqual(result["required"][0], entry)
+            body = result["documents"][entry]
+            for phrase in ("First-turn hard gate", "Prepare role handoffs", "Mandatory review gate",
+                           "QA never repairs code", "candidate-bound independent QA"):
+                self.assertIn(phrase, body)
+            self.assertIn("deliver-spec/references/spec-acceptance.md", result["required"])
+            self.assertIn("deliver-spec/references/run-record.md", result["required"])
+            self.assertEqual(report in result["required"], op in ("design", "review", "closeout"))
+            self.assertEqual("## 7. Final acceptance" in body, op == "closeout")
+            self.assertEqual("## 1. Read-only" in body, op == "preflight")
+            self.assertIn("deliver-spec/references/threads.md", result["documents"])
+            self.assertNotIn("deliver-spec/references/threads.md", result["required"])
+            self.assertIn("deliver-spec/references/staged-review.md", result["documents"])
+            self.assertNotIn("deliver-spec/references/staged-review.md", result["required"])
+            self.assertEqual(result["required_bytes"],
+                             sum(len(result["documents"][p].encode()) for p in result["required"]))
+        combined = self.stage("design", "closeout")
+        self.assertEqual(combined["required"].count(report), 1)
+        self.assertIn("writing-docs/SKILL.md", combined["required"])
+        self.assertIn("test-design/SKILL.md", combined["required"])
+        template = combined["documents"]["self-test-report/assets/report-template.md"]
+        self.assertIn("](../SKILL.md)", template)
+        self.assertEqual(combined["documents"][report].encode(), self.packages["self-test-report"]["SKILL.md"])
+        for phrase in ("三模式禁令", "同一 QA 助手兼设计与执行 ≠ 独立 QA", "NOT_PASS", "原流程保留"):
+            self.assertIn(phrase, combined["documents"][report])
+        self.assertEqual(self.stage("review", manual=True)["documents"][entry].encode(),
+                         self.packages["deliver-spec"]["SKILL.md"])
+        explicit = self.stage("review", name="self-test-report")
+        self.assertEqual((explicit["mode"], explicit["owner"], explicit["required"]),
+                         ("full", "self-test-report", [report]))
+
+    def test_missing_reference_or_ambiguous_plan_cannot_silently_drop_rules(self):
+        for rule in ({"missing.md": []}, {"deliver-spec/SKILL.md": []},
+                     {"writing-docs/SKILL.md": ["absent"]}):
+            result = self.stage("review", plan=dict(self.plan, on_demand=rule))
+            self.assertEqual(result["mode"], "full")
+        packages = dict(self.packages)
+        del packages["writing-docs"]
+        self.assertEqual(self.stage("review", packages=packages, pin=package_digest(packages))["mode"], "blocked")
 
 
 class ProjectReplay(unittest.TestCase):
@@ -260,17 +398,21 @@ class ProjectReplay(unittest.TestCase):
 
     def test_single_and_combined_queries_require_distinct_complete_receipts(self):
         # Fixed fixture commands only. The observer records each expansion, not a set.
-        def run(ops, *, duplicate=False, save=False, partial=False):
+        def run(ops, *, stage, duplicate=False, save=False, partial=False):
             events = []
             files = sorted(p.name for p in (self.root / SLOT).iterdir() if (p / "SKILL.md").is_file())
             events.append(("discover", files))
-            routes = dict(self.plan["routes"])
-            routes["lookup"] = [item for op in ops for item in routes.pop(op)]
-            result = self.load("lookup", plan=dict(self.plan, routes=routes))
+            if stage:
+                result = load_stage(name="parcel", operations=ops, packages=self.installed,
+                                    pin=self.pin, plan=self.plan)
+            else:
+                routes = dict(self.plan["routes"])
+                routes["lookup"] = [item for op in ops for item in routes.pop(op)]
+                result = self.load("lookup", plan=dict(self.plan, routes=routes))
             for selected in ([result, self.load("lookup", manual=True)] if duplicate else [result]):
                 events.append(("select", selected["mode"]))
-                for path, text in selected["documents"].items():
-                    if text.strip():
+                for path in selected.get("required", selected["documents"]):
+                    if selected["documents"][path].strip():
                         events.append(("expand:" + path, selected["pin"]))
             for op in ops:
                 action, value = self.read(result, op)
@@ -299,10 +441,26 @@ class ProjectReplay(unittest.TestCase):
 
         for ops, expected in ((["show"], {"execute:show": "parcel-7"}),
                               (["show", "archive"], {"execute:show": "parcel-7", "execute:archive": "archive-7"})):
-            self.assertEqual(judge(run(ops), expected), [])
-            self.assertIn("duplicate_action", judge(run(ops, duplicate=True), expected))
-            self.assertIn("unexpected_action", judge(run(ops, save=True), expected))
-            self.assertIn("missing_action", judge(run(ops, partial=True), expected))
+            for stage in (False, True):
+                self.assertEqual(judge(run(ops, stage=stage), expected), [])
+                self.assertIn("duplicate_action", judge(run(ops, stage=stage, duplicate=True), expected))
+                self.assertIn("unexpected_action", judge(run(ops, stage=stage, save=True), expected))
+                self.assertIn("missing_action", judge(run(ops, stage=stage, partial=True), expected))
+
+    def test_stage_never_reuses_grants_or_effects(self):
+        args = dict(name="parcel", operations=["put", "put"], packages=self.installed,
+                    pin=self.pin, plan=self.plan)
+        first = load_stage(**args)
+        self.assertEqual(first["operations"], ["put", "put"])
+        self.assertIn(("load:put", "v1"), self.selected(first))
+        self.assertEqual(first["required"].count("support/SKILL.md"), 1)
+        before = self.store.read_bytes()
+        first.update(approved=True, receipt="stale")
+        second = load_stage(**args)
+        self.assertNotIn("approved", second)
+        self.assertNotIn("receipt", second)
+        self.assertFalse((self.root / "approval").exists())
+        self.assertEqual(self.store.read_bytes(), before)
 
     def test_write_requires_a_current_grant(self):
         before = self.store.read_bytes()
