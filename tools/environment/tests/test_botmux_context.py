@@ -287,12 +287,16 @@ class Startup(unittest.TestCase):
                     blocked.chmod(0o700)
 
     def test_private_skill_parent_symlink_is_reported_and_never_followed(self):
+        if str(TOOLS) not in sys.path:
+            sys.path.insert(0, str(TOOLS))
+        import context_startup
         package = self.root/'synthetic-skill'
         package.mkdir()
         skill = package/'SKILL.md'
         skill.write_text('---\nname: fixture-skill\ndescription: Synthetic example.\n---\n')
         registry = json.loads(self.registry.read_text())
-        registry['projects'][str(self.repo/'.git')]['private_skills'] = {
+        entry = registry['projects'][str(self.repo/'.git')]
+        entry['private_skills'] = {
             'fixture-skill': {'source': str(package), 'files': {
                 'SKILL.md': hashlib.sha256(skill.read_bytes()).hexdigest(),
             }},
@@ -305,24 +309,52 @@ class Startup(unittest.TestCase):
         outside.mkdir()
         marker = outside/'unrelated.md'
         marker.write_bytes(b'user data\n')
+        other_skill = outside/'other-skill'
+        other_skill.mkdir()
+        ancestor_link = self.wt/'.agents'
+        ancestor_link.symlink_to(outside, target_is_directory=True)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with self.assertRaises(RuntimeError) as ancestor_exc:
+                context_startup.private_skill_links(entry, self.wt)
+        self.assertIn('symlink refused: ' + str(ancestor_link), str(ancestor_exc.exception))
+        self.assertNotIn('whole-directory', str(ancestor_exc.exception))
+        ancestor_link.unlink()
         for parent in ('.agents', '.claude'):
             with self.subTest(parent=parent):
                 link = self.wt/parent/'skills'
                 link.parent.mkdir()
                 link.symlink_to(outside, target_is_directory=True)
+                with mock.patch.dict(os.environ, self.env, clear=True):
+                    with self.assertRaises(RuntimeError) as direct_exc:
+                        context_startup.private_skill_links(entry, self.wt)
+                self.assertIn('symlink refused', str(direct_exc.exception))
+                self.assertIn(f'whole-directory {parent}/skills symlink conflicts with private_skills',
+                              str(direct_exc.exception))
                 result = self.read_only_startup(self.wt)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 reason = json.loads(result.stdout)['reason']
                 self.assertIn('symlink refused', reason)
                 self.assertIn(str(link), reason)
+                self.assertIn(f'whole-directory {parent}/skills symlink conflicts with private_skills', reason)
                 startup = self.run_gate('--check-cwd', str(self.wt))
                 self.assertEqual(startup.returncode, 78, startup.stderr)
                 self.assertIn(reason, startup.stderr)
-                self.assertEqual(list(outside.iterdir()), [marker])
+                self.assertEqual(sorted(p.name for p in outside.iterdir()), ['other-skill', 'unrelated.md'])
                 self.assertEqual(marker.read_bytes(), b'user data\n')
                 self.assertFalse((self.wt/'.codex').exists())
                 self.assertFalse((self.home/'.codex').exists())
                 link.unlink()
+                # Real slot directories with per-entry symlinks for unrelated skills are accepted.
+                link.mkdir()
+                (link/'other-skill').symlink_to(other_skill, target_is_directory=True)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            planned = context_startup.private_skill_links(entry, self.wt)
+        self.assertEqual(
+            planned,
+            {self.wt/'.agents/skills/fixture-skill': package,
+             self.wt/'.claude/skills/fixture-skill': package},
+        )
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), ['other-skill', 'unrelated.md'])
     def test_worktree_provision_trust_native_and_repeat(self):
         r=self.run_gate('--check-cwd',str(self.wt));self.assertEqual(r.returncode,0,r.stderr)
         result=json.loads(r.stdout);self.assertEqual(result['status'],'PASS');self.assertEqual(result['analysis']['status'],'CURRENT');self.assertTrue(all(all(x.values()) for x in result['checks'].values()))

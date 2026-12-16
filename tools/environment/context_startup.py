@@ -132,7 +132,17 @@ def _validate_private_skill_slots(entry, target):
         for discovery in SKILL_SLOTS:
             rel = f'{discovery}/{name}'
             dest = target / rel
-            context_io.guard(dest.parent, writable=False)
+            try:
+                context_io.guard(dest.parent, writable=False)
+            except RuntimeError as exc:
+                slot_dir = Path(os.path.abspath(dest.parent))
+                if (str(exc) == f'symlink refused: {slot_dir}'
+                        and not any(ancestor.is_symlink() for ancestor in slot_dir.parents)):
+                    raise RuntimeError(
+                        f'{exc}; whole-directory {discovery} symlink conflicts with private_skills '
+                        f'(replace with a real directory and per-entry symlinks)'
+                    ) from exc
+                raise
             slots.append((rel, dest, source))
     return slots
 
