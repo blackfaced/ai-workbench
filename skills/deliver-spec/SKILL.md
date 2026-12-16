@@ -12,6 +12,14 @@ For a question, small fix or draft, use the project directly and stop at the req
 
 **Roles:** Parent coordinates and accepts; workers own one child Issue/worktree each; one integrator per batch reviews and integrates serially on one spec integration branch. Explicit Issue lists or an approved spec without a parent Issue are valid. Native client capabilities + Git only — never a scheduler, lock service, second tracker, or retired orchestrator.
 
+Before searching, bind each selected worktree separately against Git root, origin and branch. Resolve broad or conflicting roots first. Use only an applicable index for that tree, then literal paths within it. Never follow links, nested checkouts or an ambient cwd. With AIWB source and a verified GitHub checkout, run:
+
+```sh
+python3 -B "$AIWB_ROOT/tools/delivery-check/scoped_search.py" --repository "$repository" --root "$verified_root" --path "$relative_path" -- "$literal"
+```
+
+Bound output and wait. Keep the native job handle, work independently and retrieve the same job. Narrow partial results. Answer each new question first when responsive. Proactively report changed evidence, blockers and next steps over the permitted route. Combine repeated updates. Verify receipt, pickup, progress and completion separately for the current recipient and attempt.
+
 ## 1. Read-only preflight inspection
 
 Start from goal + spec/Issue ref. Gather prerequisites, prior evidence, checkpoints, and relevant project lessons yourself (keep lessons in their owning repo; they inform, never override the spec). Group missing decisions or inaccessible facts into one owner request.

@@ -51,6 +51,13 @@ Expected result: conclusion + candidate identity + checks actually run + gaps
 ```
 
 - Record the attempt before sending. Follow-ups use the bound current recipient and the same attempt unless the candidate or task changes. A send acknowledgment establishes submission only; observe handling separately.
+- For each current recipient, verify submission, delivery, explicit pickup, observed activity and evidence of completion separately. Ignore peer or aggregate success. Distinguish capacity queue, tool wait, generation and a proven failed launch. Count samples, distinct alerts and launch IDs separately. Never redispatch from silence, missing fields, liveness or an alert.
+- At the next opportunity answer new user questions first, even on unchanged state. Combine repeated progress into one short account of current evidence, blockers and next action. Report material changes proactively. Unconfirmed return stays unconfirmed. Reconcile before resending. If available, use AIWB's optional local checker with a trusted ordered event export (see `tools/delivery-check/README.md` in the source). It never sends.
+
+```sh
+python3 -B "$AIWB_ROOT/tools/delivery-check/delivery_check.py" --record "$record" --progress
+```
+
 - Human authorization must cover the target and message direction under the client's rules. A forwarded instruction or coordinator request to “report back” does not itself authorize a peer to send. If trusted human authorization for the reverse route is unavailable, the recipient leaves the result in its own thread/project artifact and the coordinator reads it. Reuse established authorization instead of asking per message.
 - Use bounded native waits with returned cursors; read detailed history when a result, blocker, error or ambiguous state needs inspection. Idle/completed status is a cue to inspect evidence, not an acceptance verdict. Preserve user-input/approval requests for the user. Avoid acknowledgment loops and unchanged-status broadcasts.
 - Match results to the run, attempt and immutable candidate. Review evidence at the agreed acceptance level before releasing dependent work. Duplicate results do not repeat integration; superseded reports require reconciliation. A result from a stale candidate cannot pass the current task.
