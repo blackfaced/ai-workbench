@@ -1,6 +1,6 @@
 {
   "owner": "deliver-spec",
-  "pin": "92702d99fdb6d2b9a3bac3881beb77f5764569019aff029c61150293f544300b",
+  "pin": "de20d6f159d03fd4508998d328a728b3d8c8fadfd89d7fca5250b9342366cd60",
   "routes": {
     "preflight": ["## 1. Read-only preflight inspection"],
     "design": ["## 3. Acceptance design & run record"],

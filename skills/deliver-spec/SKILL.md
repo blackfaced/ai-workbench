@@ -18,7 +18,7 @@ Before searching, bind each selected worktree separately against Git root, origi
 python3 -B "$AIWB_ROOT/tools/delivery-check/scoped_search.py" --repository "$repository" --root "$verified_root" --path "$relative_path" -- "$literal"
 ```
 
-Bound output and wait. Keep the native job handle, work independently and retrieve the same job. Narrow partial results. Answer each new question first when responsive. Proactively report changed evidence, blockers and next steps over the permitted route. Combine repeated updates. Verify receipt, pickup, progress and completion separately for the current recipient and attempt.
+Keep one native job handle. Prefer completion events to repeated status reads. Inspect the exit status and summary first, then read only the relevant failure details. Preserve timeout, lost-receipt and new-failure handling. Answer each new question first when responsive. Proactively report changed evidence, blockers and next steps over the permitted route. Combine repeated updates. Verify receipt, pickup, progress and completion separately for the current recipient and attempt.
 
 ## 1. Read-only preflight inspection
 
@@ -33,6 +33,8 @@ Start from goal + spec/Issue ref. Gather prerequisites, prior evidence, checkpoi
 7. **Blockers:** Record missing facts, checked sources, and resume conditions; stop polling once exhausted; continue independent approved work.
 
 ## 2. Confirm the execution plan {#confirm-the-execution-plan}
+
+Propose the smallest independently usable change. State what the user can do, what proves it and what can wait. Confirm any reduction to agreed scope before implementation. Default to one active implementation at a time. Keep required independent review, approvals and final checks. Stop when the agreed outcome is verified.
 
 Reuse the confirmed goal, test boundary and other unchanged decisions for this repository and task. Present only outstanding decisions in a compact plan and **wait for confirmation** (no response ≠ approval):
 - **Scope & Git:** Parent boundary, child classifications, Mermaid/edge-list graph, batches (incl. tracer bullet), blockers, overlap risks, base commit, integration branch, persistent worktree/evidence/checkpoint paths, starting patch.
