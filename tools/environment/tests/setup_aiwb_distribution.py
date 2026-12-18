@@ -288,6 +288,35 @@ def commit_fixture(source, env):
     return git(source, env, "rev-parse", "HEAD")
 
 
+def handoff_check(root):
+    source, project, _, env, _ = project_package_fixture(root / "handoff")
+    lock_file = source / "skills/sources.lock.json"
+    lock = json.loads(lock_file.read_bytes())
+    pin, = [row for row in lock["skills"] if row["name"] == "handoff"]
+    require(pin["source"] == "https://github.com/mattpocock/skills"
+            and pin["source_path"] == "skills/productivity/handoff"
+            and pin["required_resources"] == ["SKILL.md", "agents/openai.yaml"]
+            and all(re.fullmatch("[0-9a-f]{40}", pin[key]) for key in ("revision", "tree_digest")),
+            "handoff pins its own complete upstream package")
+    package = project / "handoff"
+    (package / "agents").mkdir(parents=True)
+    for path in pin["required_resources"]:
+        (package / path).write_text("fixture\n")
+    pin["revision"] = commit_fixture(project, env)
+    pin["tree_digest"] = git(project, env, "rev-parse", "HEAD:handoff")
+    lock_file.write_text(json.dumps(lock))
+    link = project / "entry"
+    link.symlink_to(package)
+    command = [sys.executable, "-B", source / "tools/environment/check_upstream_skill.py", "handoff", link]
+    result = subprocess.run(command, env=env, capture_output=True, text=True)
+    require(result.returncode == 0 and pin["tree_digest"] in result.stdout, "linked handoff matches Git")
+    companion = package / "agents/openai.yaml"
+    companion.write_text("local edit\n")
+    result = subprocess.run(command, env=env, capture_output=True, text=True)
+    require(result.returncode == 1 and pin["tree_digest"] in result.stderr
+            and companion.read_text() == "local edit\n", "handoff detects and preserves companion drift")
+
+
 def project_package_check(root):
     source, project, home, env, _ = project_package_fixture(root / "check")
     vendor = source / "synthetic-baseline"
@@ -430,6 +459,7 @@ def main():
         tasks = [
             (_run_matt_baseline, (root,)),
             (project_package_preview, (root,)),
+            (handoff_check, (root,)),
             (project_package_check, (root,)),
             (project_package_negative_controls, (root,)),
             (fresh_install, (root, "work-mac")),

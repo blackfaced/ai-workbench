@@ -107,6 +107,19 @@
       "license": "MIT"
     },
     {
+      "name": "handoff",
+      "source": "https://github.com/mattpocock/skills",
+      "source_path": "skills/productivity/handoff",
+      "revision": "61703f8f71d668e40369940cc95e0d758d02e67b",
+      "tree_digest": "44fecd2acde867438e5373f50921487af6313a83",
+      "verified": true,
+      "clients": ["claude"],
+      "required_resources": ["SKILL.md", "agents/openai.yaml"],
+      "license": "MIT",
+      "evidence_date": "2026-12-18",
+      "note": "独立固定上游原包，按需显式调用 /handoff。已核对完整 Git tree 和 Claude Code 原生命令清单，未执行模型任务。"
+    },
+    {
       "name": "retro",
       "source": "https://github.com/mattpocock/skills",
       "source_path": "skills/engineering/retro",
