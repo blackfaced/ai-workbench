@@ -150,12 +150,22 @@
       "name": "setup-matt-pocock-skills",
       "source": "https://github.com/mattpocock/skills",
       "source_path": "skills/engineering/setup-matt-pocock-skills",
-      "revision": "abeeaf95660ba9e8b7c753eb38f441ca707a8823",
-      "tree_digest": "b644b684781fd5baae57f6be000a180a4d4448d7",
+      "revision": "6634aff3416b6cd9cc6ac825ab68349096ff35eb",
+      "tree_digest": "6127a96e3b4cb8bdb3a5f088d3a549c20863c3e0",
+      "global_bootstrap": true,
+      "project_pin": {
+        "revision": "abeeaf95660ba9e8b7c753eb38f441ca707a8823",
+        "tree_digest": "b644b684781fd5baae57f6be000a180a4d4448d7"
+      },
+      "required_resources": [
+        "SKILL.md", "agents/openai.yaml", "domain.md", "issue-tracker-github.md",
+        "issue-tracker-gitlab.md", "issue-tracker-local.md", "triage-labels.md"
+      ],
       "license": "MIT",
-      "verified": false,
-      "clients": [],
-      "note": "setup-aiwb 的被动项目工程基线依赖；上游维护 tracker、triage 与采用 GLOSSARY.md 的 Domain Docs setup 正文和资源。项目所有者可直接准备固定包或使用可选管理器，在目标仓库 `.agents/skills/setup-matt-pocock-skills/` 用随 Skill 分发的只读脚本核对固定 Git tree，无需管理器登记。缺失或不匹配时阻断基线 setup，不回退用户全局同名副本。AIWB 不内置或维护上游正文。"
+      "verified": true,
+      "clients": ["claude", "codex"],
+      "evidence_date": "2026-12-21",
+      "note": "setup-aiwb 按路径读取的上游原包。优先核对项目的 .agents/skills/setup-matt-pocock-skills，兼容 project_pin。仅项目入口缺失时才核对用户共享目录的当前固定版本，冲突或漂移时停止。保留显式调用策略。"
     },
     {
       "name": "deliver-spec",
@@ -184,12 +194,15 @@
       "name": "setup-aiwb",
       "source": "repo:skills/setup-aiwb",
       "revision": "in-repo",
+      "global_bootstrap": true,
       "verified": true,
       "clients": [
+        "claude",
         "codex",
         "trae"
       ],
       "install_paths": {
+        "claude": "~/.claude/skills/setup-aiwb -> ~/.agents/skills/setup-aiwb",
         "codex": "~/.agents/skills/setup-aiwb",
         "trae": "~/.agents/skills/setup-aiwb"
       },

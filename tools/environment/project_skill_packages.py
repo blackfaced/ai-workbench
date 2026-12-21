@@ -148,13 +148,13 @@ def validate_references(packages):
                 raise ValueError(f"{path}: linked resource {link} is absent from the package mapping ({destination})")
 
 
-def package_directory(target, resolve):
+def package_directory(target, resolve, *, global_entry=False):
     if not os.path.lexists(target):
         return None
     try:
-        path = resolve(target)
+        path = target.resolve(strict=True) if global_entry else resolve(target)
     except FileNotFoundError as error:
-        raise ValueError(f"{target}: dangling project package entry") from error
+        raise ValueError(f"{target}: dangling package entry") from error
     if path is None or not path.is_dir():
         raise ValueError(f"{target}: project package entry points to a global or non-directory target")
     return path
@@ -174,30 +174,42 @@ def check_package(target, resolved, expected):
             raise ValueError(f"{target / file.relative_to(resolved)}: additional resource in existing package")
 
 
-def check_global_duplicates(target, resolved):
+def check_global_duplicates(target, resolved, *, shared_bootstrap=False):
     roots = [Path.home() / ".agents/skills",
              Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser() / "skills"]
     for base in roots:
+        if shared_bootstrap and base == Path.home() / SLOT:
+            continue
         other = base / target.name
         if os.path.lexists(other) and (not other.is_symlink() or other.resolve() != resolved):
             raise ValueError(f"{target}: same-name Skill also present at {other}; resolve ownership first")
 
 
-def inspect_entry(entry, resolve, tree_id, expected=None):
+def inspect_entry(entry, verifier, record, expected=None):
     target = Path(entry["target"])
-    for parent in (target.parent, target.parent.parent):
-        if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
-            raise ValueError(f"{parent}: project Skill directory is linked or obstructed")
-    resolved = package_directory(target, resolve)
+    bootstrap = record.get("global_bootstrap") is True
+    if bootstrap:
+        target, entry["scope"] = verifier["bootstrap_entry"](target)
+        entry["target"] = str(target)
+    else:
+        verifier["check_parents"](target)
+    resolved = package_directory(target, verifier["project_package"], global_entry=entry.get("scope") == "global")
     if expected is not None:
-        check_global_duplicates(target, resolved)
+        check_global_duplicates(target, resolved, shared_bootstrap=bootstrap)
     if resolved is None:
         entry["state"] = "missing"
         return
     if expected is not None:
         check_package(target, resolved, expected)
-    elif tree_id(resolved).hex() != entry["tree_digest"]:
-        raise ValueError(f"{target}: passive dependency differs from the pinned Git tree")
+    else:
+        actual = verifier["tree_id"](resolved).hex()
+        previous = record.get("project_pin", {})
+        if entry.get("scope") == "project" and actual == previous.get("tree_digest"):
+            name = entry["name"]
+            entry.update(dependency_pin(name, {name: dict(record, revision=previous["revision"],
+                                                          tree_digest=actual)}))
+        if actual != entry["tree_digest"]:
+            raise ValueError(f"{target}: passive dependency differs from the pinned Git tree")
     entry["state"] = "matches"
     entry["resolved"] = str(resolved)
 
@@ -244,7 +256,8 @@ def run(args, source_root, select, render, frontmatter):
         failures = []
         for entry in report["packages"] + report["dependencies"]:
             try:
-                inspect_entry(entry, verifier["project_package"], verifier["tree_id"], expected.get(entry["name"]))
+                name = entry["name"]
+                inspect_entry(entry, verifier, records.get(name, {}), expected.get(name))
             except (OSError, ValueError, RuntimeError) as error:
                 entry["state"] = "conflict"
                 entry["error"] = str(error)

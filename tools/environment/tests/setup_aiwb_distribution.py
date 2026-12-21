@@ -167,10 +167,10 @@ def upstream_baseline_contract():
     dependency = (SOURCE / "references/matt-project-baseline.md").read_text()
     require("<project-root>/.agents/skills/setup-matt-pocock-skills/SKILL.md" in dependency,
             "dependency contract names the only accepted project entry")
-    require("Do not search user-global discovery directories" in dependency
+    require("~/.agents/skills/setup-matt-pocock-skills/SKILL.md" in dependency
             and "No workspace manager or activation registry is required" in dependency
-            and "a match to the pinned upstream Git tree does" in dependency,
-            "contract allows standalone verification without global fallback")
+            and "resolved_package" in dependency,
+            "contract specifies the global bootstrap path and the verified result")
     for required in ("agents/openai.yaml", "domain.md", "issue-tracker-github.md",
                      "issue-tracker-gitlab.md", "issue-tracker-local.md", "triage-labels.md"):
         require(required in dependency, "dependency contract requires " + required)
@@ -179,18 +179,17 @@ def upstream_baseline_contract():
     require("docs/agents/issue-tracker.md" in context and "docs/agents/domain.md" in context
             and "`GLOSSARY.md` or `GLOSSARY-MAP.md`" in context,
             "project context reuses tracker and upstream glossary outputs")
-    require(upstream["revision"] == "abeeaf95660ba9e8b7c753eb38f441ca707a8823"
-            and upstream["tree_digest"] == "b644b684781fd5baae57f6be000a180a4d4448d7"
+    require(upstream["project_pin"]["revision"] == "abeeaf95660ba9e8b7c753eb38f441ca707a8823"
+            and upstream["project_pin"]["tree_digest"] == "b644b684781fd5baae57f6be000a180a4d4448d7"
             and upstream["source_path"] == "skills/engineering/setup-matt-pocock-skills",
-            "upstream setup source is pinned with its complete path and tree digest")
-    require("`.agents/skills/setup-matt-pocock-skills/`" in upstream["note"]
-            and "不回退用户全局同名副本" in upstream["note"],
-            "source handoff preserves the project-only no-fallback contract")
+            "existing projects retain the previous reviewed baseline")
+    require({name for name, entry in entries.items() if entry.get("global_bootstrap")}
+            == {"setup-aiwb", "setup-matt-pocock-skills"}, "only the setup pair can bootstrap globally")
     from test_matt_baseline import verifier
     require(verifier.SOURCE == {"repository": upstream["source"],
                               "commit": upstream["revision"],
                               "path": upstream["source_path"],
-                              "tree": upstream["tree_digest"]},
+                              "tree": upstream["tree_digest"]} and verifier.PROJECT_PIN == upstream["project_pin"],
             "bundled verifier pin matches the source registry")
     require("scripts/verify_matt_baseline.py" in dependency
             and "Prepare a missing package directly" in dependency
@@ -275,7 +274,7 @@ def project_package_preview(root):
             == "skills/deliver-spec/clients/openai.yaml",
             "project preview maps the second skill's client metadata")
     passive = {entry["name"]: entry for entry in preview["dependencies"]}
-    require(passive["setup-matt-pocock-skills"]["revision"] == "abeeaf95660ba9e8b7c753eb38f441ca707a8823"
+    require(passive["setup-matt-pocock-skills"]["revision"] == "6634aff3416b6cd9cc6ac825ab68349096ff35eb"
             and passive["setup-matt-pocock-skills"]["role"] == "reference-only"
             and not (project / ".agents").exists() and not list(home.iterdir()),
             "project preparation exposes the pinned passive dependency without activating or writing")
@@ -344,18 +343,42 @@ def project_package_check(root):
         shutil.copy2(source / origin, target)
     global_baseline = home / ".agents/skills/setup-matt-pocock-skills"
     shutil.copytree(vendor, global_baseline)
+    shared = home / ".agents/skills/setup-aiwb"
+    package.rename(shared)
     result = package_cli(source, project, env, revision, "check", "setup-aiwb")
-    require(result.returncode == 1 and "setup-matt-pocock-skills" in result.stdout,
-            "check locates missing passive package and refuses user-global fallback")
+    evidence = json.loads(result.stdout)
+    require(result.returncode == 0 and not package.exists()
+            and [p["scope"] for p in evidence["packages"] + evidence["dependencies"]] == ["global", "global"],
+            "verified shared setup packages bootstrap a project without creating project entries")
+    (shared / "SKILL.md").write_text("global owner edit")
+    result = package_cli(source, project, env, revision, "check", "setup-aiwb")
+    require(result.returncode == 1 and str(shared / "SKILL.md") in result.stdout,
+            "global setup body must match the selected AIWB revision")
+    shutil.copy2(source / mapping["SKILL.md"], shared / "SKILL.md")
+    shutil.copytree(shared, package)
     baseline = slot / "setup-matt-pocock-skills"
+    baseline.symlink_to(project / "absent")
+    result = package_cli(source, project, env, revision, "check", "setup-aiwb")
+    require(result.returncode == 1 and baseline.is_symlink(), "a broken project link blocks fallback")
+    baseline.unlink()
     baseline.symlink_to(vendor, target_is_directory=True)
+    (global_baseline / "domain.md").write_text("changed global copy")
     result = package_cli(source, project, env, revision, "check", "setup-aiwb")
     require(result.returncode == 0, "check verifies prepared body, mapped files and pinned passive package"
             + (": " + result.stdout + result.stderr if result.returncode else ""))
     evidence = json.loads(result.stdout)
-    require(evidence["status"] == "VERIFIED" and evidence["client_discovery"] == "not_checked"
+    require(all(p["scope"] == "project" for p in evidence["packages"] + evidence["dependencies"])
+            and evidence["status"] == "VERIFIED" and evidence["client_discovery"] == "not_checked"
             and evidence["skill_execution"] == "not_checked",
             "prepared package evidence keeps client visibility and execution unverified")
+    upstream["project_pin"] = {"revision": vendor_revision, "tree_digest": upstream["tree_digest"]}
+    upstream.update(revision=revision, tree_digest="0" * 40)
+    lock_file.write_text(json.dumps(lock))
+    previous = package_cli(source, project, env, commit_fixture(source, env), "check", "setup-aiwb")
+    require(previous.returncode == 0
+            and json.loads(previous.stdout)["dependencies"][0]["revision"] == vendor_revision,
+            "project verification reports the matching previous project revision")
+    shutil.rmtree(shared)
     resource = package / "references/error-observability.md"
     owner_bytes = b"Owner's local reference.\n"
     resource.write_bytes(owner_bytes)
