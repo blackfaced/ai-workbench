@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only verification of the project Matt package; no manager or network needed.
+"""Verify the project's Matt package, or the pinned global copy for a new project.
 
 Git object hashing matches the pinned upstream tree, including file modes and
 extra/missing files. This proves package content, not client loading or ownership
@@ -15,9 +15,14 @@ import subprocess
 
 SOURCE = {
     "repository": "https://github.com/mattpocock/skills",
-    "commit": "abeeaf95660ba9e8b7c753eb38f441ca707a8823",
+    "commit": "6634aff3416b6cd9cc6ac825ab68349096ff35eb",
     "path": "skills/engineering/setup-matt-pocock-skills",
-    "tree": "b644b684781fd5baae57f6be000a180a4d4448d7",
+    "tree": "6127a96e3b4cb8bdb3a5f088d3a549c20863c3e0",
+}
+# Preserve the previously distributed project baseline during global upgrades.
+PROJECT_PIN = {
+    "revision": "abeeaf95660ba9e8b7c753eb38f441ca707a8823",
+    "tree_digest": "b644b684781fd5baae57f6be000a180a4d4448d7",
 }
 ENTRY = Path(".agents/skills/setup-matt-pocock-skills")
 
@@ -66,6 +71,25 @@ def project_package(entry):
     raise ValueError("too many package symlinks")
 
 
+def check_parents(entry):
+    for directory in (entry.parent.parent, entry.parent):
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            raise ValueError(f"{directory}: linked or obstructed Skill directory")
+
+
+def bootstrap_entry(entry):
+    """Only an absent project slot permits the shared user entry."""
+    check_parents(entry)
+    try:
+        entry.lstat()  # A broken link is still a project choice.
+    except FileNotFoundError:
+        shared = Path.home() / ".agents/skills" / entry.name
+        check_parents(shared)
+        if os.path.lexists(shared):
+            return shared, "global"
+    return entry, "project"
+
+
 def verify(project):
     root = Path(project).expanduser().resolve(strict=True)
     result = {"status": "BLOCKED", "source": SOURCE,
@@ -74,20 +98,24 @@ def verify(project):
                           capture_output=True, text=True, timeout=10)
     if proc.returncode or Path(proc.stdout.strip()).resolve() != root or root == Path.home().resolve():
         return dict(result, code="INVALID_PROJECT_ROOT")
-    entry = root / ENTRY
+    entry, scope = bootstrap_entry(root / ENTRY)
+    result.update(scope=scope, entry=str(entry / "SKILL.md"))
     if not entry.exists():
-        return dict(result, code="PROJECT_DEPENDENCY_MISSING")
-    package = project_package(entry)
+        return dict(result, code="DEPENDENCY_LINK_BROKEN" if entry.is_symlink()
+                    else "PROJECT_DEPENDENCY_MISSING")
+    package = project_package(entry) if scope == "project" else entry.resolve(strict=True)
     if package is None:
         return dict(result, code="GLOBAL_DEPENDENCY_REJECTED")
     result["resolved_package"] = str(package)
     if not package.is_dir() or not (package / "SKILL.md").is_file():
-        return dict(result, code="PROJECT_DEPENDENCY_INCOMPLETE")
+        return dict(result, code=f"{scope.upper()}_DEPENDENCY_INCOMPLETE")
     actual = tree_id(package).hex()
     result["actual_tree"] = actual
-    if actual != SOURCE["tree"]:
+    if scope == "project" and actual == PROJECT_PIN["tree_digest"]:
+        result["source"] = dict(SOURCE, commit=PROJECT_PIN["revision"], tree=actual)
+    elif actual != SOURCE["tree"]:
         return dict(result, code="DEPENDENCY_TREE_MISMATCH")
-    return dict(result, status="PASS", code="PINNED_PROJECT_PACKAGE",
+    return dict(result, status="PASS", code=f"PINNED_{scope.upper()}_PACKAGE",
                 verification="full Git tree: file names, bytes and modes")
 
 

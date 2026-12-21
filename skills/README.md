@@ -8,7 +8,7 @@ framework.
 
 ## Installation policy
 
-Default to **project-scoped activation**, not installation into every client's user-global discovery directory. AIWB maintains reusable first-party content, templates and source records; the project owner selects projects, clients and fixed revisions, directly or through an optional workspace manager. No external manager or activation registry is required to use AIWB. Upstream content keeps its original owner. Reuse an existing installation owner's update/rollback mechanism rather than creating a competing writer.
+Default to **project-scoped activation**. The [two setup Skills](#global-setup-for-new-projects) can also be enabled once per user so a new project can start without installing its own setup tools. AIWB maintains reusable first-party content, templates and source records. The project owner selects projects, clients and fixed revisions directly or through an optional workspace manager. Upstream content keeps its original owner. Reuse the installation owner's update and rollback mechanism.
 
 For each selected Skill, hand off its source repository, full commit SHA (or an immutable release plus content digest), source path, required companions/resources, license and verification limits. `sources.lock.json` includes historical installation observations and unpinned entries; it is not a ready-to-apply project manifest. Resolve unpinned sources before activation, without relabeling old evidence as current verification.
 
@@ -17,6 +17,17 @@ First-party `SKILL.md` files include their YAML frontmatter (`name`, `descriptio
 Activate one canonical package through the target client's verified project discovery entry. Select actual repository roots, not a common parent directory; verify new sessions and new worktrees separately. Preserve project rules, reject unmanaged same-name conflicts, and record source/digest, targets, backups and rollback in the existing project setup record or optional manager. For a standalone `setup-aiwb` dependency, follow its [preparation and read-only check](setup-aiwb/references/matt-project-baseline.md). A link on disk does not prove client discovery or behavior acceptance. Official self-managed or project-entry-less clients remain explicit exceptions, not a reason to activate all Skills globally.
 
 Existing user-global installations stay unchanged until a separately authorized migration has verified project discovery and protected user edits. The [environment tool](../tools/environment/README.md#skill-installation-scope) still supports legacy profile-selected installs; this policy does not change its executable defaults or retire its recovery support.
+
+### Global setup for new projects
+
+Use `/setup-aiwb` in Claude Code or `$setup-aiwb` in Codex from the target Git root. Each setup package resolves independently. The project entry takes precedence. Only a missing entry permits the matching package under `~/.agents/skills`. Resolve broken links or drift with the owner before continuing. The upstream `setup-matt-pocock-skills` keeps its explicit invocation policy. AIWB reads it by verified path.
+
+For a user installation, select a clean, pinned AIWB checkout. From its root:
+
+1. Run `python3 -B tools/environment/env.py plan --profile home-mac --only setup-aiwb` and review all proposed changes. With installation authority, repeat with `apply` in place of `plan`. Save the backup ID for `env.py restore`. This selects only the setup mapping.
+2. Prepare the complete [Matt baseline](setup-aiwb/references/matt-project-baseline.md#prepare-a-missing-package-directly) under `~/.agents/skills/setup-matt-pocock-skills` from the current [source pin](sources.lock.json). Keep the license beside the vendor package. Check it with `python3 -B tools/environment/check_upstream_skill.py setup-matt-pocock-skills ~/.agents/skills/setup-matt-pocock-skills`.
+3. For Claude Code, link each missing `~/.claude/skills/<name>` to its shared package. Reuse matching entries and preserve unknown files and links. Verify the commands in a fresh client session. To roll back, remove only the links created here that still point to the verified packages, then use each owner's recovery procedure.
+4. In a fresh Git checkout, run `python3 -B ~/.agents/skills/setup-aiwb/scripts/verify_matt_baseline.py --project "$PWD"`. Expect `PASS` and `scope=global` without project writes. A project-local baseline uses `scope=project` and can retain its previous reviewed `project_pin`.
 
 ### Preview and check a fixed project package
 
@@ -29,8 +40,8 @@ python3 "$aiwb_checkout/tools/environment/env.py" check --project "$project_root
   --revision "$aiwb_revision" --profile home-mac --only setup-aiwb --only deliver-spec
 ```
 
-1. A `PREVIEW` lists the package targets under the project's `.agents/skills` directory, the fixed source-to-target file mappings, the `install_with` companions and any reference-only dependencies. A target marked `missing` still needs preparation. Resolve source, resource and same-name conflicts before placing files.
-2. With project write authority, prepare each package in staging. For each destination in `files`, read its source at the pinned revision using `git --no-replace-objects -C "$aiwb_checkout" show "${aiwb_revision}:<source-path>"` and place the bytes at the mapped relative destination. If the preview reports a separate `frontmatter`, use the split format from that revision. Keep the source license in the project's third-party notices or beside the package directory. Place the complete package in the specified project slot after rechecking ownership. For the passive setup dependency, use its [pinned Git tree procedure](setup-aiwb/references/matt-project-baseline.md). Reference-only dependencies are verified at their fixed project location and remain outside the activation selection.
+1. A `PREVIEW` lists the selected package targets, fixed file mappings, `install_with` companions and reference-only dependencies. Targets default to the project's `.agents/skills` directory. The two setup entries report their selected `scope`. A target marked `missing` still needs preparation. Resolve source, resource and same-name conflicts before placing files.
+2. With project write authority, prepare missing project packages in staging. For each destination in `files`, read its source at the pinned revision using `git --no-replace-objects -C "$aiwb_checkout" show "${aiwb_revision}:<source-path>"` and place the bytes at the mapped relative destination. If the preview reports a separate `frontmatter`, use the split format from that revision. Keep the source license in the project's third-party notices or beside the package directory. Place the complete package in the specified project slot after rechecking ownership. For the passive setup dependency, use its [pinned Git tree procedure](setup-aiwb/references/matt-project-baseline.md). Reference-only dependencies remain outside the activation selection.
 3. Run the matching `check` after preparation. `VERIFIED` covers package files and pinned dependency trees for this checkout. An existing byte match permits verification only. Updates and rollback remain the responsibility of the current installation owner. Use a new client session to verify discovery, and a representative task to verify behavior. In a new worktree, verify the worktree's own project entries.
 
 ### Read one operation from a verified package

@@ -72,12 +72,43 @@ class StandaloneBaseline(unittest.TestCase):
         self.entry.symlink_to(self.vendor, target_is_directory=True)
         self.assertEqual(verifier.verify(self.project)["status"], "PASS")
 
-    def test_global_only_never_falls_back(self):
+    def install_global(self):
         global_copy = self.home / verifier.ENTRY
         global_copy.parent.mkdir(parents=True)
         shutil.copytree(self.vendor, global_copy)
-        self.assertEqual(verifier.verify(self.project)["code"], "PROJECT_DEPENDENCY_MISSING")
-        self.assertFalse(self.entry.exists())
+        return global_copy
+
+    def test_global_bootstraps_empty_repository_without_writes(self):
+        shared = self.install_global()
+        shutil.rmtree(self.project / ".agents")
+        result = verifier.verify(self.project)
+        self.assertEqual(result["code"], "PINNED_GLOBAL_PACKAGE")
+        self.assertEqual(result["resolved_package"], str(shared))
+        self.assertEqual(result["scope"], "global")
+        self.assertFalse((self.project / ".agents").exists())
+
+    def test_global_requires_current_pin_even_when_linked(self):
+        shared = self.home / verifier.ENTRY
+        shared.parent.mkdir(parents=True)
+        shared.symlink_to(self.vendor, target_is_directory=True)
+        self.assertEqual(verifier.verify(self.project)["status"], "PASS")
+        with patch.dict(verifier.PROJECT_PIN, {"tree_digest": verifier.SOURCE["tree"]}), \
+                patch.dict(verifier.SOURCE, {"tree": "0" * 40}):
+            self.assertEqual(verifier.verify(self.project)["code"], "DEPENDENCY_TREE_MISMATCH")
+            self.copied()
+            result = verifier.verify(self.project)
+            self.assertEqual(result["code"], "PINNED_PROJECT_PACKAGE")
+            self.assertEqual(result["source"]["commit"], verifier.PROJECT_PIN["revision"])
+
+    def test_damaged_project_never_uses_valid_global(self):
+        self.install_global()
+        self.copied()
+        (self.entry / "domain.md").unlink()
+        result = verifier.verify(self.project)
+        self.assertEqual(result["code"], "DEPENDENCY_TREE_MISMATCH")
+        self.assertEqual(result["scope"], "project")
+        (self.entry / "SKILL.md").unlink()
+        self.assertEqual(verifier.verify(self.project)["status"], "BLOCKED")
 
     def test_equal_global_copy_cannot_be_project_target(self):
         global_copy = self.home / verifier.ENTRY
@@ -123,8 +154,9 @@ class StandaloneBaseline(unittest.TestCase):
             verifier.verify(self.project)
 
     def test_dangling_entry_is_missing_not_global(self):
+        self.install_global()
         self.entry.symlink_to(self.root / "absent")
-        self.assertEqual(verifier.verify(self.project)["code"], "PROJECT_DEPENDENCY_MISSING")
+        self.assertEqual(verifier.verify(self.project)["code"], "DEPENDENCY_LINK_BROKEN")
         self.assertTrue(self.entry.is_symlink())
 
     def test_nested_directory_is_not_project_root(self):
