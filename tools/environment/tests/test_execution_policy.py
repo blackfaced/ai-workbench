@@ -28,7 +28,7 @@ def git(repo, *args):
                           capture_output=True, check=True).stdout.strip()
 
 
-class ExecutionPolicy(unittest.TestCase):
+class PolicyFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -69,6 +69,8 @@ class ExecutionPolicy(unittest.TestCase):
         return {p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
                 for p in Path.home().rglob('*')}
 
+
+class ExecutionPolicy(PolicyFixture):
     def test_e01_preferences_override_reuse_expire_and_revoke(self):
         before = self.snapshot()
         self.assertEqual(self.query(code=1)['status'], 'missing')

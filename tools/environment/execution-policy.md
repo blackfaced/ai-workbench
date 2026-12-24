@@ -2,7 +2,7 @@
 
 Domain: coding, ops
 
-在项目接入或独立验证时，从可信的 AIWB 源码目录运行 `execution_policy.py`（Python 3.9+、POSIX、Git）。只需目标项目的 Git checkout。普通本地测试和 Mock 沿用原权限。工具仅处理用户确认的范围和限制，不安装 Hook、不发请求、不记账。
+在项目接入或独立验证时，从可信的 AIWB 源码目录运行 `execution_policy.py`（Python 3.9+、POSIX、Git）。只需目标项目的 Git checkout。普通本地测试和 Mock 沿用原权限。授权工具仅处理用户确认的范围和限制。按[独立任务额度](task-budget.md)核算用量。两个工具均不安装 Hook、不发请求。
 
 ## 先查现行范围
 
@@ -69,4 +69,4 @@ printf '%s\n' '{"id":"sample-call"}' | python3 -B "$tool" revoke --project "$pro
 
 `external_quota` 单列所有者提供的服务端硬配额观察。可信提供方可按查询返回的 `binding` 和 `external_quota.key`，在上述目录的 `quotas/<key>.json` 放置私有观察。使用 `version: 1`、查询返回的 `owner`、`binding`、`project`，`target` 只含 scope 的 `tier`、`environment`、`account_ref`、`service` 及存在时的 `model`。另填来源标签 `source`、版本标签 `revision`、UTC `expires_at` 和 `remaining` 数组。各项沿用限制格式，范围为 `external`，必须带对应 `service`。确认时发现的来源保存为 `quota_ref`，也可显式指定。已绑定来源缺失、过期或冲突时暂停。
 
-`unknown` 不代表免费、无限或有权调用。观察依赖提供方维护，实际强制限制由服务端执行。任务用量由计量方另查。[启动观察](project-context-installation.md) 独立处理，`available` 不授予调用权，`insufficient` 仍阻止对应受管启动准备。
+`unknown` 不代表免费、无限或有权调用。观察依赖提供方维护，实际强制限制由服务端执行。用 [task_budget.py](task-budget.md) 另查任务用量。[启动观察](project-context-installation.md) 独立处理，`available` 不授予调用权，`insufficient` 仍阻止对应受管启动准备。

@@ -16,6 +16,8 @@ When the owner opts in or an existing plan references execution policy, use the 
 
 Reuse matching decisions. Include only uncovered conditions and proposed limits in the existing batch confirmation. Use `confirm`, `change` or `revoke` only for the owner's explicit decision. Preserve native approvals. Production reads require explicit coverage. Production writes and irreversible effects require separate approval. If the tool or a source is unavailable, report the gap for that action and continue independent work.
 
+For metered operations use `tools/environment/task_budget.py` and its adjacent `task-budget.md` from the same checkout. Start only a new independent task. Recover with `summary` using the original agent and task IDs across batches, retries and context changes. Stop if history cannot be verified. Reserve once per attempt before sending. Record verified receipts by attempt ID and query uncertain outcomes before retrying.
+
 Immediately before a real operation, re-query and check all applicable limits against task usage, outstanding attempts, cost bounds and current provider quota. Startup readiness, credentials and budget suggestions confer no call rights. For cleanup supply the actual run and resource creation evidence. In SECURITY or other shared guidance include only how to query from the current checkout. Keep private decisions, balances, secrets and receipts out of shared instructions.
 
 ## Validate and maintain

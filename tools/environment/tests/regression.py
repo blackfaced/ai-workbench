@@ -1594,6 +1594,15 @@ def _subsuite_specs():
             "sub_jobs": 1,
         },
         {
+            "slug": "task-budget",
+            "log": "task-budget.log",
+            "label": "Task budget: atomic reservations, recovery and receipts",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_task_budget.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
             "slug": "managed-preflight",
             "log": "managed-preflight.log",
             "label": "Managed preflight: presence, redaction and question decisions",
