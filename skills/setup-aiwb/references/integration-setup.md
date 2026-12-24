@@ -10,6 +10,14 @@ For frontends, prefer the repository's local development command (such as `pnpm 
 
 Writing the requested reusable guide is authorized setup work; publishing or updating execution records in an Issue still follows the project's existing write authority. If invoked as part of `deliver-spec`, reuse its confirmed execution plan. Keep a controlled result draft when the tracker or write authority is unavailable and report the pending write; do not substitute a new repository run report. Present concrete operations, targets, side effects, costs when relevant, and cleanup before executing actions not covered by existing authorization. Reuse the batch confirmation instead of creating another approval ritual. Read-only discovery may precede it; deployments, real API calls, and test-data writes may not.
 
+## Optional execution policy
+
+When the owner opts in or an existing plan references execution policy, use the trusted AIWB checkout's `tools/environment/execution_policy.py` and its adjacent `execution-policy.md`. Run `show` for the selected project and checkout, then `query` for each actual scope in the plan. Inspect existing owner-approved sources and provider hard quotas first. Resolve the real environment, account reference, target, operation, side effects and isolation evidence from the plan and providers. Never infer isolation from a test label.
+
+Reuse matching decisions. Include only uncovered conditions and proposed limits in the existing batch confirmation. Use `confirm`, `change` or `revoke` only for the owner's explicit decision. Preserve native approvals. Production reads require explicit coverage. Production writes and irreversible effects require separate approval. If the tool or a source is unavailable, report the gap for that action and continue independent work.
+
+Immediately before a real operation, re-query and check all applicable limits against task usage, outstanding attempts, cost bounds and current provider quota. Startup readiness, credentials and budget suggestions confer no call rights. For cleanup supply the actual run and resource creation evidence. In SECURITY or other shared guidance include only how to query from the current checkout. Keep private decisions, balances, secrets and receipts out of shared instructions.
+
 ## Validate and maintain
 
 After authorization, execute only the necessary setup/health checks within the agreed test boundary. Record the actual command, date, source commit, environment, outcome, and evidence reference for each verified path. Pin the deployed candidate to a commit/image digest or report identity as unverified; testing an old service does not verify the new implementation. Use named test resources and clean up only resources created by this run within authorized scope. Report remaining resources and cleanup failures.

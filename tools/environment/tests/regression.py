@@ -1585,6 +1585,15 @@ def _subsuite_specs():
             "sub_jobs": 3,
         },
         {
+            "slug": "execution-policy",
+            "log": "execution-policy.log",
+            "label": "Execution policy: private authorization, scope and shared limits",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_execution_policy.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
             "slug": "managed-preflight",
             "log": "managed-preflight.log",
             "label": "Managed preflight: presence, redaction and question decisions",
