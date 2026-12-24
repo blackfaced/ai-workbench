@@ -1658,6 +1658,16 @@ def _subsuite_specs():
             "sub_jobs": 1,
         },
         {
+            "slug": "claude-knowledge",
+            "log": "claude-knowledge.log",
+            "label": "Claude 项目知识：工作树、作用域、隔离与撤销",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_claude_knowledge.py"),
+            "module": "test_claude_knowledge",
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
             "slug": "claude-confirm-lifecycle",
             "log": "claude-confirm-lifecycle.log",
             "label": "Claude 确认 hook：隔离安装、检查和受管回滚",
