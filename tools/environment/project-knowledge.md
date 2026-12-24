@@ -8,7 +8,7 @@
 
 - **个人仓**。将简短指引（如 `AGENTS.md` 中“改路由前按 .aiwb/project-context.json 补读身份条件”）、该索引和它引用的权威章节一起纳入当前分支的 Git 跟踪。登记和查询都从当前 checkout 取文件。`differences` 列出与登记分支当前提交相比有变化的相关路径，分离 HEAD 登记时比较登记提交，基准不可用时为 `null`。另核未提交修改，按分支判断，保留旧分支原文。
 - **团队仓**。在仓外私人目录 `$shared` 放 `.aiwb/project-context.json`，各 `ref` 相对该目录。所有关联树下次读取都使用这份正文。`Evidence` 仍相对各自 checkout。保留团队指令、忽略项和现有接入原样。
-- **私人目录**。团队来源和两种模式的可选草稿箱 `$drafts` 都须是当前用户拥有的仓外绝对目录，建议权限 0700，拒绝符号链接、关联工作树和 Git 元数据内的位置。只读时省略 `--drafts`。登记草稿位置不执行采集。
+- **私人目录**。团队来源和两种模式的可选草稿箱 `$drafts` 都须是当前用户拥有的仓外绝对目录，建议权限 0700，拒绝符号链接、关联工作树和 Git 元数据内的位置。草稿箱须独立于权威文件。只读时省略 `--drafts`。登记本身不采集，获准后 `resolve` 返回 `capture_guidance`，由客户端连同当前绑定命令入口提供给 Agent。
 
 ### 登记与只读检查
 
@@ -114,7 +114,28 @@ python3 -B "$tool" read --repo "$repo" --project garden --source routes.md --id 
 - **discover** 可按 `--dimension`（PRODUCT、DESIGN、SECURITY）和 `--entrypoint` 取交集。仅打开匹配的声明来源以计算修订，返回短索引 `items`、未找到可定位条目的维度 `unknown` 和逐项 `errors`。同一项目内每个 `topic` 只有一个权威条目。不同来源可用相同 ID。旧声明只有 `ref` 和可选的 `load` 时，无过滤查询给出 `id=document` 的文档指针，读取会提示缺少条目声明。原渲染入口继续按需引用，保留 `lazyPolicy=complete` 的完整加载要求。
 - **read** 按项目、来源和 ID 精确读取。`revision` 绑定项目、来源、索引项和该条完整 Markdown 块，换行统一为 LF。修改同文件其他条目不影响本条。可选 `--revision` 用于核对预期值。`--max-bytes` 限制可交付的 UTF-8 条目大小，包含边界标记。超限不返回半段正文。一次读取本身不授予复用资格。
 - **check** 要求已读修订，重读后分别给出知识状态 `state` 和本次适用性 `applicability`。入口或环境不覆盖时为 `not_applicable`，依赖值变化为 `preconditions_changed`，缺证或观测值为 `unknown` 时为 `unverified`，未决反例为 `conflict`。按 `reason`、`review` 和缺项核实。只可在 `reusable=true` 且实际任务符合正文边界和例外时沿用结论。CLI 只比较提交的观测值，不分析业务代码或授予执行权限。
-- **capture** 预留获准草稿箱、发现、初步结论或疑问、依据，后续返回新建或补证的稳定引用和写入结果。**feedback** 预留原条目引用、修订、纠正或反例和依据，后续返回待核事项或旧修订冲突。当前两者只接受选择参数，返回 `unsupported` 和 `written=false`，不保存、不采纳。
+- **capture** 在已登记的私人草稿箱记录新发现。**feedback** 关联已读条目和修订，记录待核的纠正或反例。两者通过 `knowledge_binding.py` 调用。显式目录读取器 `project_knowledge.py` 没有草稿授权，写操作仍返回 `unsupported`。
+
+### 发现时保存，结束时补证
+
+客户端根据 `capture_guidance` 判断是否有复用价值，跳过一次性改字。已批准的目录内无需逐条确认。只在标准输入传三个非空单行字符串，每项最多 512 字符。用脱敏摘要和依据位置，排除凭据、会话原文和日志。工具只拦截部分常见敏感格式，提交前仍须自行核对。
+
+下例沿用上面已登记的合成项目、`routes.md` 和 `read` 确认过的条目修订 `$rev`。在真实项目中，只有观察到相应事实时才执行。
+
+```sh
+printf '%s\n' '{"finding":"公共路由共用错误映射","conclusion":"只传递业务原因","evidence":"用户确认"}' |
+  python3 -B "$k" capture --cwd "$repo" --entrypoint public
+printf '%s\n' '{"finding":"公共路由共用错误映射","conclusion":"只传递业务原因","evidence":"routes.py:12"}' |
+  python3 -B "$k" capture --cwd "$repo" --entrypoint public
+printf '%s\n' '{"finding":"公共路由可绕过网关","conclusion":"核实挂载顺序","evidence":"routes.py:7"}' |
+  python3 -B "$k" feedback --cwd "$repo" --entrypoint public --source routes.md --id auth --revision "$rev"
+python3 -B "$k" check --cwd "$repo" --entrypoint public --source routes.md --id auth --revision "$rev" \
+  --environment test --evidence '{"gateway":"enabled"}'
+```
+
+前两次分别返回 `created` 和 `supplemented`，`ref` 指向同一份私人 Markdown。文件保留项目、入口、状态、带时间的观察和可选事件 ID。已知引用时传 `--ref`，改写发现措辞也能补到原条目。否则按项目、入口、操作和折叠空白后的发现精确匹配，反馈还须匹配来源、条目和修订。独立任务中同样的纠正再次发生时，用 `--event` 区分每次观察。重复投递沿用同一个 ID 和相同内容，补充新依据用新的 ID 或省略。相同 ID 内容冲突时先核实。
+
+结束前查漏补证。按 `notify` 简报新增、实质补证或失败。原样重放返回 `unchanged`、`written=false`、`notify=false`。无写权时只展示候选，失败明确说明未保存，保留原位置。反馈的入口须属于已读条目，修订变化时先重读。上例最后一次检查会要求复核，正式条目保持原样。采纳、订正正式来源及发布另需对应授权。
 
 ### 条目和依据格式
 
@@ -122,7 +143,9 @@ python3 -B "$tool" read --repo "$repo" --project garden --source routes.md --id 
 
 ### 可见反馈
 
-调用方先按本次权限筛选待核反例，再给 `check` 追加 `--visible-feedback` 并通过标准输入传 JSON 数组。未指定时不读取标准输入或搜寻反馈文件。以下样例中的 `<revision>` 替换为上面读取的完整修订。
+`knowledge_binding.py check` 自动从本次获准的草稿箱读取同范围、同修订的未决反馈。匹配文件不可核实时返回 `unverified`，须检查目录或文件。未登记草稿箱时不搜索文件。显式目录读取器不访问私人草稿箱。
+
+两个入口都可另加 `--visible-feedback`，由调用方先按本次权限筛选，再通过标准输入传 JSON 数组。未指定时不读取标准输入。以下样例中的 `<revision>` 替换为上面读取的完整修订。
 
 ```json
 [{"project":"garden","source":"routes.md","id":"auth","revision":"<revision>","entrypoint":"public","status":"pending","reason":"Observed a bypass","ref":"draft-7"}]
@@ -134,8 +157,8 @@ python3 -B "$tool" read --repo "$repo" --project garden --source routes.md --id 
 
 | 码 | 结果 |
 | --- | --- |
-| 0 | `ok`、`not_configured`（未接入）或 `no_match`（无匹配）。判断复用时另看 `reusable` |
-| 1 | `partial`、`inaccessible`、`not_found`、`incomplete`、`revision_changed`、`invalid_input` 或 `unsupported`。按原引用补读或核对声明，不换来源 |
+| 0 | `ok`、`not_configured`（未接入）或 `no_match`（无匹配）。草稿操作返回 `created`、`supplemented` 或 `unchanged`。判断复用时另看 `reusable` |
+| 1 | `partial`、`inaccessible`、`not_found`、`incomplete`、`revision_changed`、`invalid_input`、`denied`、`conflict` 或 `unsupported`。按原引用补读或核对声明，不换来源 |
 | 2 | 命令行用法错误，帮助信息写到标准错误 |
 
-运行 `python3 -B tools/environment/tests/test_project_knowledge.py -v` 重放[隔离样例与反例](tests/test_project_knowledge.py)。该套件同时纳入[环境回归](README.md#回归测试)。
+运行 `python3 -B tools/environment/tests/test_project_knowledge.py -v` 重放[隔离样例与反例](tests/test_project_knowledge.py)。用 `python3 -B tools/environment/tests/test_knowledge_capture.py -v` 检查隔离规则客户端的中断恢复、授权和反例复核。真实客户端的触发行为须另验。两套测试均纳入[环境回归](README.md#回归测试)。

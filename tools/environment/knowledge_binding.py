@@ -14,7 +14,7 @@ import execution_policy as policy
 import project_knowledge as knowledge
 
 
-QUERIES = ('discover', 'read', 'check')
+QUERIES = ('discover', 'read', 'check', *knowledge.WRITES)
 
 
 class BindingError(ValueError):
@@ -114,14 +114,18 @@ def inspect(config, root, roots, result):
     for ref in refs:
         result['review'] = str(source / ref)
         knowledge.local_file(source, ref)
+    drafts = None
     if config['drafts']:
+        require('draft' in config['access'], 'draft access')
         drafts = Path(config['drafts'])
         result['review'] = str(drafts)
         private_directory(drafts, roots)
+        require(not any(io.write_claims_overlap(drafts, source / ref) for ref in refs),
+                'drafts overlap an authoritative source')
         require(drafts.stat().st_mode & 0o200 and os.access(drafts, os.W_OK), 'drafts')
     del result['review']
     result.update(config, source_root=str(source), sources=refs)
-    return knowledge.KnowledgeProvider(root, config['project'], index, source_root=source)
+    return knowledge.KnowledgeProvider(root, config['project'], index, source_root=source, draft_dir=drafts)
 
 
 def run(args, result):
@@ -136,7 +140,9 @@ def run(args, result):
     outside(base, roots)
     action = args.operation
     write = action in ('apply', 'disable', 'restore')
-    with io.locks([path]) if write else contextlib.nullcontext():
+    # Serialize saving against revocation. Leave unrelated checkouts untouched.
+    saving = action in knowledge.WRITES
+    with io.locks([path]) if write or (saving and path.exists()) else contextlib.nullcontext():
         history, digest = load(path, identity)
         current = selected = history[-1]
         revision = len(history) - 1
@@ -156,6 +162,8 @@ def run(args, result):
             selected = history[-2]
         elif current is None:
             del result['review']
+            if saving:
+                return dict(result, status='denied', written=False, notify=True)
             return dict(result, status='not_configured')
         if selected:
             result.update(project=selected['project'], owner=selected['owner'])
@@ -164,6 +172,8 @@ def run(args, result):
             if action in QUERIES:
                 return dict(result, **knowledge.query(provider, args))
         if action == 'resolve':
+            if provider.draft_dir:
+                result['capture_guidance'] = knowledge.drafts.GUIDANCE
             return dict(result, status='ok')
         result.pop('review', None)
         changed = selected != current
@@ -192,7 +202,7 @@ def main():
             cmd.add_argument('--drafts', metavar='PRIVATE_DIRECTORY')
         if name in ('restore', 'apply'):
             cmd.add_argument('--revision', type=int, required=name == 'restore')
-        knowledge.query_arguments(cmd, name)
+        knowledge.query_arguments(cmd, name, bound=True)
     args = parser.parse_args()
     context = dict(review='checkout')
     try:
@@ -205,10 +215,12 @@ def main():
                 result['status'] = 'conflict'
         elif isinstance(exc, policy.Gap):
             result['gaps'] = exc.result['gaps']
+        if args.operation in knowledge.WRITES:
+            result.update(written=False, notify=True)
         if args.operation == 'check':
             result['applicability'] = 'unverified'
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
-    return 0 if result['status'] in ('ok', 'not_configured', 'no_match') else 1
+    return 0 if result['status'] in ('ok', 'not_configured', 'no_match', 'created', 'supplemented', 'unchanged') else 1
 
 
 if __name__ == '__main__':

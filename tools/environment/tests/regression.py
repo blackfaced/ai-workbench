@@ -1567,6 +1567,15 @@ def _subsuite_specs():
             "sub_jobs": 1,
         },
         {
+            "slug": "knowledge-capture",
+            "log": "knowledge-capture.log",
+            "label": "Private knowledge capture, interruption and scoped feedback",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_knowledge_capture.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
             "slug": "skill-read",
             "log": "skill-read.log",
             "label": "Project Skill selection and offline execution receipts",

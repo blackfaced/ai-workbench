@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only local KnowledgeProvider for an explicitly selected project."""
+"""Local KnowledgeProvider for an explicitly selected project."""
 import argparse
 import hashlib
 import json
@@ -10,6 +10,7 @@ import sys
 sys.dont_write_bytecode = True
 import context_declaration
 import context_io
+import knowledge_drafts as drafts
 from project_context import CLIENTS
 
 
@@ -114,12 +115,13 @@ def sections(repo, block):
 
 
 class KnowledgeProvider:
-    def __init__(self, repo, project, index, *, source_root=None):
+    def __init__(self, repo, project, index, *, source_root=None, draft_dir=None):
         # Evidence always belongs to the active checkout, even for private documents.
         self.source_root = source_root or repo
         self.repo = repo
         self.project = project
         self.index = index
+        self.draft_dir = draft_dir
 
     def discover(self, dimension=None, entrypoint=None):
         items, errors, documents = [], [], {}
@@ -183,6 +185,13 @@ class KnowledgeProvider:
         result['review'] = content['Evidence']
         if entrypoint not in result['entrypoints'] or environment not in ('unknown', required['environment']):
             return dict(result, applicability='not_applicable', reason='outside_scope')
+        if self.draft_dir:
+            target = {k: result[k] for k in TARGET}
+            try:
+                feedback = [*feedback, *drafts.pending(self.draft_dir, target)]
+            except (OSError, RuntimeError, ValueError):
+                return dict(result, status='inaccessible', applicability='unverified',
+                            reason='review_feedback', review=str(self.draft_dir))
         conflicts = [row for row in feedback if row['status'] == 'pending'
                      and all(row[k] == result[k] for k in TARGET)]
         if conflicts:
@@ -200,11 +209,23 @@ class KnowledgeProvider:
             return dict(result, applicability='unverified', reason='missing_evidence', dependencies=unknown)
         return dict(result, applicability='match', reason='verified', reusable=True)
 
-    def capture(self):
-        return dict(status='unsupported', operation='capture', written=False)
+    def capture(self, entrypoint, note, *, event=None, ref=None):
+        target = dict(project=self.project, entrypoint=entrypoint)
+        return drafts.save(self.draft_dir, target, note, event, ref)
 
-    def feedback(self):
-        return dict(status='unsupported', operation='feedback', written=False)
+    def feedback(self, source, key, revision, entrypoint, note, *, event=None, ref=None):
+        current = self.read(source, key, revision)
+        if not current['complete']:
+            return dict(status=current['status'], review=current['review'],
+                        revision=current.get('revision'), written=False, notify=True)
+        if entrypoint not in current['entrypoints']:
+            return dict(status='invalid_input', reason='outside_scope', review=current['review'],
+                        written=False, notify=True)
+        target = dict(project=self.project, source=source, id=key, revision=revision, entrypoint=entrypoint)
+        return drafts.save(self.draft_dir, target, note, event, ref)
+
+
+WRITES = ('capture', 'feedback')
 
 
 def run(args):
@@ -212,14 +233,25 @@ def run(args):
     if not repo.is_dir():
         raise OSError
     project = context_declaration.string(args.project if args.project is not None else str(repo), 'project')
-    write = args.operation in ('capture', 'feedback')
-    provider = KnowledgeProvider(repo, project, {} if write else load_index(repo))
-    if write:
-        return getattr(provider, args.operation)()
-    return query(provider, args)
+    if args.operation in WRITES:
+        # The explicit directory reader has no authority over the private binding.
+        return dict(status='unsupported', operation=args.operation, written=False)
+    return query(KnowledgeProvider(repo, project, load_index(repo)), args)
 
 
 def query(provider, args):
+    if args.operation in WRITES:
+        try:
+            payload = sys.stdin.read(16385)
+            if len(payload) > 16384:
+                raise ValueError
+            note = json.loads(payload, object_pairs_hook=unique)
+            target = (args.source, args.id, args.revision) if args.operation == 'feedback' else ()
+            return getattr(provider, args.operation)(*target, args.entrypoint, note,
+                                                    ref=args.ref, event=args.event)
+        except ValueError:
+            return dict(status='invalid_input', written=False, notify=True,
+                        review='redacted_summary_or_draft')
     if args.operation == 'discover':
         return provider.discover(args.dimension, args.entrypoint)
     if args.operation == 'read':
@@ -236,14 +268,18 @@ def query(provider, args):
                           args.environment, evidence, feedback)
 
 
-def query_arguments(cmd, name):
+def query_arguments(cmd, name, *, bound=False):
+    if bound and name in WRITES:
+        cmd.add_argument('--entrypoint', required=True)
+        cmd.add_argument('--ref', help='existing private candidate reference')
+        cmd.add_argument('--event', help='stable observation ID, reused on redelivery')
     if name == 'discover':
         cmd.add_argument('--dimension', choices=context_declaration.DIMENSIONS)
         cmd.add_argument('--entrypoint')
-    if name in ('read', 'check'):
+    if name in ('read', 'check') or bound and name == 'feedback':
         cmd.add_argument('--source', required=True)
         cmd.add_argument('--id', required=True)
-        cmd.add_argument('--revision', required=name == 'check')
+        cmd.add_argument('--revision', required=name != 'read')
     if name == 'read':
         cmd.add_argument('--max-bytes', type=int)
     if name == 'check':
