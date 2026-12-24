@@ -150,6 +150,7 @@ For offline comparison, run `python3 -IB tools/environment/tests/compare_project
 - [collect-from-dev](collect-from-dev/SKILL.md) — 核对远端候选与测试证据，在独立本地工作树取回开发结果.
 
 
+- [project-knowledge](project-knowledge/SKILL.md) — 独立初始化项目知识、复核假设或更新产品阶段。按[项目激活策略](#installation-policy)从本仓固定提交直接选用 `skills/project-knowledge/SKILL.md` 单文件包，保留 [LICENSE](../LICENSE)。如需[核对条目](../tools/environment/project-knowledge.md)，从同一提交运行只读工具。未加入默认 Profile。
 - [setup-aiwb](setup-aiwb/SKILL.md) — compose with upstream `setup-matt-pocock-skills` for the tracker, triage and Domain Docs baseline, then configure and verify project context for clients and worktrees, derive error/observability conventions and maintain integration-test guides.
 
 - [deliver-spec](deliver-spec/SKILL.md) — plan, implement, review and verify a spec; see its [project activation and usage guide](../workflows/implement-batch.md).
