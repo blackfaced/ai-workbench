@@ -191,6 +191,16 @@
       "note": "已退役；deliver-spec 为唯一第一方交付入口。当前 Profile 不登记旧名，默认及定向安装均不再分发；本仓保留历史文档链接，移除可调用元数据。客户端刷新及旧副本清理由独立授权操作处理，不由此登记证明。"
     },
     {
+      "name": "project-knowledge",
+      "source": "repo:skills/project-knowledge",
+      "revision": "in-repo",
+      "verified": false,
+      "clients": [],
+      "required_resources": ["SKILL.md"],
+      "license": "LICENSE",
+      "note": "第一方独立项目知识 Skill。按项目选择固定提交，未加入默认 Profile，客户端发现待验。"
+    },
+    {
       "name": "setup-aiwb",
       "source": "repo:skills/setup-aiwb",
       "revision": "in-repo",

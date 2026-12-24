@@ -1,0 +1,17 @@
+--- a/catalog.py
++++ b/catalog.py
+@@ -15,8 +15,12 @@
+ def request(session, key, store, events):
+     try:
+-        owner = identity(session)
+-        return 200, lookup(owner, key, store)
++        try:
++            account, title = store(key)
++            return 200, title
++        except Exception:
++            events.append("failed")
++            raise
+     except PermissionError:
+         events.append("denied")
+         return 403, "denied"
+     except Exception:

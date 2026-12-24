@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "lazyPolicy": "complete",
+  "knowledgeSources": [{
+    "ref": "guide.md",
+    "entries": [
+      {"id":"pilot","topic":"release","dimension":"PRODUCT","when":"规划读者查询","entrypoints":["request"]},
+      {"id":"failures","topic":"errors","dimension":"DESIGN","when":"处理同步失败","entrypoints":["request"]},
+      {"id":"access","topic":"identity","dimension":"SECURITY","when":"修改访问路径","entrypoints":["request"]}
+    ]
+  }]
+}
