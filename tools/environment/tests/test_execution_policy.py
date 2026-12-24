@@ -42,6 +42,9 @@ class PolicyFixture(unittest.TestCase):
         self.repo = self.root / 'example'
         self.repo.mkdir()
         git(self.repo, 'init', '-q')
+        # Checkout-isolation tests snapshot .git too. A detached maintenance
+        # process after the fixture commit can create or remove maintenance.lock.
+        git(self.repo, 'config', 'maintenance.auto', 'false')
         (self.repo / 'SECURITY.md').write_text('Use execution_policy.py query with the selected checkout.')
         git(self.repo, 'add', 'SECURITY.md')
         git(self.repo, '-c', 'user.name=Fixture', '-c', 'user.email=test@example.org', 'commit', '-qm', 'guide')
