@@ -1585,6 +1585,15 @@ def _subsuite_specs():
             "sub_jobs": 1,
         },
         {
+            "slug": "dsh-knowledge",
+            "log": "dsh-knowledge.log",
+            "label": "DSH NEXT discovery, protected instructions and checkout isolation",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_dsh_knowledge.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
             "slug": "kimi-discovery",
             "log": "kimi-discovery.log",
             "label": "Kimi ACP 隔离协议与 Profile 缺项回归",
