@@ -12,6 +12,14 @@ When adopting a reusable instruction pack, select the applicable rules from its 
 
 For runtime code, analyze and maintain [project error and observability conventions](error-observability.md) before finalizing its context: identify verified error adapters, diagnostic/measurement reuse points, consumer behavior and regression methods. Put a conditional pointer to the project-owned result in the effective context. For a configuration-only repair, reuse still-valid analysis or record why it is unaffected; do not perform unrelated code cleanup.
 
+## Optional project knowledge
+
+1. Confirm the selected checkout, stable project ID, source owner and read or private draft scope. Show the proposed locations and file changes first. Use the independent `project-knowledge` Skill from a reviewed AIWB revision for the initial investigation, draft and focused updates. Present the draft for confirmation before publishing with the source owner's permission.
+2. For personal projects, maintain a short pointer to `.aiwb/project-context.json`, that index and its authoritative Markdown together under Git on the selected branch. Preserve existing instructions. For team projects keep every new knowledge file outside all worktrees and Git metadata, even when ignored. For either mode use only an approved external private draft directory.
+3. Follow `tools/environment/project-knowledge.md` in that AIWB revision. Run `knowledge_binding.py plan`, review the owner, access, sources, checkout and record, then `apply` with the reviewed revision. Verify `resolve` and a complete scoped read from the actual cwd. Use `disable` or guarded `restore` only for the selected local binding. Keep native trust, execution authorization and other machines independent.
+
+The user-level lookup only locates explicitly registered projects. It needs no per-worktree preparation. Missing knowledge calls for targeted verification of affected decisions. Preserve ADR 0013 provisioning and independent startup checks below, including complete loading requirements. Report actual client discovery separately.
+
 ## Choose a native entry point
 
 | Situation | Entry point |

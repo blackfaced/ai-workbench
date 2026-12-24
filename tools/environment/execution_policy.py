@@ -51,7 +51,7 @@ def date(value):
     return value
 
 
-def checkout(repo):
+def checkout_details(repo):
     """Resolve the common directory as for startup, and verify worktree membership."""
     def git(*args):
         proc = io.git_checkout(repo, *args, text=True, capture_output=True)
@@ -66,7 +66,13 @@ def checkout(repo):
     require('worktree ' + str(root) in registered, 'worktree', status='conflict')
     info = common.stat()
     identity = [str(common), info.st_dev, info.st_ino, os.getuid()]
-    return root, io.sha256_text(json.dumps(identity))
+    worktrees = [Path(line[len('worktree '):]) for line in registered if line.startswith('worktree ')]
+    return root, io.sha256_text(json.dumps(identity)), common, worktrees
+
+
+def checkout(repo):
+    root, binding, _, _ = checkout_details(repo)
+    return root, binding
 
 
 def private(path):
