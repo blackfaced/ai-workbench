@@ -58,6 +58,8 @@ For an explicitly authorized automatic Botmux startup, follow the [local startup
 
 ## Verify the effective context
 
+For opt-in DSH NEXT knowledge, follow `tools/environment/dsh-knowledge.md` in the reviewed AIWB revision. Verify the actual data directory, Profile, instruction plugin and byte budgets. Separate desktop startup, directory changes and resume from packaged headless evidence.
+
 Prefer the client's no-model prompt inspection when available: from the exact target directory, inspect `codex debug prompt-input` or `traex debug prompt-input` after checking that version's help. Use distinct harmless markers for team and private instructions in an isolated fixture or run-owned section, and verify both in the rendered input. Never print complete prompt/config dumps that can expose private instructions or credentials. Retain only necessary sanitized evidence.
 
 Exercise the entry paths actually used by the project:
