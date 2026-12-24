@@ -48,15 +48,25 @@ def load(path, target):
     if (not path.is_file() or st.st_nlink != 1 or st.st_mode & 0o077
             or not st.st_mode & 0o400):
         raise PermissionError
-    states = ('pending', 'resolved') if 'revision' in target else ('draft',)
+    states = ('pending', 'resolved') if 'revision' in target else ('draft', 'adopted')
     raw = path.read_bytes()
     draft = json.loads(raw.decode('utf-8').partition('```json\n')[2].removesuffix('\n```\n'))
     if (not isinstance(draft, dict) or render(draft).encode() != raw
-            or set(draft) != {'ref', 'target', 'status', 'observations'}
+            or set(draft) - {'review'} != {'ref', 'target', 'status', 'observations'}
             or draft['ref'] != path.name or draft['target'] != target
             or draft['status'] not in states
             or not isinstance(draft['observations'], list) or not draft['observations']):
         raise ValueError('review draft')
+    if 'review' in draft:
+        review = draft['review']
+        if (not isinstance(review, dict) or set(review) - {'reviewed'} != {
+                'request', 'previous_block', 'previous_revision', 'revision', 'source', 'id',
+                'action', 'basis', 'evidence', 'time'} or not all(
+                    isinstance(value, str) and value for k, value in review.items() if k != 'reviewed')
+                or not isinstance(review.get('reviewed', {}), dict)):
+            raise ValueError('review decision')
+    elif draft['status'] == 'adopted':
+        raise ValueError('missing decision')
     for row in draft['observations']:
         if (not isinstance(row, dict) or set(row) != FIELDS | {'time', 'event'}
                 or not summary(row['time'])):
@@ -83,7 +93,7 @@ def save(directory, target, note, event, ref):
         io.guard(path)
         if path.exists():
             draft, digest = load(path, target)
-            if draft['status'] == 'resolved':
+            if 'review' in draft or draft['status'] == 'resolved':
                 return dict(status='conflict', written=False, notify=True, ref=path.name)
         elif ref is not None:
             return dict(status='not_found', written=False, notify=True)
@@ -95,13 +105,14 @@ def save(directory, target, note, event, ref):
         observation = dict(note, event=event)
         for row in rows:
             if all(row[k] == v for k, v in observation.items()):
-                return dict(status='unchanged', ref=path.name, written=False, notify=False)
+                return dict(status='unchanged', ref=path.name, draft_revision=digest, written=False, notify=False)
             if event is not None and row['event'] == event:
                 return dict(status='conflict', ref=path.name, written=False, notify=True)
         rows.append(dict(observation, time=io.utc_iso()))
-        io.atomic_write(path, render(draft), expected=digest, mode=0o600)
+        text = render(draft)
+        io.atomic_write(path, text, expected=digest, mode=0o600)
         return dict(status='created' if len(rows) == 1 else 'supplemented',
-                    ref=path.name, written=True, notify=True)
+                    ref=path.name, draft_revision=io.sha256_text(text), written=True, notify=True)
 
 
 def pending(directory, target):
@@ -109,6 +120,7 @@ def pending(directory, target):
     scope = prefix(target)
     for name in sorted(os.listdir(directory)):
         if re.fullmatch(scope + r'[0-9a-f]{64}\.md', name):
-            draft, _ = load(directory / name, target)
+            draft, digest = load(directory / name, target)
             if draft['status'] == 'pending':
-                yield dict(target, status='pending', ref=name, reason=draft['observations'][0]['finding'])
+                yield dict(target, status='pending', ref=name, draft_revision=digest,
+                           reason=draft['observations'][0]['finding'])

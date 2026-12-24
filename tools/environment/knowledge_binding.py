@@ -141,7 +141,7 @@ def run(args, result):
     action = args.operation
     write = action in ('apply', 'disable', 'restore')
     # Serialize saving against revocation. Leave unrelated checkouts untouched.
-    saving = action in knowledge.WRITES
+    saving = action in knowledge.WRITES or action == 'maintain'
     with io.locks([path]) if write or (saving and path.exists()) else contextlib.nullcontext():
         history, digest = load(path, identity)
         current = selected = history[-1]
@@ -165,10 +165,22 @@ def run(args, result):
             if saving:
                 return dict(result, status='denied', written=False, notify=True)
             return dict(result, status='not_configured')
+        if action == 'maintain':
+            if args.project != current['project'] or not current['drafts']:
+                return dict(result, status='denied', written=False, notify=True)
+            if args.binding_revision != revision:
+                return dict(result, status='conflict', reason='binding_changed', written=False, notify=True)
         if selected:
             result.update(project=selected['project'], owner=selected['owner'])
             result['head'] = git(root, 'rev-parse', 'HEAD').strip()
             provider = inspect(selected, root, roots, result)
+            if action == 'maintain':
+                try:
+                    import knowledge_maintenance
+                except ModuleNotFoundError:
+                    return dict(result, status='inaccessible', reason='full_checkout_required',
+                                written=False, notify=True)
+                return dict(result, **knowledge_maintenance.run(provider, args, current['mode']))
             if action in QUERIES:
                 return dict(result, **knowledge.query(provider, args))
         if action == 'resolve':
@@ -190,7 +202,7 @@ def run(args, result):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='operation', required=True)
-    for name in ('plan', 'apply', 'resolve', 'disable', 'restore', *QUERIES):
+    for name in ('plan', 'apply', 'resolve', 'disable', 'restore', 'maintain', *QUERIES):
         cmd = commands.add_parser(name)
         cmd.add_argument('--cwd', type=Path, default=Path.cwd())
         if name in ('plan', 'apply'):
@@ -200,6 +212,12 @@ def main():
             selection.add_argument('--personal', metavar='TRACKED_GUIDE')
             selection.add_argument('--team', metavar='PRIVATE_DIRECTORY')
             cmd.add_argument('--drafts', metavar='PRIVATE_DIRECTORY')
+        if name == 'maintain':
+            cmd.add_argument('--project', required=True)
+            cmd.add_argument('--binding-revision', type=int, required=True)
+            cmd.add_argument('--source', required=True)
+            cmd.add_argument('--adopt', action='store_true', help='authorized to decide this batch')
+            cmd.add_argument('--publish', action='store_true', help='authorized to edit tracked knowledge')
         if name in ('restore', 'apply'):
             cmd.add_argument('--revision', type=int, required=name == 'restore')
         knowledge.query_arguments(cmd, name, bound=True)
@@ -215,7 +233,7 @@ def main():
                 result['status'] = 'conflict'
         elif isinstance(exc, policy.Gap):
             result['gaps'] = exc.result['gaps']
-        if args.operation in knowledge.WRITES:
+        if args.operation in knowledge.WRITES or args.operation == 'maintain':
             result.update(written=False, notify=True)
         if args.operation == 'check':
             result['applicability'] = 'unverified'

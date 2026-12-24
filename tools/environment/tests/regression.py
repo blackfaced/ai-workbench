@@ -1576,6 +1576,15 @@ def _subsuite_specs():
             "sub_jobs": 1,
         },
         {
+            "slug": "knowledge-maintenance",
+            "log": "knowledge-maintenance.log",
+            "label": "Knowledge review, guarded correction and scoped reuse",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_knowledge_maintenance.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
             "slug": "skill-read",
             "log": "skill-read.log",
             "label": "Project Skill selection and offline execution receipts",
