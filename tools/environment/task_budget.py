@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check and reserve local task limits, then reconcile attempt receipts. No service calls."""
 import argparse
+from contextlib import contextmanager
 from decimal import Decimal, localcontext
 import json
 import sys
@@ -168,7 +169,9 @@ def digest(obj):
     return io.sha256_text(json.dumps(obj, sort_keys=True))
 
 
-def run(args, payload):
+@contextmanager
+def ledger(args):
+    """One locked read/modify/write transaction. Never hold across service calls."""
     selected = policy.Policy(args.repo, args.project)
     identity = dict(version=1, binding=selected.binding, owner=selected.owner, project=selected.project,
                     agent=label(args.agent, 'agent'), task=label(args.task, 'task'))
@@ -197,6 +200,17 @@ def run(args, payload):
             require(record['identity'] == identity and digest(record) == checksum
                     and isinstance(record['attempts'], dict), 'task', status='unverified')
             attempts = record['attempts']
+        yield selected, attempts
+        if args.action != 'summary':
+            record = dict(identity=identity, attempts=attempts)
+            record['digest'] = digest(record)
+            data = json.dumps(record, sort_keys=True)
+            if io.sha256_text(data) != original:
+                io.atomic_write(path, data, expected=original, mode=0o600)
+
+
+def run(args, payload):
+    with ledger(args) as (selected, attempts):
         if args.action in ('check', 'reserve'):
             result, code = request(selected, attempts, payload, args.action == 'reserve')
             if code or args.action == 'check':
@@ -205,12 +219,6 @@ def run(args, payload):
             if args.action == 'receipt':
                 apply_receipt(selected, attempts, payload)
             result = dict(summary(selected, attempts), allowed=False, status=args.action)
-        if args.action != 'summary':
-            record = dict(identity=identity, attempts=attempts)
-            record['digest'] = digest(record)
-            data = json.dumps(record, sort_keys=True)
-            if io.sha256_text(data) != original:
-                io.atomic_write(path, data, expected=original, mode=0o600)
         return result, 0
 
 
