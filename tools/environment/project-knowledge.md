@@ -1,6 +1,44 @@
 # 按需读取项目知识
 
-从 AIWB 根目录用 Python 3.9+ 标准库运行 `tools/environment/project_knowledge.py`。每次选择 `--repo` 指向当前项目根目录。可用 `--project` 传入调用方已核对的稳定项目 ID，省略时使用 checkout 的绝对路径。连续调用应使用同一身份。这里不查注册表、不继承环境变量里的声明，也不推导任何授权。
+单独核对指定目录时，从 AIWB 根目录用 Python 3.9+ 标准库运行 `tools/environment/project_knowledge.py`。每次选择 `--repo` 指向当前项目根目录。可用 `--project` 传入调用方已核对的稳定项目 ID，省略时使用 checkout 的绝对路径。连续调用应使用同一身份。这里不查注册表、不继承环境变量里的声明，也不推导任何授权。
+
+## 自愿接入项目
+
+在完整 `setup-aiwb` 中选择项目知识，或单独启用。先核对项目、维护者、拟改文件和权限，再用同一固定版本的 [project-knowledge](../../skills/project-knowledge/SKILL.md) 调查并交付初稿。确认依据和维护权后，按[下方格式](#跑通一次查询)准备索引和 Markdown。登记命令只管理本机绑定。
+
+- **个人仓**。将简短指引（如 `AGENTS.md` 中“改路由前按 .aiwb/project-context.json 补读身份条件”）、该索引和它引用的权威章节一起纳入当前分支的 Git 跟踪。登记和查询都从当前 checkout 取文件。`differences` 列出与登记分支当前提交相比有变化的相关路径，分离 HEAD 登记时比较登记提交，基准不可用时为 `null`。另核未提交修改，按分支判断，保留旧分支原文。
+- **团队仓**。在仓外私人目录 `$shared` 放 `.aiwb/project-context.json`，各 `ref` 相对该目录。所有关联树下次读取都使用这份正文。`Evidence` 仍相对各自 checkout。保留团队指令、忽略项和现有接入原样。
+- **私人目录**。团队来源和两种模式的可选草稿箱 `$drafts` 都须是当前用户拥有的仓外绝对目录，建议权限 0700，拒绝符号链接、关联工作树和 Git 元数据内的位置。只读时省略 `--drafts`。登记草稿位置不执行采集。
+
+### 登记与只读检查
+
+在已审阅的 AIWB 根目录设置 `k=tools/environment/knowledge_binding.py`。下例用维护者确认的稳定项目 ID `garden`，`$repo` 是实际启动目录。个人仓示例使用 Bash 数组，团队仓将数组中的 `--personal AGENTS.md` 换为 `--team "$shared"`。
+
+```bash
+k=tools/environment/knowledge_binding.py
+options=(--cwd "$repo" --project garden --owner alice --personal AGENTS.md --drafts "$drafts")
+python3 -B "$k" plan "${options[@]}"
+# 核对 owner、common_dir、source_root、sources、access、drafts 和 record，首次登记 revision 为 0
+python3 -B "$k" apply "${options[@]}" --revision 0
+python3 -B "$k" resolve --cwd "$repo"
+python3 -B "$k" discover --cwd "$repo" --dimension SECURITY
+```
+
+从索引取 `revision`，沿用下方 `read` 和 `check` 例子的参数，将工具换为 `"$k"`、将 `--repo "$repo" --project garden` 换为 `--cwd "$repo"`。省略 `--cwd` 时使用进程当前目录。子目录和手工或 IDE 创建的关联树无需再接入。每次按实际 cwd 验证工作树成员关系和本机 Git common-dir 身份。独立 clone、同名仓和其他设备须各自确认并登记，可沿用稳定项目 ID。未登记时仍可按下方显式入口读本仓公开知识。
+
+`resolve` 只读核对来源和引用。`ok` 表示可定位，`not_configured` 表示未启用，`inaccessible` 时根据 `review` 检查路径、权限或声明，回查受影响的依据。只有完整读取和适用性判定支持复用。发现失败不新增启动拒绝。[原生私人配置](project-context-installation.md#inspect-registered-startup) 仍依 ADR 0013 逐工作树准备、核实信任和完整加载。登记不证明客户端实际加载，不改变[执行授权](execution-policy.md)。
+
+### 变更与恢复
+
+换目录或调整访问范围时重新 `plan`，将本次返回的登记 `revision` 传给 `apply --revision`。它与条目的内容修订独立。重复相同设置不另存副本。绑定及历次设置保存在 `~/.local/state/setup-aiwb/knowledge/` 下的 `record`，不复制正文。下例假设首次登记后直接关闭，关闭返回修订 2。
+
+```bash
+python3 -B "$k" disable --cwd "$repo"
+python3 -B "$k" restore --cwd "$repo" --revision 2
+python3 -B "$k" resolve --cwd "$repo"
+```
+
+`restore` 只撤销指定的最近一次本机变更。修订过期、记录被手工修改或待恢复位置不可访问时保留现状，核实原因后重试。关闭和恢复均保留知识、私人草稿和其他配置。
 
 ## 跑通一次查询
 

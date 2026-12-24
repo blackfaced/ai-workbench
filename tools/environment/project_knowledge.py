@@ -114,7 +114,9 @@ def sections(repo, block):
 
 
 class KnowledgeProvider:
-    def __init__(self, repo, project, index):
+    def __init__(self, repo, project, index, *, source_root=None):
+        # Evidence always belongs to the active checkout, even for private documents.
+        self.source_root = source_root or repo
         self.repo = repo
         self.project = project
         self.index = index
@@ -129,7 +131,7 @@ class KnowledgeProvider:
                 continue
             try:
                 if source not in documents:
-                    documents[source] = local_file(self.repo, source).read_text('utf-8')
+                    documents[source] = local_file(self.source_root, source).read_text('utf-8')
             except (OSError, RuntimeError, UnicodeError):
                 errors.append(dict(source=source, id=key, status='inaccessible'))
                 continue
@@ -155,7 +157,7 @@ class KnowledgeProvider:
             return dict(result, status='not_found' if self.index else 'not_configured',
                         review=DECLARATION)
         try:
-            text = local_file(self.repo, source).read_text('utf-8')
+            text = local_file(self.source_root, source).read_text('utf-8')
         except (OSError, RuntimeError, UnicodeError):
             return dict(result, status='inaccessible')
         locator, block, state, missing = snapshot(self.project, source, entry, text)
@@ -214,6 +216,10 @@ def run(args):
     provider = KnowledgeProvider(repo, project, {} if write else load_index(repo))
     if write:
         return getattr(provider, args.operation)()
+    return query(provider, args)
+
+
+def query(provider, args):
     if args.operation == 'discover':
         return provider.discover(args.dimension, args.entrypoint)
     if args.operation == 'read':
@@ -230,27 +236,31 @@ def run(args):
                           args.environment, evidence, feedback)
 
 
+def query_arguments(cmd, name):
+    if name == 'discover':
+        cmd.add_argument('--dimension', choices=context_declaration.DIMENSIONS)
+        cmd.add_argument('--entrypoint')
+    if name in ('read', 'check'):
+        cmd.add_argument('--source', required=True)
+        cmd.add_argument('--id', required=True)
+        cmd.add_argument('--revision', required=name == 'check')
+    if name == 'read':
+        cmd.add_argument('--max-bytes', type=int)
+    if name == 'check':
+        cmd.add_argument('--entrypoint', required=True)
+        cmd.add_argument('--environment', required=True)
+        cmd.add_argument('--evidence', default='{}', help='verified dependencies as a JSON object')
+        cmd.add_argument('--visible-feedback', action='store_true', help='read authorized JSON array from stdin')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='operation', required=True)
     for name in ('discover', 'read', 'check', 'capture', 'feedback'):
         cmd = commands.add_parser(name)
+        query_arguments(cmd, name)
         cmd.add_argument('--repo', type=Path, required=True)
         cmd.add_argument('--project', help='caller-selected project ID (default: checkout path)')
-        if name == 'discover':
-            cmd.add_argument('--dimension', choices=context_declaration.DIMENSIONS)
-            cmd.add_argument('--entrypoint')
-        if name in ('read', 'check'):
-            cmd.add_argument('--source', required=True)
-            cmd.add_argument('--id', required=True)
-            cmd.add_argument('--revision', required=name == 'check')
-        if name == 'read':
-            cmd.add_argument('--max-bytes', type=int)
-        if name == 'check':
-            cmd.add_argument('--entrypoint', required=True)
-            cmd.add_argument('--environment', required=True)
-            cmd.add_argument('--evidence', default='{}', help='verified dependencies as a JSON object')
-            cmd.add_argument('--visible-feedback', action='store_true', help='read authorized JSON array from stdin')
     args = parser.parse_args()
     try:
         result = run(args)

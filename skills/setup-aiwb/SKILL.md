@@ -1,6 +1,6 @@
 ---
 name: setup-aiwb
-description: 基于 setup-matt-pocock-skills 建立的 tracker、triage 与 Domain Docs 基线，按项目配置和验证客户端上下文、私有规则及 worktree/Botmux 启动入口，分析并固化错误处理与可观测性约定，维护集成测试手册；项目接入、约定维护或 deliver-spec 缺少测试方法时使用。
+description: 基于 setup-matt-pocock-skills 建立的 tracker、triage 与 Domain Docs 基线，按项目配置和验证客户端上下文、私有规则及 worktree/Botmux 启动入口，分析并固化错误处理与可观测性约定，维护集成测试手册；项目接入、单独启停项目知识、约定维护或 deliver-spec 缺少测试方法时使用。
 ---
 
 Set up or maintain the target project's agent context and reusable integration-test guide. Use the project's actual rules, tools and entry points; keep per-run results in its existing Issue. This is a Skill, not the retired `aiwb setup` CLI; the selected client continues to own planning and execution.
@@ -15,6 +15,7 @@ After the baseline is established, read [project context setup](references/proje
 
 ## Choose the requested setup
 
+- For optional project knowledge, including knowledge-only setup, source changes or recovery, follow [knowledge binding](references/project-context.md#optional-project-knowledge). Offer it during full setup and proceed only on opt-in. Independent knowledge work needs no baseline installation.
 - For project onboarding, private project rules, client loading, or worktree/Botmux context, read [project context setup](references/project-context.md). Establish the project boundary before configuring its workflow.
 - For a reusable integration-test guide, including `deliver-spec` requests for missing test methods, read [integration setup](references/integration-setup.md) and use [the guide outline](references/integration-guide.md). Keep reusable instructions in the repository guide and execution results in the existing Issue. This remains independently usable; a guide-only request does not require changing client configuration.
 - For optional real-call authorization during onboarding or an independent policy check, use [execution policy](references/integration-setup.md#optional-execution-policy). Leave local tests and mocks on their existing permissions.
