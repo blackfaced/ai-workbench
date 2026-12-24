@@ -22,7 +22,33 @@ Existing user-global installations stay unchanged until a separately authorized 
 
 Use `/setup-aiwb` in Claude Code or `$setup-aiwb` in Codex from the target Git root. Each setup package resolves independently. The project entry takes precedence. Only a missing entry permits the matching package under `~/.agents/skills`. Resolve broken links or drift with the owner before continuing. The upstream `setup-matt-pocock-skills` keeps its explicit invocation policy. AIWB reads it by verified path.
 
-For a user installation, select a clean, pinned AIWB checkout. From its root:
+#### Install from PyPI
+
+Use Git and uv to install [setup-aiwb 0.1.0](https://pypi.org/project/setup-aiwb/0.1.0/) without an AIWB checkout. Review the first command's preview before installing.
+
+```sh
+uvx setup-aiwb@0.1.0 install --global --dry-run
+uvx setup-aiwb@0.1.0 install --global
+uvx setup-aiwb@0.1.0 check --global
+```
+
+A missing Matt package requires network access to GitHub. The installer verifies its pinned Git tree, keeps the upstream license alongside it and links the two packages into `~/.agents/skills` and `~/.claude/skills`. New files and the installation record live under `~/.local/share/setup-aiwb/0.1.0/`. Matching packages keep their existing owners. On a conflict, inspect the reported path with its owner. This version supports first installation and read-only checks only. It cannot upgrade or roll back a previous version.
+
+From the exact target Git root, run `uvx setup-aiwb@0.1.0 check --project "$PWD"`. Expect `PASS` and a separate `scope=global` or `scope=project` for each package. A failed check exits nonzero and leaves existing files intact. In fresh client sessions, request a read-only onboarding preview with `$setup-aiwb` in Codex and `/setup-aiwb` in Claude Code. Verify the proposed tracker and glossary locations before allowing project changes.
+
+#### Rebuild and test the 0.1.0 wheel
+
+Run from the AIWB root with the 0.1.0 installer sources. The release used Python 3.11, uv 0.8.4 and the following fixed commit for Skill resources. To test a local wheel, replace `uvx setup-aiwb@0.1.0` in the commands above with `uvx --from "$wheel" setup-aiwb`.
+
+```sh
+out_dir="$(mktemp -d)"
+python3.11 -B tools/environment/build_setup_aiwb.py --revision 95a19253289fdcd3e77af865c3ecf54cf08f8fe8 --out-dir "$out_dir"
+wheel="$out_dir/setup_aiwb-0.1.0-py3-none-any.whl"
+```
+
+#### Install manually from source
+
+Select a clean, pinned AIWB checkout. From its root:
 
 1. Run `python3 -B tools/environment/env.py plan --profile home-mac --only setup-aiwb` and review all proposed changes. With installation authority, repeat with `apply` in place of `plan`. Save the backup ID for `env.py restore`. This selects only the setup mapping.
 2. Prepare the complete [Matt baseline](setup-aiwb/references/matt-project-baseline.md#prepare-a-missing-package-directly) under `~/.agents/skills/setup-matt-pocock-skills` from the current [source pin](sources.lock.json). Keep the license beside the vendor package. Check it with `python3 -B tools/environment/check_upstream_skill.py setup-matt-pocock-skills ~/.agents/skills/setup-matt-pocock-skills`.

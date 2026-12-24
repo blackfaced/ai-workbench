@@ -8,6 +8,7 @@ do not replace that evidence. Standard library only, Python 3.9 compatible.
 
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,10 +18,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+from zipfile import ZipFile
 
 sys.dont_write_bytecode = True
 
 from regression import ENV_DIR, Sandbox, base_profile, isolated_env
+
+sys.path.insert(0, ENV_DIR)
+from build_setup_aiwb import finalize_wheel, stage as stage_wheel
 
 
 REPO = Path(ENV_DIR).parent.parent
@@ -316,6 +321,128 @@ def handoff_check(root):
             and companion.read_text() == "local edit\n", "handoff detects and preserves companion drift")
 
 
+def wheel_record(root):
+    wheel = root / "input.whl"
+    output = root / "output.whl"
+    record = "example.dist-info/RECORD"
+    for data in (b"abc", b"bad"):
+        with ZipFile(wheel, "w") as archive:
+            archive.writestr("example.py", data)
+            archive.writestr(record, f"example.py,sha256={hashlib.sha256(b'abc').hexdigest()},3\n{record},,\n")
+        if data == b"abc":
+            finalize_wheel(wheel, output)
+            with ZipFile(output) as archive:
+                require(archive.read("example.py") == data and archive.read(record).decode() ==
+                        f"example.py,sha256=ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0,3\n{record},,\n",
+                        "wheel uses unpadded base64url with unchanged payload")
+            final = root / "unchanged.whl"
+            finalize_wheel(output, final)
+            require(output.read_bytes() == final.read_bytes(), "standard RECORD needs no rewrite")
+        else:
+            try:
+                finalize_wheel(wheel, root / "invalid.whl")
+            except ValueError as error:
+                require("RECORD mismatch" in str(error), "reject changed wheel payload")
+            else:
+                raise AssertionError("accepted mismatched RECORD")
+
+
+def standalone_setup(root):
+    """Exercise staged wheel code without uv, a registry or a network connection."""
+    source, project, home, env, _ = project_package_fixture(root / "standalone")
+    upstream = root / "local-upstream"
+    upstream.mkdir()
+    git(upstream, env, "init", "-q")
+    (upstream / "LICENSE").write_text("Fixture license\n")
+    vendor = upstream / "package"
+    vendor.mkdir()
+    (vendor / "SKILL.md").write_text("---\ndisable-model-invocation: true\n---\n")
+    (vendor / "domain.md").write_text("Synthetic resource\n")
+    commit = commit_fixture(upstream, env)
+    tree = git(upstream, env, "rev-parse", "HEAD:package")
+    lock = source / "skills/sources.lock.json"
+    records = json.loads(lock.read_text())
+    pin, = [row for row in records["skills"] if row["name"] == "setup-matt-pocock-skills"]
+    script = source / "skills/setup-aiwb/scripts/verify_matt_baseline.py"
+    text = script.read_text()
+    for key, value in dict(source=upstream.resolve().as_uri(), revision=commit,
+                           source_path="package", tree_digest=tree).items():
+        text = text.replace(pin[key], value)
+        pin[key] = value
+    script.write_text(text)
+    lock.write_text(json.dumps(records))
+    revision = commit_fixture(source, env)
+    stage = root / "wheel-stage"
+    stage_wheel(source, revision, stage)
+    metadata = stage / "src/setup_aiwb-0.1.0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: setup-aiwb\nVersion: 0.1.0\n")
+    env["PYTHONPATH"] = str((stage / "src").resolve())
+    source.rename(source.with_name("checkout-hidden"))
+
+    def cli(*args, expected=0):
+        result = subprocess.run([sys.executable, "-B", "-c",
+                                 "import setup_aiwb; raise SystemExit(setup_aiwb.main())", *args],
+                                cwd=project, env=env, capture_output=True, text=True)
+        require(result.returncode == expected, f"standalone {args} exit={expected}" +
+                (result.stdout + result.stderr if result.returncode != expected else ""))
+        return result.stdout + result.stderr
+
+    def snapshot():
+        return {p: (p.lstat().st_mtime_ns, os.readlink(p) if p.is_symlink() else
+                    p.read_bytes() if p.is_file() else None) for p in home.rglob("*")}
+
+    before = snapshot()
+    cli("install", "--global", "--dry-run")
+    cli("check", "--global", expected=1)
+    require(snapshot() == before, "preview and missing check are read-only")
+    shared = home / ".agents/skills"
+    active = shared / "setup-aiwb"
+    passive = shared / pin["name"]
+    shared.mkdir(parents=True)
+    active.write_text("user file")
+    cli("install", "--global", expected=1)
+    require(active.read_text() == "user file" and not passive.exists(), "unmanaged entry kept")
+    active.unlink()
+    hidden = upstream.rename(root / "hidden-upstream")
+    before = snapshot()
+    require("fetch failed" in cli("install", "--global", expected=1) and snapshot() == before,
+            "failed fetch leaves discovery and installation untouched")
+    hidden.rename(upstream)
+    cli("install", "--global")
+    upstream.rename(hidden)
+    receipt = home / ".local/share/setup-aiwb/0.1.0/installation.json"
+    require(json.loads(receipt.read_text())["skill"]["revision"] == revision
+            and receipt.with_name("LICENSE.matt").is_file() and not missing_references(active / "SKILL.md")
+            and (active / "templates/project-context.schema.json").is_file(),
+            "standalone mapping, provenance and license are complete")
+    before = snapshot()
+    cli("install", "--global")
+    cli("check", "--global")
+    require("scope=global" in cli("check", "--project", str(project.resolve()))
+            and snapshot() == before and not (project / ".agents").exists(),
+            "repeat install and checks need no source or writes")
+    local = project / ".agents/skills"
+    shutil.copytree(passive, local / pin["name"])
+    mixed = cli("check", "--project", str(project.resolve()))
+    require("scope=global" in mixed and "scope=project" in mixed, "resolve both scopes independently")
+    shutil.copytree(active, local / active.name)
+    require(cli("check", "--project", str(project.resolve())).count("scope=project") == 2,
+            "project entries take precedence")
+    (local / active.name / "SKILL.md").unlink()
+    cli("check", "--project", str(project.resolve()), expected=1)
+    (passive / "domain.md").write_text("user edit")
+    before = snapshot()
+    cli("install", "--global", expected=1)
+    cli("check", "--global", expected=1)
+    require(snapshot() == before, "baseline drift blocks reinstall without replacing edits")
+    link = home / ".claude/skills/setup-aiwb"
+    link.unlink()
+    link.symlink_to(root / "missing")
+    cli("install", "--global", expected=1)
+    require(link.is_symlink() and not link.exists(), "broken link is preserved")
+
+
 def project_package_check(root):
     source, project, home, env, _ = project_package_fixture(root / "check")
     vendor = source / "synthetic-baseline"
@@ -482,6 +609,8 @@ def main():
         tasks = [
             (_run_matt_baseline, (root,)),
             (project_package_preview, (root,)),
+            (wheel_record, (root,)),
+            (standalone_setup, (root,)),
             (handoff_check, (root,)),
             (project_package_check, (root,)),
             (project_package_negative_controls, (root,)),
