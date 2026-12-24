@@ -30,7 +30,7 @@ def seed(source, marker):
     (source / SOURCE).write_text(AUTH.replace('The gateway', marker + ' gateway'))
 
 
-class Binding(execution.PolicyFixture):
+class BindingFixture(execution.PolicyFixture):
     def setUp(self):
         super().setUp()
         self.shared = self.root / 'private source'
@@ -77,6 +77,8 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         git(self.repo, 'add', '-f', DECL)
         self.commit()
 
+
+class Binding(BindingFixture):
     def test_k05_branch_guide_and_authority_follow_checkout(self):
         self.public()
         old = self.repo / '.worktrees/old'
