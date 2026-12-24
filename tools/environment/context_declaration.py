@@ -26,6 +26,46 @@ def fields(value, allowed, label):
         raise RuntimeError('unsupported %s fields: %s' % (label, sorted(unknown)))
 
 
+DIMENSIONS = ('PRODUCT', 'DESIGN', 'SECURITY')
+
+
+def knowledge_index(sources):
+    """The declaration owns routing. Bodies and lifecycle stay in Markdown."""
+    if not isinstance(sources, list):
+        raise RuntimeError('knowledgeSources must be array')
+    index = {}
+    topics = set()
+    for source in sources:
+        fields(source, {'ref', 'load', 'entries'}, 'knowledgeSource')
+        ref = string(source.get('ref'), 'knowledgeSource.ref')
+        if source.get('load', 'on-demand') != 'on-demand':
+            raise RuntimeError('unsupported source load')
+        if 'entries' not in source:
+            # Existing pointers can locate a document without asserting a rule.
+            index.setdefault((ref, 'document'), {'id': 'document', 'when': 'on-demand'})
+            continue
+        entries = source['entries']
+        if not isinstance(entries, list) or not entries:
+            raise RuntimeError('knowledgeSource.entries must be a non-empty array')
+        for entry in entries:
+            fields(entry, {'id', 'topic', 'dimension', 'when', 'entrypoints'}, 'entry')
+            key = string(entry.get('id'), 'entry.id')
+            topic = string(entry.get('topic'), 'entry.topic')
+            string(entry.get('when'), 'entry.when')
+            if not re.fullmatch(r'[A-Za-z0-9_.-]+', key) or entry.get('dimension') not in DIMENSIONS:
+                raise RuntimeError('invalid entry id or dimension')
+            routes = entry.get('entrypoints')
+            if not isinstance(routes, list) or not routes:
+                raise RuntimeError('entry.entrypoints must be a non-empty array')
+            for route in routes:
+                string(route, 'entry.entrypoints')
+            if topic in topics or 'topic' in index.get((ref, key), {}):
+                raise RuntimeError('ambiguous knowledge authority or duplicate entry')
+            topics.add(topic)
+            index[ref, key] = entry
+    return index
+
+
 def validate(decl, clients):
     fields(decl, ROOT_FIELDS, 'declaration')
     if 'version' in decl and (type(decl['version']) is not int or decl['version'] != 1):
@@ -50,12 +90,7 @@ def validate(decl, clients):
         raise RuntimeError('commit carriesWorkItem requires tracker.workItemIdRequired')
     if 'lazyPolicy' in decl and decl['lazyPolicy'] != 'complete':
         raise RuntimeError('unsupported lazyPolicy')
-    sources = decl.get('knowledgeSources', [])
-    if not isinstance(sources, list): raise RuntimeError('knowledgeSources must be array')
-    for source in sources:
-        fields(source, {'ref','load'}, 'knowledgeSource')
-        string(source.get('ref'), 'knowledgeSource.ref')
-        if source.get('load', 'on-demand') != 'on-demand': raise RuntimeError('unsupported source load')
+    knowledge_index(decl.get('knowledgeSources', []))
     fields(decl.get('pack', {}), {'source','revision'}, 'pack')
     if decl.get('pack') and set(decl['pack']) != {'source','revision'}:
         raise RuntimeError('pack needs both source and revision')

@@ -1540,6 +1540,15 @@ def _subsuite_specs():
             "sub_jobs": 1,
         },
         {
+            "slug": "project-knowledge",
+            "log": "project-knowledge.log",
+            "label": "Project knowledge discovery, complete reads and scoped checks",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_project_knowledge.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
             "slug": "skill-read",
             "log": "skill-read.log",
             "label": "Project Skill selection and offline execution receipts",

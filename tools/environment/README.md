@@ -20,6 +20,10 @@ For client loading and worktree verification, use the [Kimi and MiniMax validati
 
 **全局维护**继续使用现有 Profile。未过滤的 `bootstrap.sh --apply` 会安装 Profile 的 Skill。只维护指定工具或配置时，用 `env.py plan/apply/check --only ID` 选择组件。已有安装记录和受保护备份继续由 `restore` 处理。
 
+## 按需读取项目知识
+
+用 [project_knowledge.py](project-knowledge.md) 从指定 checkout 的 `knowledgeSources` 发现、读取和检查 Markdown 条目。只读命令直接从源码运行，无需安装客户端。
+
 ## cc-dispatch 固定版本入口
 
 需要本机跨仓 Claude 创建/恢复工具时，使用独立 `install_cc_dispatch.py` 的默认 plan、
