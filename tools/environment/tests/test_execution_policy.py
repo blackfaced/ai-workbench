@@ -257,6 +257,25 @@ class ExecutionPolicy(unittest.TestCase):
         self.assertEqual(receipt['limits'], [dict(count, constraint_id='task:requests')])
         self.assertEqual(self.confirm(dict(GRANT, id='duplicate', limits=[count])), receipt)
 
+    def test_e13_shared_ceiling_must_fit_existing_attempt_units_before_write(self):
+        count = dict(TASK, dimension='requests', unit='request', amount='3')
+        self.confirm(dict(GRANT, limits=[count, dict(ATTEMPT, unit='USD')]))
+        original = self.query()
+        before = self.snapshot()
+        other = dict(GRANT, id='b', scope=dict(SCOPE, service='service-b'), limits=[TASK])
+        self.assertEqual(self.confirm(other, code=1)['status'], 'conflict')
+        self.assertEqual(self.query(), original)
+        self.assertEqual(self.snapshot(), before)
+
+        sibling = dict(GRANT, id='c', scope=dict(SCOPE, model='model-c'), limits=[count])
+        current = self.confirm(sibling)
+        before = self.snapshot()
+        cap = dict(TASK, scope='service', service=SCOPE['service'])
+        result = self.cli('change', dict(sibling, limits=[count, cap]), approved=True,
+                          revision=current['revision'], code=1)
+        self.assertEqual(result['gaps'], ['limits.unit'])
+        self.assertEqual(self.snapshot(), before)
+
     def test_e13_ambiguous_and_inconsistent_limits(self):
         self.confirm()
         before = self.snapshot()

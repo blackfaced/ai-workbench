@@ -328,6 +328,11 @@ class Policy:
             result = self.decision(event)
             if action != 'revoke' and not result['matched']:
                 raise Gap(result['status'], *result['gaps'])
+            if action != 'revoke':
+                # New shared ceilings must also fit each existing grant's private attempt limits.
+                for other in self.active(event['at']):
+                    if other is not payload:
+                        applicable(other, [payload])
             state_dir().mkdir(parents=True, mode=0o700, exist_ok=True)
             self.base.mkdir(mode=0o700, exist_ok=True)
             io.atomic_write(self.base / self.filename(event), json.dumps(event, sort_keys=True),
