@@ -1621,6 +1621,15 @@ def _subsuite_specs():
             "sub_jobs": 1,
         },
         {
+            "slug": "scoped-validation",
+            "log": "scoped-validation.log",
+            "label": "Scoped validation: evidence, dispatch, retry and cleanup",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_scoped_validation.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
             "slug": "managed-preflight",
             "log": "managed-preflight.log",
             "label": "Managed preflight: presence, redaction and question decisions",
