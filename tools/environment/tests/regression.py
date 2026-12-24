@@ -1630,6 +1630,15 @@ def _subsuite_specs():
             "sub_jobs": 1,
         },
         {
+            "slug": "codex-knowledge",
+            "log": "codex-knowledge.log",
+            "label": "Codex knowledge discovery: user scope and checkout isolation",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_codex_knowledge.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
             "slug": "managed-preflight",
             "log": "managed-preflight.log",
             "label": "Managed preflight: presence, redaction and question decisions",
