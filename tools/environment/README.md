@@ -22,6 +22,8 @@ For client loading and worktree verification, use the [Kimi and MiniMax validati
 
 **全局维护**继续使用现有 Profile。未过滤的 `bootstrap.sh --apply` 会安装 Profile 的 Skill。只维护指定工具或配置时，用 `env.py plan/apply/check --only ID` 选择组件。已有安装记录和受保护备份继续由 `restore` 处理。
 
+维护者可按 [setup-aiwb 发布与复验](setup-aiwb-release.md) 演练候选 wheel、配置 PyPI 信任关系或单独复验已发布版本。
+
 ## 按需读取项目知识
 
 用 [project_knowledge.py](project-knowledge.md) 从指定 checkout 的 `knowledgeSources` 发现、读取和检查 Markdown 条目。只读命令直接从源码运行，无需安装客户端。
