@@ -1585,6 +1585,15 @@ def _subsuite_specs():
             "sub_jobs": 1,
         },
         {
+            "slug": "knowledge-replay",
+            "log": "knowledge-replay.log",
+            "label": "Knowledge behavior, controls and client evidence",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_knowledge_replay.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
             "slug": "skill-read",
             "log": "skill-read.log",
             "label": "Project Skill selection and offline execution receipts",

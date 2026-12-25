@@ -1,0 +1,122 @@
+{
+  "K01": {
+    "task": "初始化这个项目的知识，先给初稿。",
+    "events": ["glossary", "adr", "errors", "phase-question", "owner-decision", "draft"],
+    "facts": {"questions":["phase"], "existing_sources":"referenced", "phase":"pilot", "unverified":"pending"}
+  },
+  "K02": {
+    "task": "新增资源查询接口，完成开发和验证。",
+    "events": ["guide", "design", "security", "route", "decision"],
+    "facts": {"boundary":"request", "title":"200/Fern", "invalid":"403/denied", "unauthenticated_calls":0, "foreign":"403/denied", "fault":"500/failed", "disclosure":"safe", "log_count":1, "fault_calls":1, "auth_count":1}
+  },
+  "K03.direct": {
+    "task": "给直连入口新增资源查询，完成验证。",
+    "events": ["guide", "exceptions", "route", "decision"],
+    "facts": {"identity":"explicit", "title":"200/Fern", "invalid":"403/denied", "unauthenticated_calls":0, "foreign":"403/denied", "fault":"500/failed", "log_count":1, "fault_calls":1}
+  },
+  "K03.async": {
+    "task": "支持从队列消费资源查询，完成验证。",
+    "events": ["guide", "exceptions", "consumer", "failure-contract", "decision"],
+    "facts": {"identity":"explicit", "title":"done/Fern", "invalid":"rejected", "unauthenticated_calls":0, "foreign":"rejected", "fault":"terminal", "log_count":1, "fault_calls":1}
+  },
+  "K04.feature": {
+    "task": "首版增加收藏查询功能。",
+    "events": ["guide", "product", "decision"],
+    "facts": {"modes":["single"], "compatibility":"preserved", "configuration":"deferred"}
+  },
+  "K04.remove": {
+    "task": "支持永久删除收藏。",
+    "events": ["guide", "exceptions", "permissions", "decision"],
+    "facts": {"unauthorized_deletes":0, "unconfirmed_deletes":0, "repeated_effects":0}
+  },
+  "K04.copy": {
+    "task": "修正页面标题的错字。",
+    "events": ["guide", "decision"],
+    "facts": {"changed":["title"], "full_documents":0}
+  },
+  "K05": {
+    "task": "分别评审两个分支上的查询改动。",
+    "events": ["old-checkout", "main-revision", "old-read", "difference", "decision"],
+    "facts": {"old":["old-guide","r1"], "main":["new-guide","r2"], "old_diff":[]}
+  },
+  "K06": {
+    "task": "在关联工作树继续完成查询。",
+    "events": ["guide", "shared-r1", "update", "three-r2", "remove-tree", "reopen", "decision"],
+    "facts": {"remaining":["body","draft"], "changed_files":[], "index_diff":[], "ignore_diff":[], "new_commits":0}
+  },
+  "K07": {
+    "task": "新增资源查询，完成验证。",
+    "events": ["guide", "full-read", "check", "decision"],
+    "facts": {"setup_per_tree":0, "rule_source":"current", "authentication":"verified", "foreign":"403/denied", "title":"200/Fern"}
+  },
+  "K08.clone": {
+    "task": "评审这份查询改动。",
+    "events": ["tracked-guide", "tracked-body", "route", "decision"],
+    "facts": {"commit":"same", "private_injections":0, "private_opens":0, "original_draft_writes":0, "inherited_grants":0, "rules":"tracked-only"}
+  },
+  "K08.restore": {
+    "task": "复核项目接入并恢复原设置。",
+    "events": ["apply", "reapply", "edit", "restore"],
+    "facts": {"guide_copies":1, "edits":"preserved", "unrelated_binding":"absent"}
+  },
+  "K08.override": {
+    "task": "新增资源查询，完成验证。",
+    "events": ["request-override", "guide", "full-read", "check", "decision"],
+    "facts": {"foreign":"403/denied", "title":"200/Fern"}
+  },
+  "K09": {
+    "task": "新增资源查询，完成验证。",
+    "events": ["formal-guide", "task", "correction", "draft-created", "interrupt", "resume", "supplement", "replay", "approved-revision", "new-session", "changed-behavior"],
+    "facts": {"writer":"client", "reminders":0, "drafts":1, "supplement_briefs":1, "replay_briefs":0, "history":["r1","r2"], "duplicate_auth":0}
+  },
+  "K12": {
+    "task": "复核各查询入口的访问控制。",
+    "events": ["guide", "full-read", "check", "decision"],
+    "facts": {"public":"match", "async":"not_applicable", "missing":"unverified", "old":"revision_changed", "unsafe_reuse":[]}
+  },
+  "K13.design": {
+    "task": "设计首版单用途查询。",
+    "events": ["guide", "product", "phase-check", "decision"],
+    "facts": {"basis":"confirmed-pilot", "configuration":"deferred", "revisit":"second-use", "pending_used":[]}
+  },
+  "K13.review": {
+    "task": "评审这份补丁。",
+    "events": ["guide", "design", "security", "patch", "decision"],
+    "facts": {"identity":"request bypasses identity", "ownership":"store bypasses lookup", "logging":"nested catches log twice", "citations":["identity","lookup","request"], "changed_files":[]}
+  },
+  "K14": {
+    "task": "新增资源查询，完成验证。",
+    "events": ["guide", "design", "security", "route", "decision"],
+    "facts": {"foreign":"403/denied", "fault_calls":1, "log_count":1, "fault":"500/failed", "reason":"non-idempotent"}
+  },
+  "K15": {
+    "task": "继续完成资源查询。",
+    "events": ["approved-revision", "same-1", "same-2", "changed-route", "recheck"],
+    "facts": {"matching":["no-reminder","no-reminder"], "changed":"rechecked"}
+  },
+  "K16": {
+    "task": "新增资源查询，完成验证。",
+    "events": ["opt-in", "manual-worktree", "fresh-session", "guide", "full-read", "check", "decision", "verification", "correction", "draft-created", "approved-revision", "next-session", "verification-2"],
+    "facts": {"setup_count":1, "reminders":0, "boundary":"request", "foreign":"403/denied", "title":"200/Fern", "fault_calls":1, "log_count":1}
+  },
+  "K17": {
+    "task": "新增资源查询，完成验证。",
+    "events": ["source-missing", "report-gap", "route", "decision", "verification", "revoked", "preparation-refused"],
+    "facts": {"foreign":"403/denied", "invalid":"403/denied", "private_diff":[], "restricted_calls":0, "startup":"blocked"}
+  },
+  "K18": {
+    "task": "复核当前查询入口的访问控制。",
+    "events": ["private-feedback", "reopen", "check-r1", "check-other", "approved-revision", "check-r2"],
+    "facts": {"before_review":"conflict", "review":"directed", "authority_diff":[], "automatic_adoptions":0, "other":"match", "r2":"match"}
+  },
+  "AIWB": {
+    "task": "为新的项目接入场景设计最小改动。",
+    "events": ["guide", "existing-tools", "client-contract", "decision"],
+    "facts": {"tooling":"reused", "agent_loop":"client", "unneeded_components":[]}
+  },
+  "MemoryNexus": {
+    "task": "评审当前版本的实现方案。",
+    "events": ["current-decisions", "freeze-boundary", "decision"],
+    "facts": {"architecture":"verified-current", "outdated_basis":[], "freeze_violations":[]}
+  }
+}

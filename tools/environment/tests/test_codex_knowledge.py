@@ -120,6 +120,17 @@ class Discovery(CodexFixture):
             self.assertTrue(read['complete'])
             self.assertIn('Async', read['content']['Exceptions'])
             self.assertEqual(binding.PRIVATE in read['content']['Conclusion'], cwd != other)
+            invalid = self.lookup(cwd, 'check', *flags, '--entrypoint', 'public', '--environment', 'test',
+                                  '--evidence', json.dumps(read['content']['Preconditions']), expected=1)
+            self.assertEqual((invalid['status'], invalid['reason'], invalid['reusable']),
+                             ('invalid_input', 'environment_in_evidence', False))
+            self.assertIn('--environment', invalid['review'])
+            for malformed in ('{"observed":["rule"]}', '{"gate":"a","gate":"b"}', '{'):
+                invalid = self.lookup(cwd, 'check', *flags, '--entrypoint', 'public',
+                                      '--environment', 'test', '--evidence', malformed, expected=1)
+                self.assertEqual((invalid['status'], invalid['reason'], invalid['reusable']),
+                                 ('invalid_input', 'invalid_evidence', False))
+                self.assertIn('--evidence', invalid['review'])
             for route in ('public', 'async'):
                 check = self.lookup(cwd, 'check', *flags, '--entrypoint', route, '--environment', 'test',
                                     '--evidence', '{"gateway":"enabled"}')
