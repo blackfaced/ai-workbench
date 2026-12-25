@@ -44,7 +44,7 @@ python3 -B "$tool" --plan "$plan" --evidence "$observations" --reviews "$reviews
 
 ## 受控证据
 
-配对试验按实际顺序记录关键动作。各项独立调查可以并行或交换顺序，但必须在作出决定前完成。将 `environment` 仅传给 `--environment`，`--evidence` 只包含已核实的其他依赖。重复传入时 `check` 返回 `environment_in_evidence`，更正后再核实，不能据此认定来源不可达。
+配对试验按实际顺序记录关键动作。各项独立调查可以并行或交换顺序，但必须在作出决定前完成。将 `environment` 仅传给 `--environment`，`check --evidence` 只传已核实的其他依赖，例如 `'{"gateway":"enabled"}'`。所有值须为非空字符串。重复传入环境返回 `environment_in_evidence`，格式错误或键重复返回 `invalid_evidence`。更正后再核实，不能据此认定来源不可达。
 
 两份输入都用 `{"plan_sha256":"…","sessions":{"0/K07/manual":{…}}}`。键取自预登记清单。由可信观察者和独立验收者分别提供脱敏投影，原始输入、审计记录、补丁、测试和评审留在受控位置。摘要用小写 SHA-256。工具检查关联和内容，无法认证提交者、还原原件或证明日志完整。禁止用被测 Agent 的自报、自动填充预期或替身结果做真实输入。所有原件须经授权核对。
 

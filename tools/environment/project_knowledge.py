@@ -261,13 +261,21 @@ def query(provider, args):
         return provider.discover(args.dimension, args.entrypoint)
     if args.operation == 'read':
         return provider.read(args.source, args.id, args.revision, args.max_bytes)
-    evidence = json.loads(args.evidence, object_pairs_hook=unique)
-    feedback = json.load(sys.stdin, object_pairs_hook=unique) if args.visible_feedback else []
-    if isinstance(evidence, dict) and 'environment' in evidence:
+    try:
+        evidence = json.loads(args.evidence, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        evidence = None
+    if not strings(evidence):
+        return dict(status='invalid_input', complete=False, reusable=False,
+                    applicability='unverified', reason='invalid_evidence',
+                    review='Pass --evidence as a JSON object of verified non-empty string values '
+                           'keyed by distinct preconditions. Pass environment only via --environment.')
+    if 'environment' in evidence:
         return dict(status='invalid_input', complete=False, reusable=False,
                     applicability='unverified', reason='environment_in_evidence',
                     review='Pass environment only via --environment. Omit it from --evidence.')
-    if not strings(evidence) or not isinstance(feedback, list):
+    feedback = json.load(sys.stdin, object_pairs_hook=unique) if args.visible_feedback else []
+    if not isinstance(feedback, list):
         raise ValueError
     for row in feedback:
         if (not strings(row) or not set(TARGET + ('status', 'reason', 'ref')) <= row.keys()
@@ -296,7 +304,7 @@ def query_arguments(cmd, name, *, bound=False):
         cmd.add_argument('--entrypoint', required=True)
         cmd.add_argument('--environment', required=True)
         cmd.add_argument('--evidence', default='{}',
-                         help='verified dependencies as JSON, excluding the separate --environment value')
+                         help='verified dependencies as a JSON object of non-empty strings, excluding --environment')
         cmd.add_argument('--conflict', help='observed contradiction with a contract or constraint')
         cmd.add_argument('--visible-feedback', action='store_true', help='read authorized JSON array from stdin')
 
