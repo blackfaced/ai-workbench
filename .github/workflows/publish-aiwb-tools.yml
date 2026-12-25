@@ -1,0 +1,171 @@
+name: Publish aiwb-tools
+
+on:
+  push:
+    tags: ['aiwb-tools-v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Verify an existing PyPI version only (X.Y.Z)'
+        required: true
+        type: string
+      sha256:
+        description: 'Expected SHA-256 of the accepted wheel'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aiwb-tools-${{ github.event_name == 'workflow_dispatch' && format('aiwb-tools-v{0}', inputs.version) || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    if: >-
+      github.repository == 'blackfaced/ai-workbench' &&
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      github.event.created && !github.event.deleted && !github.event.forced
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+      digest: ${{ steps.build.outputs.digest }}
+      upload: ${{ steps.gate.outputs.upload }}
+      artifact: ${{ steps.save.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - name: Check tag commit and install uv
+        run: |
+          test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA" || {
+            echo "Tag does not resolve to the triggering commit." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "Cannot confirm that the tag commit is on main." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          python -m pip install --only-binary=:all: uv==0.8.4
+      - name: Build once and test the candidate
+        id: build
+        run: |
+          python -B tools/environment/release_aiwb_tools.py candidate \
+            --tag "$GITHUB_REF_NAME" --revision "$GITHUB_SHA" --out-dir "$RUNNER_TEMP/wheels"
+      - name: Run isolated environment regression including project Skill failure cases
+        id: regression
+        run: |
+          AIWB_REGRESSION_SUMMARY="$GITHUB_STEP_SUMMARY" python tools/environment/tests/regression.py || {
+            rc=$?
+            if [ ! -s "$GITHUB_STEP_SUMMARY" ]; then
+              echo "Regression stopped before reporting checks (exit $rc)." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit "$rc"
+          }
+      - name: Reject conflicts or skip an identical release
+        id: gate
+        env:
+          VERSION: ${{ steps.build.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: python -B tools/environment/release_aiwb_tools.py gate --version "$VERSION" --sha256 "$DIGEST"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.gate.outputs.upload == 'true'
+        id: save
+        with:
+          name: aiwb-tools-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wheels/*.whl
+          if-no-files-found: error
+      - if: always()
+        run: |
+          echo "Candidate ${{ steps.build.outcome }}, regression ${{ steps.regression.outcome }}, PyPI comparison ${{ steps.gate.outcome }}, artifact ${{ steps.save.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.build.outcome }}" = skipped ] && [ "${{ job.status }}" = failure ]; then
+            echo "Candidate preparation failed before the build. Check checkout, Python, tag ancestry and uv setup." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "${{ steps.save.outcome }}" = failure ]; then
+            echo "Failed to store the verified wheel as an Actions artifact." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  publish:
+    needs: candidate
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      needs.candidate.result == 'success' && needs.candidate.outputs.upload == 'true'
+    environment: pypi-aiwb-tools
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        id: download
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.artifact }}
+          merge-multiple: true
+          path: dist
+      - name: Check exact upload contents
+        env:
+          VERSION: ${{ needs.candidate.outputs.version }}
+          DIGEST: ${{ needs.candidate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          reject() {
+            echo "Upload blocked: $1" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          wheel="dist/aiwb_tools-${VERSION}-py3-none-any.whl"
+          test "$GITHUB_REF_NAME" = "aiwb-tools-v$VERSION" || reject "tag and wheel version differ"
+          test ! -L "$wheel" || reject "wheel is a symlink"
+          test -f "$wheel" || reject "expected wheel is missing or not a regular file"
+          files=$(find dist -mindepth 1 -print) || reject "cannot list artifact contents"
+          test "$files" = "$wheel" || reject "unexpected files in the artifact"
+          actual=$(sha256sum "$wheel" | cut -d ' ' -f 1) || reject "cannot compute SHA-256"
+          test "$actual" = "$DIGEST" || reject "wheel SHA-256 differs from the tested candidate"
+      - name: Publish the verified wheel using Trusted Publishing
+        id: upload
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+      - if: always()
+        run: |
+          echo "PyPI upload ${{ steps.upload.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.download.outcome }}" = failure ]; then
+            echo "Failed to download the verified wheel artifact." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "${{ steps.upload.outcome }}" = failure ]; then
+            echo "Trusted Publishing failed. Check the action log and PyPI files before retrying." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  verify:
+    needs: [candidate, publish]
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch' ||
+      (needs.candidate.result == 'success' &&
+      (needs.publish.result == 'success' || needs.candidate.outputs.upload == 'false')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - run: 'python -m pip install --only-binary=:all: uv==0.8.4'
+      - name: Verify PyPI download, project install and removal
+        id: smoke
+        env:
+          VERSION: ${{ inputs.version || needs.candidate.outputs.version }}
+          DIGEST: ${{ inputs.sha256 || needs.candidate.outputs.digest }}
+        run: python -B tools/environment/release_aiwb_tools.py verify --version "$VERSION" --sha256 "$DIGEST"
+      - if: failure()
+        run: |
+          if [ "${{ steps.smoke.outcome }}" = skipped ]; then
+            echo "Verification environment setup failed before the PyPI download." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            echo "已发布，验收失败。请核对 PyPI 文件和失败步骤，仅重跑验收。" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "PyPI 复验失败。请核对输入版本、摘要和失败步骤。" >> "$GITHUB_STEP_SUMMARY"
+          fi
