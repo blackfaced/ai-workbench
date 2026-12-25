@@ -1,11 +1,14 @@
 """Offline release checks. No real tags, package uploads or network access."""
 import base64
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -13,6 +16,7 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import release_setup_aiwb as release
+import regression
 
 VERSION = "0.2.0"
 REVISION = "a" * 40
@@ -27,6 +31,73 @@ def metadata(**changes):
     item = dict(filename=WHEEL, url=FILE_URL, digests={"sha256": DIGEST}, yanked=False)
     item.update(changes)
     return json.dumps({"urls": [item]}).encode()
+
+
+class FailureSummary(unittest.TestCase):
+    @staticmethod
+    def step_script(marker):
+        workflow = (release.ROOT / ".github/workflows/publish-setup-aiwb.yml").read_text()
+        step = workflow.split(marker + "\n", 1)[1].split("\n      - ", 1)[0]
+        return textwrap.dedent(step.split("run: |\n", 1)[1])
+
+    def test_regression_reports_first_check_without_log_details(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary"
+            env = {"AIWB_REGRESSION_SUMMARY": str(summary), "AIWB_TEST_JOBS": "1"}
+            with patch.dict(os.environ, env), patch("sys.stdout", new_callable=io.StringIO), \
+                    patch.object(regression.tempfile, "mkdtemp", return_value=tmp), \
+                    patch.object(regression, "_run_sequential"), \
+                    patch.object(regression, "FAILS", ["check <entry>\nprivate detail", "another check"]):
+                self.assertEqual(regression.main(), 1)
+            result = summary.read_text()
+            self.assertIn("Failed checks: 2", result)
+            self.assertIn("check &lt;entry&gt;", result)
+            self.assertNotIn("private detail", result)
+
+    def test_regression_crash_preserves_exit_code(self):
+        script = self.step_script("id: regression")
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary"
+            env = dict(os.environ, GITHUB_STEP_SUMMARY=str(summary))
+            result = subprocess.run(["bash", "-e", "-c", "python() { return 7; }\n" + script],
+                                    cwd=tmp, env=env)
+            self.assertEqual(result.returncode, 7)
+            self.assertIn("exit 7", summary.read_text())
+
+    def test_upload_checks_report_cause_and_stop(self):
+        # Exercise the actual inline check. The publishing job has no source checkout.
+        script = self.step_script("- name: Check exact upload contents")
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "dist"
+            dist.mkdir()
+            summary = Path(tmp) / "summary"
+            wheel = dist / WHEEL
+            wheel.write_bytes(PAYLOAD)
+
+            def run(reason=None, tag=release.TAG + VERSION):
+                summary.write_text("")
+                env = dict(os.environ, GITHUB_STEP_SUMMARY=str(summary), GITHUB_REF_NAME=tag,
+                           VERSION=VERSION, DIGEST=DIGEST)
+                result = subprocess.run(["bash", "-e", "-c", script], cwd=tmp, env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, int(reason is not None), result.stderr)
+                if reason:
+                    self.assertIn(reason, summary.read_text())
+                else:
+                    self.assertEqual(summary.read_text(), "")
+
+            run()
+            run("tag", "setup-aiwb-v0.1.0")
+            wheel.write_bytes(b"corrupt")
+            run("SHA-256")
+            extra = dist / ".extra"
+            extra.touch()
+            run("unexpected")
+            extra.unlink()
+            wheel.unlink()
+            run("missing")
+            wheel.symlink_to(summary)
+            run("symlink")
 
 
 class Release(unittest.TestCase):

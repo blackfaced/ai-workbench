@@ -24,19 +24,37 @@ Use `/setup-aiwb` in Claude Code or `$setup-aiwb` in Codex from the target Git r
 
 #### Install from PyPI
 
-Use Git and uv to install [setup-aiwb 0.2.0](https://pypi.org/project/setup-aiwb/0.2.0/) without an AIWB checkout. For a fresh installation, review the first command's preview before installing.
+Use Git and uv to install [setup-aiwb 0.2.1](https://pypi.org/project/setup-aiwb/0.2.1/) without an AIWB checkout. For a fresh installation, review the first command's preview before installing.
 
 ```sh
-uvx setup-aiwb@0.2.0 install --global --dry-run
-uvx setup-aiwb@0.2.0 install --global
-uvx setup-aiwb@0.2.0 check --global
+uvx setup-aiwb@0.2.1 install --global --dry-run
+uvx setup-aiwb@0.2.1 install --global
+uvx setup-aiwb@0.2.1 check --global
 ```
 
-A missing Matt package requires network access to GitHub. The installer verifies its pinned Git tree, keeps the upstream license alongside it and links the two packages into `~/.agents/skills` and `~/.claude/skills`. New files and the installation record live under `~/.local/share/setup-aiwb/0.2.0/`. Matching packages keep their existing owners. On a conflict, inspect the reported path with its owner.
+A missing Matt package requires network access to GitHub. The installer verifies its pinned Git tree, keeps the upstream license alongside it and links the two packages into `~/.agents/skills` and `~/.claude/skills`. New files and the installation record live under `~/.local/share/setup-aiwb/0.2.1/`. Matching packages keep their existing owners. On a conflict, inspect the reported path with its owner.
 
-If 0.1.0 owns the shared entry, run `uvx setup-aiwb@0.2.0 update --global --dry-run` first, then repeat without `--dry-run` and check with 0.2.0. Keep the 0.1.0 directory for rollback and any dependencies it still provides.
+From the exact target Git root, run `uvx setup-aiwb@0.2.1 check --project "$PWD"`. Expect `PASS` and a separate `scope=global` or `scope=project` for each package. A failed check exits nonzero and leaves existing files intact. In fresh client sessions, request a read-only onboarding preview with `$setup-aiwb` in Codex and `/setup-aiwb` in Claude Code. Verify the proposed tracker and glossary locations before allowing project changes.
 
-From the exact target Git root, run `uvx setup-aiwb@0.2.0 check --project "$PWD"`. Expect `PASS` and a separate `scope=global` or `scope=project` for each package. A failed check exits nonzero and leaves existing files intact. In fresh client sessions, request a read-only onboarding preview with `$setup-aiwb` in Codex and `/setup-aiwb` in Claude Code. Verify the proposed tracker and glossary locations before allowing project changes.
+#### Upgrade from 0.2.0 or roll back
+
+If 0.1.0 owns the shared entry, run `uvx setup-aiwb@0.2.0 update --global --dry-run` first, then repeat without `--dry-run` and check with `uvx setup-aiwb@0.2.0 check --global`. Keep all earlier version directories for rollback and any dependencies they still provide.
+
+Review the preview before updating a working 0.2.0 installation.
+
+```sh
+uvx setup-aiwb@0.2.1 update --global --dry-run
+uvx setup-aiwb@0.2.1 update --global
+uvx setup-aiwb@0.2.1 check --global
+```
+
+To undo that upgrade, use 0.2.1 to restore the previous entry, then check it with 0.2.0.
+
+```sh
+uvx setup-aiwb@0.2.1 rollback --global --dry-run
+uvx setup-aiwb@0.2.1 rollback --global
+uvx setup-aiwb@0.2.0 check --global
+```
 
 #### Test an upgrade and rollback with the local 0.2.1 wheel
 
