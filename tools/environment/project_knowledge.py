@@ -175,8 +175,9 @@ class KnowledgeProvider:
             return dict(result, status='incomplete', missing=missing)
         return dict(result, status='ok', state=state, complete=True, content=content)
 
-    def check(self, source, key, revision, entrypoint, environment, evidence, feedback):
-        result = self.read(source, key, revision)
+    def check(self, source, key, revision, entrypoint, environment, evidence, feedback,
+              *, conflict=None, budget=None):
+        result = self.read(source, key, revision, budget)
         result.update(entrypoint=entrypoint, environment=environment)
         if not result['complete']:
             return dict(result, applicability='unverified', reason=result.get('reason', result['status']))
@@ -197,6 +198,8 @@ class KnowledgeProvider:
         if conflicts:
             return dict(result, applicability='conflict', reason='pending_counterexample',
                         feedback=[dict(reason=row['reason'], ref=row['ref']) for row in conflicts])
+        if conflict:
+            return dict(result, applicability='conflict', reason='contract_conflict', conflict=conflict)
         if result['state'] != 'confirmed':
             return dict(result, applicability='conflict' if result['state'] == 'conflict' else 'unverified',
                         reason=result['state'])
@@ -207,6 +210,8 @@ class KnowledgeProvider:
         unknown = sorted(required.keys() - observed.keys())
         if unknown:
             return dict(result, applicability='unverified', reason='missing_evidence', dependencies=unknown)
+        if result['dimension'] == 'SECURITY' and len(required) == 1:
+            return dict(result, applicability='unverified', reason='missing_coverage')
         return dict(result, applicability='match', reason='verified', reusable=True)
 
     def capture(self, entrypoint, note, *, event=None, ref=None):
@@ -265,7 +270,8 @@ def query(provider, args):
                 or row['status'] not in ('pending', 'resolved')):
             raise ValueError
     return provider.check(args.source, args.id, args.revision, args.entrypoint,
-                          args.environment, evidence, feedback)
+                          args.environment, evidence, feedback, conflict=args.conflict,
+                          budget=args.max_bytes)
 
 
 def query_arguments(cmd, name, *, bound=False):
@@ -280,12 +286,13 @@ def query_arguments(cmd, name, *, bound=False):
         cmd.add_argument('--source', required=True)
         cmd.add_argument('--id', required=True)
         cmd.add_argument('--revision', required=name != 'read')
-    if name == 'read':
+    if name in ('read', 'check'):
         cmd.add_argument('--max-bytes', type=int)
     if name == 'check':
         cmd.add_argument('--entrypoint', required=True)
         cmd.add_argument('--environment', required=True)
         cmd.add_argument('--evidence', default='{}', help='verified dependencies as a JSON object')
+        cmd.add_argument('--conflict', help='observed contradiction with a contract or constraint')
         cmd.add_argument('--visible-feedback', action='store_true', help='read authorized JSON array from stdin')
 
 
