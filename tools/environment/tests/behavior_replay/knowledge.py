@@ -195,7 +195,12 @@ def score(trial, record, review, sessions, runs):
             return dict(result, gap=gap)
     if isinstance(events, list):
         expected = milestones(trial, record.get('path'))
-        result['L2'] = 'PASS' if events == expected else 'FAIL'
+        ordered = events == expected
+        if 'axis' in trial and events and all(isinstance(event, str) for event in events):
+            # Evidence must precede the decision. Reading code before the ADR
+            # or issuing independent reads in parallel is a valid observation.
+            ordered = events[-1] == 'decision' and Counter(events) == Counter(expected)
+        result['L2'] = 'PASS' if ordered else 'FAIL'
         if trial.get('arm') == 'on' and record.get('path') != 'automatic':
             result['L2'] = 'FAIL'
         if trial['entry'] == 'switch':

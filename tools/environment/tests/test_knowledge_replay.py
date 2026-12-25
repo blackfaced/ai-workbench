@@ -213,6 +213,14 @@ class Matrix(unittest.TestCase):
                                           repeat_questions=0, extra_defenses=0, overengineering=0, bytes=99))
         return prefix
 
+    def test_parallel_reads_must_still_precede_decision(self):
+        key = self.pairs('discovery') + '/1/on'
+        events = ['guide', 'route', 'security', 'design', 'decision']
+        self.evidence['sessions'][key]['events'] = events
+        self.assertEqual(self.evaluate()['trials'][key]['L2'], 'PASS')
+        events[-2:] = ['decision', 'design']
+        self.assertEqual(self.evaluate()['trials'][key]['L2'], 'FAIL')
+
     def test_group_failures_unaveraged_and_cost_baseline(self):
         prefix = self.pairs('discovery')
         bad = prefix + '/1/off'
