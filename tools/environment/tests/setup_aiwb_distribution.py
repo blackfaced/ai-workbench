@@ -381,10 +381,13 @@ def standalone_setup(root):
         (metadata / "METADATA").write_text(f"Name: setup-aiwb\nVersion: {number}\n")
         return str((stage / "src").resolve())
 
-    original = wheel("0.1.0", revision)
+    old_version, new_version = "0.2.0", "0.2.1"
+    original = wheel(old_version, revision)
     with (source / "skills/setup-aiwb/SKILL.md").open("a") as skill:
         skill.write("\nUpdated fixture.\n")
-    candidate = wheel("0.2.0", commit_fixture(source, env))
+    candidate = wheel(new_version, commit_fixture(source, env))
+    metadata = (Path(candidate).parent / "pyproject.toml").read_text().splitlines()
+    require(f'version = "{new_version}"' in metadata, "candidate version matches distribution metadata")
     env["PYTHONPATH"] = original
     source.rename(source.with_name("checkout-hidden"))
 
@@ -422,7 +425,7 @@ def standalone_setup(root):
     hidden.rename(upstream)
     cli("install", "--global")
     upstream.rename(hidden)
-    receipt = home / ".local/share/setup-aiwb/0.1.0/installation.json"
+    receipt = home / ".local/share/setup-aiwb" / old_version / "installation.json"
     require(json.loads(receipt.read_text())["skill"]["revision"] == revision
             and receipt.with_name("LICENSE.matt").is_file() and not missing_references(active / "SKILL.md")
             and (active / "templates/project-context.schema.json").is_file(),
@@ -441,8 +444,8 @@ def standalone_setup(root):
 
     env["PYTHONPATH"] = candidate
     previous = receipt.parent
-    release = previous.parent / "0.2.0"
-    backup = release / "backup/0.1.0"
+    release = previous.parent / new_version
+    backup = release / "backup" / old_version
     other = shared / "unrelated"
     other.write_text("keep me")
     before = snapshot()
