@@ -4,7 +4,9 @@ Use after the owner authorizes automatic setup for specified projects. This opt-
 
 ## Verified runtime and installation
 
-Botmux 3.40.0 local tmux + bash passes `-i -c SCRIPT _ CWD ENV... CLI ARGS...` through `launchShell`. Install a small owner-managed executable named `bash` that calls the fixed `setup-aiwb-context --startup botmux --registry <owner-registry> --shell /bin/bash -- "$@"` entry. The gate prepares CWD synchronously, then execs the original bash with every argument unchanged. Bind it through the existing per-bot `launchShell` setting; preserve the original setting and a guarded rollback record. The release installer includes the gate and its shared I/O helpers in its hash manifest.
+Botmux 3.40.0 local tmux + bash passes `-i -c SCRIPT _ CWD ENV... CLI ARGS...` through `launchShell`. The 3.57.2 pane form passes `-i -c '. "$1"' _ PANE-SCRIPT`. The gate reads the quoted directory from the script's first `set --` without executing it. An unknown format emits `AIWB_CONTEXT_LAUNCH_DEGRADED`, records the gap under `failures/` and passes the original arguments through without preparation.
+
+Install a small owner-managed executable named `bash` that calls the fixed `setup-aiwb-context --startup botmux --registry <owner-registry> --shell /bin/bash -- "$@"` entry. The gate prepares CWD synchronously, then execs the original bash with every argument unchanged. Bind it through the existing per-bot `launchShell` setting. Preserve the original setting and a guarded rollback record. The release installer includes the gate and its shared helpers in its hash manifest.
 
 Recheck installed-version source and actual argv before enabling. This contract is specific to local bash launches: strict-env/sandbox paths can bypass the shell, and remote, adopted, already-running, RPC-only or other-shell paths are not covered. Do not claim this gate protects them. `session.start` lifecycle notifications run asynchronously after startup; prompt-submit gates do not cover every startup path. Neither substitutes for pre-exec preparation.
 
@@ -45,6 +47,18 @@ Analysis applicability is recorded per selected checkout in the existing startup
 
 For native-client-owned initialization markers, a `native_companions` entry may explicitly set `seed_only: true`: copy the pinned seed only when absent and preserve existing per-checkout state. Keep the default conflict refusal for managed instruction/configuration companions. A marker produced by the native client is not required to match a new-checkout seed.
 
+## Optional project knowledge
+
+On the machine running the client, follow [project knowledge setup](project-context.md#optional-project-knowledge) once per approved Git repository. Enable the client's native discovery entry there. Select the authorized worktree before starting the session. A matching remote or a binding on the sending machine grants no access. Keep roles, transport, command arguments and running sessions unchanged.
+
+After mandatory preparation succeeds, the gate runs the local `knowledge_binding.py` resolver for the selected directory on each recognized launch, even when reusing a native receipt. Knowledge registration is independent of native provisioning. It adds no checkout files or Git exclusions. To inspect both on an authorized checkout, run `setup-aiwb-context --startup botmux --registry <owner-registry> --check-cwd <checkout>`. This repeats native preparation and can write its existing configuration and trust records. Only stdout includes the extra `knowledge` summary.
+
+- `ok` reports the project, checkout, binding revision, source count and availability of capture guidance. This proves reachability only.
+- `not_configured` leaves local private sources and drafts out of scope. Tracked public guidance remains available.
+- `inaccessible` emits `AIWB_KNOWLEDGE_UNAVAILABLE` and allows startup. Run `resolve` in the actual client directory, report the gap and verify affected code directly. Independent startup refusals still apply.
+
+The client resolves again from its own cwd. Before design, implementation or review decisions, use `discover`, `read` and `check` there, including complete exceptions, evidence and revision checks. Verify unknown, conflicting or truncated entries against the affected path. Use the resolver's optional `capture_guidance` only within its approved draft scope.
+
 ## Runtime and verification
 
 The gate serializes starts for one registered repo, validates pinned inputs, runs the renderer's apply and check with the selected explicit worktree, then inspects both native clients' no-model input from that exact cwd. Project instructions, rule pin and complete team guidance must be present in their expected roles. Any failure exits 78 with `AIWB_CONTEXT_STARTUP_BLOCKED`; the shell and business CLI are not executed. A sanitized refusal record is saved at `<registry-directory>/failures/<cwd-sha256>.json`, because a failed tmux pane may disappear before its stderr can be inspected. Unregistered repositories pass through without project/trust writes.
@@ -53,7 +67,7 @@ The selected checkout gets `.ai-workbench/project-context/botmux-startup.json`: 
 
 Before declaring completion, create a fresh Git worktree without native configs and start it through the ordinary configured Botmux entry. Persist actual Botmux/native session IDs, cwd, startup receipt timestamp preceding native session creation, developer/team input and a pinned readable project-document pointer. Record any model-backed document-read probe separately: capacity queueing does not invalidate persisted startup-input evidence, but must never be reported as a successful model action. Exercise a pinned rule-source/foreign-config failure and prove no native session started; verify a parallel revision and changed tracked team guidance can start with honest analysis status. Repeat setup and compare native hashes; check an unrelated Git repository receives no private context. Close only owned probes, remove only clean owned worktrees, and restore only exact probe trust entries/ledger rows under ownership guards. Retain the setup source, backups and sanitized evidence.
 
-Tests: `python3.11 tools/environment/tests/test_botmux_context.py`, the existing project-context suites, and `python3 tools/environment/tests/regression.py`.
+Before testing, list each authorized execution host, client version and launch path. Run `python3.11 tools/environment/tests/test_botmux_knowledge.py` for isolated Git and shell replay and `python3.11 tools/environment/tests/test_botmux_context.py` for native preparation controls. Include the project-context suites and `python3 tools/environment/tests/regression.py`. Record checkout and reachability separately from first input and pre-decision reads, then check the actual result independently. Mark unobserved client, remote and existing-session behavior UNVERIFIED.
 
 Protocol source: [Botmux 3.40.0 tmux backend](https://github.com/deepcoldy/botmux/blob/v3.40.0/src/adapters/backend/tmux-backend.ts), [launch-shell configuration endpoint](https://github.com/deepcoldy/botmux/blob/v3.40.0/src/core/dashboard-ipc-server.ts). Source revision: `47d4d38dc47137be22244e43597ec06e4776a78a`.
 

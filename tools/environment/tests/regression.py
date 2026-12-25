@@ -1612,6 +1612,15 @@ def _subsuite_specs():
             "sub_jobs": 4,
         },
         {
+            "slug": "botmux-knowledge",
+            "log": "botmux-knowledge.log",
+            "label": "Botmux execution-host knowledge and launch isolation",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_botmux_knowledge.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
             "slug": "setup-aiwb-distribution",
             "log": "setup-aiwb-distribution.log",
             "label": "setup-aiwb 项目接入与既有集成测试指引完整分发、升级和恢复",

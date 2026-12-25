@@ -37,8 +37,7 @@ def launch_cwd(args):
     Botmux <= 3.56.0 passes the cwd as its own argument. Botmux 3.57.2 passes a
     single generated pane script instead; its first `set --` word is the cwd.
     The pane script is read as data and never executed, and anything that does
-    not match a supported contract yields None so the caller keeps failing
-    closed.
+    not match a supported contract yields None for the degraded launch path.
     """
     if args[:2] != ['-i', '-c'] or len(args) < 5 or args[3] != '_':
         return None
@@ -82,6 +81,24 @@ def remember_degraded(registry, reason):
         pass
 
 
+def knowledge_status(cwd):
+    """Check reachability on this host. Native clients resolve again in their own cwd."""
+    try:
+        import knowledge_binding
+        result = knowledge_binding.run(argparse.Namespace(operation='resolve', cwd=Path(cwd)), {})
+        if result['status'] == 'not_configured':
+            return {'status': 'not_configured'}
+        if result['status'] == 'ok':
+            return dict(status='ok', project=result['project'], checkout=result['checkout'],
+                        binding_revision=result['binding_revision'], source_count=len(result['sources']),
+                        capture_guidance_available=bool(result.get('capture_guidance')))
+    except Exception:
+        # Only this optional lookup may degrade. Never echo private paths or errors.
+        pass
+    sys.stderr.write('AIWB_KNOWLEDGE_UNAVAILABLE: check the local binding and verify affected code; startup continues\n')
+    return {'status': 'inaccessible'}
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--registry', required=True)
@@ -91,7 +108,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.check_cwd:
         receipt = context_startup.prepare(a.registry, a.check_cwd, receipt_name="botmux-startup.json", reuse=False)
-        print(json.dumps(receipt))
+        print(json.dumps(dict(receipt, knowledge=knowledge_status(a.check_cwd))))
         return 0
     args = a.shell_args
     if args[:1] == ['--']: args = args[1:]
@@ -119,6 +136,7 @@ def main(argv=None):
         except (RuntimeError, OSError):
             pass
         raise
+    knowledge_status(cwd)
     os.environ.pop(ENTRY_ENV, None)
     os.execv(a.shell, [a.shell] + args)
 
