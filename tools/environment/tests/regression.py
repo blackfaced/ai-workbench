@@ -1639,6 +1639,15 @@ def _subsuite_specs():
             "sub_jobs": 1,
         },
         {
+            "slug": "setup-aiwb-release",
+            "log": "setup-aiwb-release.log",
+            "label": "setup-aiwb release eligibility, wheel integrity and PyPI verification",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_setup_aiwb_release.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
             "slug": "setup-aiwb-distribution",
             "log": "setup-aiwb-distribution.log",
             "label": "setup-aiwb 项目接入与既有集成测试指引完整分发、升级和恢复",
