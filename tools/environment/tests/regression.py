@@ -16,6 +16,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import html
 import importlib.util
 import io
 import json
@@ -1931,6 +1932,7 @@ def _run_parallel(root, jobs):
 
 
 def main():
+    summary = os.environ.pop("AIWB_REGRESSION_SUMMARY", None)
     jobs = _parse_jobs()
     root = tempfile.mkdtemp(prefix="aiwb-env-regression-")
     print("沙盒根目录：%s" % root)
@@ -1940,6 +1942,11 @@ def main():
         _run_parallel(root, jobs)
     print("\n通过 %d 项，失败 %d 项" % (len(PASSES), len(FAILS)))
     if FAILS:
+        if summary:
+            # Only report the check name, never the subprocess log or traceback.
+            first = html.escape(FAILS[0].partition("\n")[0][:240])
+            with open(summary, "a", encoding="utf-8") as stream:
+                print(f"Failed checks: {len(FAILS)}. First failure: <code>{first}</code>", file=stream)
         for name in FAILS:
             print("  失败：%s" % name)
         print("沙盒保留在 %s，自己进去看" % root)

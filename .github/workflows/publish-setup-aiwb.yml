@@ -44,8 +44,14 @@ jobs:
           python-version: '3.11'
       - name: Check tag commit and install uv
         run: |
-          test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA" || {
+            echo "Tag does not resolve to the triggering commit." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "Cannot confirm that the tag commit is on main." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
           python -m pip install --only-binary=:all: uv==0.8.4
       - name: Build once and test the candidate
         id: build
@@ -54,7 +60,14 @@ jobs:
             --tag "$GITHUB_REF_NAME" --revision "$GITHUB_SHA" --out-dir "$RUNNER_TEMP/wheels"
       - name: Run isolated environment regression including distribution failure cases
         id: regression
-        run: python tools/environment/tests/regression.py
+        run: |
+          AIWB_REGRESSION_SUMMARY="$GITHUB_STEP_SUMMARY" python tools/environment/tests/regression.py || {
+            rc=$?
+            if [ ! -s "$GITHUB_STEP_SUMMARY" ]; then
+              echo "Regression stopped before reporting checks (exit $rc)." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit "$rc"
+          }
       - name: Reject conflicts or skip an identical release
         id: gate
         env:
@@ -71,6 +84,11 @@ jobs:
       - if: always()
         run: |
           echo "Candidate ${{ steps.build.outcome }}, regression ${{ steps.regression.outcome }}, PyPI comparison ${{ steps.gate.outcome }}, artifact ${{ steps.save.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.build.outcome }}" = skipped ] && [ "${{ job.status }}" = failure ]; then
+            echo "Candidate preparation failed before the build. Check checkout, Python, tag ancestry and uv setup." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "${{ steps.save.outcome }}" = failure ]; then
+            echo "Failed to store the verified wheel as an Actions artifact." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   publish:
     needs: candidate
@@ -84,6 +102,7 @@ jobs:
       id-token: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        id: download
         with:
           artifact-ids: ${{ needs.candidate.outputs.artifact }}
           merge-multiple: true
@@ -93,17 +112,30 @@ jobs:
           VERSION: ${{ needs.candidate.outputs.version }}
           DIGEST: ${{ needs.candidate.outputs.digest }}
         run: |
-          set -eu
+          set -euo pipefail
+          reject() {
+            echo "Upload blocked: $1" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
           wheel="dist/setup_aiwb-${VERSION}-py3-none-any.whl"
-          test "$GITHUB_REF_NAME" = "setup-aiwb-v$VERSION"
-          test "$(find dist -mindepth 1 -print)" = "$wheel"
-          test -f "$wheel"
-          test ! -L "$wheel"
-          test "$(sha256sum "$wheel" | cut -d ' ' -f 1)" = "$DIGEST"
+          test "$GITHUB_REF_NAME" = "setup-aiwb-v$VERSION" || reject "tag and wheel version differ"
+          test ! -L "$wheel" || reject "wheel is a symlink"
+          test -f "$wheel" || reject "expected wheel is missing or not a regular file"
+          files=$(find dist -mindepth 1 -print) || reject "cannot list artifact contents"
+          test "$files" = "$wheel" || reject "unexpected files in the artifact"
+          actual=$(sha256sum "$wheel" | cut -d ' ' -f 1) || reject "cannot compute SHA-256"
+          test "$actual" = "$DIGEST" || reject "wheel SHA-256 differs from the tested candidate"
       - name: Publish the verified wheel using Trusted Publishing
+        id: upload
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
       - if: always()
-        run: echo "PyPI upload ${{ job.status }}. Check the upload log before retrying a failed transfer." >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          echo "PyPI upload ${{ steps.upload.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.download.outcome }}" = failure ]; then
+            echo "Failed to download the verified wheel artifact." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "${{ steps.upload.outcome }}" = failure ]; then
+            echo "Trusted Publishing failed. Check the action log and PyPI files before retrying." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   verify:
     needs: [candidate, publish]
@@ -122,12 +154,16 @@ jobs:
           python-version: '3.11'
       - run: 'python -m pip install --only-binary=:all: uv==0.8.4'
       - name: Verify PyPI download, fresh install and rollback
+        id: smoke
         env:
           VERSION: ${{ inputs.version || needs.candidate.outputs.version }}
           DIGEST: ${{ inputs.sha256 || needs.candidate.outputs.digest }}
         run: python -B tools/environment/release_setup_aiwb.py verify --version "$VERSION" --sha256 "$DIGEST"
       - if: failure()
         run: |
+          if [ "${{ steps.smoke.outcome }}" = skipped ]; then
+            echo "Verification environment setup failed before the PyPI download." >> "$GITHUB_STEP_SUMMARY"
+          fi
           if [ "$GITHUB_EVENT_NAME" = push ]; then
             echo "已发布，验收失败。请核对 PyPI 文件和失败步骤，仅重跑验收。" >> "$GITHUB_STEP_SUMMARY"
           else
