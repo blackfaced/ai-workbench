@@ -39,6 +39,8 @@ Adapt this outline to the existing repository guide. Keep reusable prerequisites
 
 ## Verification record
 
+For scoped validation, deliver one task summary by client and service. Separate reused, simulated, real and unverified results. Compare passed items with sent requests and retries, consumer assertions, confirmed usage, outstanding bounds and cleanup gaps. Preserve configured units and omit exact balances while settlement is uncertain. Keep private grants and raw receipts out of the record.
+
 Append this record in the Issue comments, linked to stable case/attempt IDs; preserve prior outcomes and controlled evidence references.
 
 | Date | Source/candidate | Environment | Operation | Result | Evidence / unresolved issue |

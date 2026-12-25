@@ -1,5 +1,6 @@
 """One evidence gap in an existing project test. The test owns transport and approvals."""
 from copy import deepcopy
+from decimal import Decimal
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -39,12 +40,29 @@ def report(name, attempt):
     return dict(result, status='passed' if result['consumer'] else 'failed')
 
 
+def provider_limits(quota, attempts):
+    return [budget.balance(dict(item, constraint_id=':'.join(budget.policy.limit_key(item))),
+                           attempts, budget.quota_reference(quota))
+            for item in quota.get('remaining', [])]
+
+
 def record(args, name, state, evidence, emit, outcome=None):
     receipt = dict(attempt=name, state=state, evidence=evidence)
     with budget.ledger(args) as (selected, attempts):
         require(name in attempts, 'attempt', status='unverified')
         attempt = attempts[name]
         was_sent = attempt['sent']
+        quota = {}
+        if 'revision' in attempt['quota'] and attempt['source'] in selected.current:
+            observed = selected.decision(selected.current[attempt['source']])['external_quota']
+            if observed['status'] == 'observed' and observed['key'] == attempt['quota']['key']:
+                quota = observed
+
+        def balances():
+            return budget.summary(selected, attempts)['limits'] + provider_limits(quota, attempts)
+
+        before = {row['constraint_id'] for row in balances() if row['exhausted']}
+        was_settled = attempt['state'] == 'settled'
         if outcome is not None:
             fields(outcome, ('evidence', 'actual', 'consumer', 'effects'), ('resource',))
             require(type(outcome['consumer']) is bool or outcome['consumer'] is None, 'consumer')
@@ -63,14 +81,17 @@ def record(args, name, state, evidence, emit, outcome=None):
                 attempts[check['cleanup_of']]['validation']['cleaned_by'] = name
             receipt['actual'] = outcome['actual']
         budget.apply_receipt(selected, attempts, receipt)
-        rows = budget.summary(selected, attempts)['limits']
+        rows = balances()
         result = report(name, attempt)
     if result['sent'] and not was_sent:
         emit(dict(event='sent', attempt=name))
-        for row in rows:
-            if row['dimension'] == 'requests' and row['exhausted'] and (
-                    row.get('service', attempt['service']) == attempt['service']):
-                emit(dict(event='exhausted', attempt=name, limit=row))
+    for row in rows:
+        if row['exhausted'] and row['constraint_id'] not in before:
+            emit(dict(event='exhausted', attempt=name, limit=row))
+    if outcome and not was_settled:
+        for dim, bound in attempt['upper'].items():
+            if Decimal(result['actual'][dim]['amount']) > Decimal(bound['amount']):
+                emit(dict(event='above_bound', attempt=name, dimension=dim, limits=rows))
     return result
 
 
@@ -131,7 +152,8 @@ def reserve(args, sample, key, hypothesis, mode, emit):
         decision, code = budget.request(selected, attempts, deepcopy(payload), True)
         if not code:
             attempts[name]['validation'] = dict(
-                key=key, scope=budget.digest([mode, sample['scope']]),
+                key=key, mode=mode, client=args.client, request=sample['request'],
+                scope=budget.digest([mode, sample['scope']]),
                 retry=bool(prior), hypothesis=hypothesis, cleanup_of=cleanup_of)
     if code:
         return denied(decision, emit, attempt=name)
@@ -203,7 +225,7 @@ def execute(args, sample, key, observe, send, lookup, emit, hypothesis, mode):
 
 
 def validate(*, repo, project, agent, task, intent, sample=None, mode, observe=None, send=None,
-             lookup=None, hypothesis=None, prior=None, emit=lambda event: None):
+             lookup=None, hypothesis=None, prior=None, emit=lambda event: None, client='unspecified'):
     """Call from the project's ordinary test for each minimum external sample."""
     if sample is None:
         return dict(status='local', mode='local')
@@ -211,6 +233,7 @@ def validate(*, repo, project, agent, task, intent, sample=None, mode, observe=N
         return dict(status='unverified', reason='intent', mode=mode)
     try:
         require(mode in ('real', 'synthetic'), 'mode')
+        label(client, 'client')
         if hypothesis is not None:
             label(hypothesis, 'hypothesis')
         sample = deepcopy(sample)
@@ -221,7 +244,7 @@ def validate(*, repo, project, agent, task, intent, sample=None, mode, observe=N
                     and prior.get('consumer') is True and prior.get('state', 'settled') == 'settled'):
                 return dict(status='reused', mode=mode, evidence=label(prior['evidence'], 'evidence'), consumer=True)
             return dict(status='pending', reason='prior_evidence', mode=mode)
-        args = SimpleNamespace(repo=repo, project=project, agent=agent, task=task, action='validation')
+        args = SimpleNamespace(repo=repo, project=project, agent=agent, task=task, action='validation', client=client)
         result = execute(args, sample, key, observe, send, lookup, emit, hypothesis, mode)
     except Gap as error:
         result = denied(error.result, emit)
