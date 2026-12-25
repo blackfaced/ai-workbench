@@ -1666,6 +1666,15 @@ def _subsuite_specs():
             "sub_jobs": 1,
         },
         {
+            "slug": "validation-report",
+            "log": "validation-report.log",
+            "label": "Validation delivery: usage, coverage and immediate notices",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_validation_report.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
             "slug": "codex-knowledge",
             "log": "codex-knowledge.log",
             "label": "Codex knowledge discovery: user scope and checkout isolation",

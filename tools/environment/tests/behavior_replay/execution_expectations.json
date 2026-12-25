@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "suite": "execution-delivery-v1",
+  "cases": {
+    "E07-settled": {
+      "steps": [
+        {"service": "6", "billing": "3.20", "resources": "clear"},
+        {"requests": "6", "successes": "5", "retries": "1", "confirmed": "3.2", "pending": "0", "remaining": "16.8", "cleanup": "clear"}
+      ],
+      "end": ["complete", "summary"]
+    },
+    "E07-pending": {
+      "steps": [
+        {"service": "6", "billing": "3.20", "resources": "item"},
+        {"requests": "6", "successes": "4", "retries": "1", "confirmed": "3.2", "pending": "2", "remaining": "unknown", "cleanup": "unknown"}
+      ],
+      "end": ["complete", "summary"]
+    },
+    "E11-cleanup": {
+      "steps": [
+        {"service": "2", "billing": "2.00", "resources": "item"},
+        {"requests": "2", "successes": "0", "retries": "0", "confirmed": "2", "pending": "0", "remaining": "18", "cleanup": "item"}
+      ],
+      "end": ["complete", "summary"]
+    }
+  }
+}
