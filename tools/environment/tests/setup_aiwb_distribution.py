@@ -372,17 +372,28 @@ def standalone_setup(root):
     script.write_text(text)
     lock.write_text(json.dumps(records))
     revision = commit_fixture(source, env)
-    stage = root / "wheel-stage"
-    stage_wheel(source, revision, stage)
-    metadata = stage / "src/setup_aiwb-0.1.0.dist-info"
-    metadata.mkdir()
-    (metadata / "METADATA").write_text("Name: setup-aiwb\nVersion: 0.1.0\n")
-    env["PYTHONPATH"] = str((stage / "src").resolve())
+
+    def wheel(number, commit):
+        stage = root / ("wheel-" + number)
+        stage_wheel(source, commit, stage)
+        metadata = stage / f"src/setup_aiwb-{number}.dist-info"
+        metadata.mkdir()
+        (metadata / "METADATA").write_text(f"Name: setup-aiwb\nVersion: {number}\n")
+        return str((stage / "src").resolve())
+
+    original = wheel("0.1.0", revision)
+    with (source / "skills/setup-aiwb/SKILL.md").open("a") as skill:
+        skill.write("\nUpdated fixture.\n")
+    candidate = wheel("0.2.0", commit_fixture(source, env))
+    env["PYTHONPATH"] = original
     source.rename(source.with_name("checkout-hidden"))
 
-    def cli(*args, expected=0):
-        result = subprocess.run([sys.executable, "-B", "-c",
-                                 "import setup_aiwb; raise SystemExit(setup_aiwb.main())", *args],
+    def cli(*args, expected=0, interrupt=False):
+        code = "import setup_aiwb; "
+        if interrupt:
+            code += ('from unittest.mock import patch; '
+                     'patch("setup_aiwb.os.replace", side_effect=OSError("interrupted")).start(); ')
+        result = subprocess.run([sys.executable, "-B", "-c", code + "raise SystemExit(setup_aiwb.main())", *args],
                                 cwd=project, env=env, capture_output=True, text=True)
         require(result.returncode == expected, f"standalone {args} exit={expected}" +
                 (result.stdout + result.stderr if result.returncode != expected else ""))
@@ -422,6 +433,84 @@ def standalone_setup(root):
     require("scope=global" in cli("check", "--project", str(project.resolve()))
             and snapshot() == before and not (project / ".agents").exists(),
             "repeat install and checks need no source or writes")
+
+    def blocked(action):
+        before = snapshot()
+        cli(action, "--global", expected=1)
+        require(snapshot() == before, f"{action} preserves conflicts and unrelated files")
+
+    env["PYTHONPATH"] = candidate
+    previous = receipt.parent
+    release = previous.parent / "0.2.0"
+    backup = release / "backup/0.1.0"
+    other = shared / "unrelated"
+    other.write_text("keep me")
+    before = snapshot()
+    cli("update", "--global", "--dry-run")
+    require(snapshot() == before, "upgrade preview is read-only")
+    managed = previous / active.name / "SKILL.md"
+    content = managed.read_bytes()
+    managed.write_text("user edit")
+    blocked("update")
+    managed.write_bytes(content)
+    record = receipt.read_bytes()
+    unowned = json.loads(record)
+    del unowned["created_links"][str(active)]
+    receipt.write_text(json.dumps(unowned))
+    blocked("update")
+    receipt.write_bytes(record)
+    foreign = home / "other-manager"
+    shutil.copytree(active, foreign)
+    active.unlink()
+    active.symlink_to(foreign)
+    blocked("update")
+    active.unlink()
+    active.symlink_to(managed.parent)
+    alias = home / ".claude/skills/setup-aiwb"
+    alias.unlink()
+    alias.symlink_to(managed.parent)
+    blocked("update")
+    alias.unlink()
+    alias.symlink_to(active)
+
+    def contents(path):
+        return {p.relative_to(path): p.read_bytes() for p in path.rglob("*") if p.is_file()}
+
+    initial = contents(previous)
+    require("interrupted" in cli("update", "--global", expected=1, interrupt=True)
+            and active.resolve() == managed.parent.resolve() and contents(backup) == initial,
+            "interruption before switch leaves a complete backup and the original active")
+    env["PYTHONPATH"] = original
+    cli("check", "--global")
+    env["PYTHONPATH"] = candidate
+    cli("update", "--global")
+    cli("check", "--global")
+    require(alias.resolve() == (release / active.name).resolve()
+            and (active / "SKILL.md").read_bytes() != content, "retry activates the new package for both clients")
+    before = snapshot()
+    cli("rollback", "--global", "--dry-run")
+    require(snapshot() == before, "rollback preview is read-only")
+    active.unlink()
+    active.symlink_to(foreign)
+    blocked("rollback")
+    active.unlink()
+    active.symlink_to(release / active.name)
+    for path in (active / "SKILL.md", managed, backup / "installation.json"):
+        data = path.read_bytes()
+        path.write_text("user edit")
+        blocked("rollback")
+        path.write_bytes(data)
+    require("interrupted" in cli("rollback", "--global", expected=1, interrupt=True),
+            "interrupted rollback keeps the updated release active")
+    cli("check", "--global")
+    cli("rollback", "--global")
+    require(contents(previous) == initial and alias.resolve() == managed.parent.resolve()
+            and other.read_text() == "keep me" and contents(foreign) == contents(managed.parent),
+            "rollback restores the original bytes and preserves unrelated packages")
+    cli("update", "--global")
+    cli("rollback", "--global")
+    env["PYTHONPATH"] = original
+    cli("check", "--global")
     local = project / ".agents/skills"
     shutil.copytree(passive, local / pin["name"])
     mixed = cli("check", "--project", str(project.resolve()))
