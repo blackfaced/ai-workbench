@@ -81,20 +81,24 @@ def finalize_wheel(wheel, destination):
                 result.writestr(info, output.getvalue().encode() if info.filename == record else archive.read(info))
 
 
+def build_wheel(stage_package, revision, out_dir):
+    with tempfile.TemporaryDirectory() as tmp:
+        stage_package(HERE.parents[1], revision, Path(tmp))
+        dist = Path(tmp) / "dist"
+        subprocess.run(["uv", "build", "--wheel", "--out-dir", str(dist), tmp], check=True)
+        wheel, = dist.glob("*.whl")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        destination = out_dir / wheel.name
+        finalize_wheel(wheel, destination)
+        return destination
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--out-dir", required=True, type=Path)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as tmp:
-        stage(HERE.parents[1], args.revision, Path(tmp))
-        dist = Path(tmp) / "dist"
-        subprocess.run(["uv", "build", "--wheel", "--out-dir", str(dist), tmp], check=True)
-        wheel, = dist.glob("*.whl")
-        args.out_dir.mkdir(parents=True, exist_ok=True)
-        destination = args.out_dir / wheel.name
-        finalize_wheel(wheel, destination)
-        print(destination)
+    print(build_wheel(stage, args.revision, args.out_dir))
 
 
 if __name__ == "__main__":

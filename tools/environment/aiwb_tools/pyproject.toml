@@ -1,0 +1,18 @@
+[build-system]
+requires = ["uv_build>=0.8.4,<0.9"]
+build-backend = "uv_build"
+
+[project]
+name = "aiwb-tools"
+version = "0.1.0"
+description = "Install and verify project-scoped AI Workbench Skills"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+classifiers = ["Operating System :: POSIX"]
+
+[project.urls]
+Repository = "https://github.com/blackfaced/ai-workbench"
+
+[project.scripts]
+aiwb-tools = "aiwb_tools:main"

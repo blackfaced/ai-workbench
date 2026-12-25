@@ -1640,6 +1640,15 @@ def _subsuite_specs():
             "sub_jobs": 1,
         },
         {
+            "slug": "aiwb-tools",
+            "log": "aiwb-tools.log",
+            "label": "aiwb-tools project installation, ownership, removal and release isolation",
+            "dir": HERE,
+            "script": os.path.join(HERE, "test_aiwb_tools.py"),
+            "shards": 1,
+            "sub_jobs": 1,
+        },
+        {
             "slug": "setup-aiwb-release",
             "log": "setup-aiwb-release.log",
             "label": "setup-aiwb release eligibility, wheel integrity and PyPI verification",

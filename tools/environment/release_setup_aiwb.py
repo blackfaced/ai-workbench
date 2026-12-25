@@ -34,8 +34,8 @@ def version_tuple(text):
     return tuple(map(int, text.split(".")))
 
 
-def filename(version):
-    return f"setup_aiwb-{version}-py3-none-any.whl"
+def filename(version, name=NAME):
+    return f"{name.replace('-', '_')}-{version}-py3-none-any.whl"
 
 
 def sha(data):
@@ -57,9 +57,9 @@ def output(**values):
                 print(f"{key}={value}", file=stream)
 
 
-def check_ref(tag, revision, version):
+def check_ref(tag, revision, version, *, prefix=TAG):
     version_tuple(version)
-    require(tag == TAG + version, "tag does not match pyproject.toml")
+    require(tag == prefix + version, "tag does not match pyproject.toml")
     require(re.fullmatch("[0-9a-f]{40}", revision), "expected a full commit SHA")
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     require(head == revision, "checkout differs from requested commit")
@@ -102,16 +102,16 @@ def download(url):
         return response.read()
 
 
-def published(version, expected, attempts=1):
+def published(version, expected, attempts=1, *, name=NAME):
     """Only an absent version permits upload. Retry propagation errors, never a conflict."""
     version_tuple(version)
     require(re.fullmatch("[0-9a-f]{64}", expected), "invalid expected SHA-256")
-    metadata_url = f"https://pypi.org/pypi/{NAME}/{version}/json"
+    metadata_url = f"https://pypi.org/pypi/{name}/{version}/json"
     for attempt in range(attempts):
         try:
             data = json.loads(download(metadata_url))
             item, = data["urls"]
-            require(item["filename"] == filename(version) and not item["yanked"]
+            require(item["filename"] == filename(version, name) and not item["yanked"]
                     and item["digests"]["sha256"] == expected, "existing PyPI release conflicts with candidate")
             require(item["url"].startswith("https://files.pythonhosted.org/"), "unexpected wheel host")
             payload = download(item["url"])
