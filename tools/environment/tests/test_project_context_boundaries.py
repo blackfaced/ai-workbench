@@ -4,6 +4,8 @@ import hashlib
 import importlib
 import json
 import os
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 import shutil
 import subprocess
@@ -187,6 +189,40 @@ class Boundaries(unittest.TestCase):
         self.config().write_text(self.config().read_text()+'# human\n')
         with self.assertRaisesRegex(RuntimeError,'drift'):pc.execute_change(pc.Ctx(str(self.repo)),s)
         self.assertIn('# human',self.config().read_text())
+    def test_corrupt_snapshot_fails_before_first_restore(self):
+        self.decl.write_text(json.dumps({'instructions': 'FIRST'}))
+        self.assertEqual(self.run_pc('--apply').returncode, 0)
+        self.decl.write_text(json.dumps({'instructions': 'SECOND'}))
+        self.assertEqual(self.run_pc('--apply').returncode, 0)
+        backup = self.backups()[-1]
+        entries = json.loads((backup / 'manifest.json').read_text())['entries']
+        self.assertEqual(len(entries), 2)
+        (backup / entries[0]['backup_file']).write_bytes(b'corrupt')
+        for options in (['--dry-run'], []):
+            result = self.run_pc('--restore', backup.name, *options)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('digest mismatch', result.stderr)
+            self.assertEqual(self.run_pc('--check').returncode, 0)
+
+    def test_interrupted_apply_reports_written_component_and_recovery(self):
+        self.decl.write_text(json.dumps({'instructions': 'BOTH'}))
+        write = context_io.atomic_write
+        def fail_second(path, *args, **kwargs):
+            if Path(path).name == 'traecli.toml':
+                raise OSError('simulated interrupted write')
+            return write(path, *args, **kwargs)
+        output = StringIO()
+        with patch.dict(os.environ, self.env, clear=True), redirect_stdout(output), \
+                patch.object(context_io, 'atomic_write', side_effect=fail_second):
+            rc = pc.main(['--repo', str(self.repo), '--declaration', str(self.decl), '--apply'])
+        self.assertEqual(rc, 1, output.getvalue())
+        self.assertIn('::codex::', output.getvalue())
+        self.assertIn('simulated interrupted write', output.getvalue())
+        self.assertIn('--restore ' + self.backups()[-1].name + ' --dry-run', output.getvalue())
+        self.assertIn('BOTH', self.config().read_text())
+        self.assertFalse((self.repo / '.trae/traecli.toml').exists())
+        self.assertNotEqual(self.run_pc('--check').returncode, 0)
+
     def test_restore_update_preserves_crlf_and_outside(self):
         self.config().parent.mkdir();self.config().write_bytes(b'base=true\r\n')
         self.assertEqual(self.run_pc('--apply').returncode,0)

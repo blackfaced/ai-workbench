@@ -4,8 +4,8 @@ build-backend = "uv_build"
 
 [project]
 name = "aiwb-tools"
-version = "0.2.0"
-description = "Install, upgrade and roll back project-scoped AI Workbench Skills"
+version = "0.3.0"
+description = "Manage AI Workbench project Skills and the standalone project context launcher"
 requires-python = ">=3.9"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

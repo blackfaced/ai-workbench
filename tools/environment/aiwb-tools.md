@@ -1,6 +1,8 @@
-# aiwb-tools 0.2.0 项目级 Skill
+# aiwb-tools 项目级 Skill 与上下文
 
 在 macOS 或 Linux 上准备 Git、uv 和 Python 3.9 及以上版本，即可从 [PyPI](https://pypi.org/project/aiwb-tools/0.2.0/) 使用 `aiwb-tools`。无需克隆 AIWB、加载个人 Profile 或安装 `setup-aiwb`。
+
+下文 Skill 命令使用正式版 0.2.0。固定入口见 [0.3.0 本地候选](#030-本地候选的项目上下文)。
 
 ## 选择运行方式
 
@@ -105,9 +107,90 @@ uvx aiwb-tools@0.1.0 skills check --only test-design
 - 遇到 `BLOCKED` 先保留现场。检查同名全局或项目入口、Git 跟踪状态、用户改动、链接和登记文件。若备份损坏，按报错路径从可信副本恢复相同摘要的备份后重试。无法证明归属时请原管理方处理，避免手改登记或强制覆盖。
 - `plan` 和 `--dry-run` 不写项目、登记或备份。变更中断后，按错误提示用原版本、原动作和原选择重试，例如 `uvx aiwb-tools@0.2.0 skills update --only test-design`。中断期间检查不会通过。若中断发生在 0.1.0 的操作中，先用原版完成该操作。
 
+## 0.3.0 本地候选的项目上下文
+
+0.3.0 尚未发布。拿到已核对摘要的本地 wheel 后即可试用，无需 AIWB 源码。准备 Git、uv、独立于 uv 缓存和工具环境的 Python 3.11+。CLI 仍支持 Python 3.9+，较旧的启动器解释器需要预装 `tomli`。选择长期保留且绝对路径不含空格的解释器。安装器会解析符号链接并实测 TOML 解析能力。
+
+### 安装固定入口
+
+在新开的测试终端中将 `wheel` 设为本地候选的绝对路径。先隔离 HOME 和 uv 目录，以免把未提交的同版本候选登记到日常环境。测试完成后关闭该终端。
+
+```sh
+trial="$(mktemp -d)" || exit 1
+trial="$(cd "$trial" && pwd -P)" || exit 1
+mkdir "$trial/home" "$trial/dist"
+cp "$wheel" "$trial/dist/" || exit 1
+wheel="$trial/dist/${wheel##*/}"
+export HOME="$trial/home" UV_CACHE_DIR="$trial/cache" UV_NO_CONFIG=1
+export UV_TOOL_DIR="$trial/tools" UV_TOOL_BIN_DIR="$trial/bin"
+export PATH="$trial/bin:$PATH" UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never
+```
+
+两种方式任选一种。
+
+```sh
+# 临时运行
+uvx --from "$wheel" aiwb-tools context install --python "$(command -v python3.11)"
+uvx --from "$wheel" aiwb-tools context check --version 0.3.0
+
+# 或持久安装 CLI
+uv tool install "$wheel"
+aiwb-tools context install --python "$(command -v python3.11)"
+aiwb-tools context check --version 0.3.0
+```
+
+安装或卸载 CLI 不会改动固定入口、项目文件或 Skill。只有 `context install` 才会安装随包版本。用 `context check` 核对入口、实际解释器、活动版本、来源提交、`source_dirty`、清单摘要和 `previous`。入口或载荷漂移时先保留现场，核对 [安装登记和修复边界](project-context-installation.md)。同版本不能覆盖不同内容。0.2.0 创建的 Skill 仍用 0.2.0 检查和撤销。
+
+### 验证离线使用
+
+在上面的测试终端中，移走本次专用的 uv 缓存、wheel 副本和 CLI。保留独立 Python、固定入口和 `~/.local/share/setup-aiwb-tools/releases/`。需要验证工具回滚时，请在另一个保留 CLI 的隔离环境中进行。
+
+```sh
+for part in cache dist tools bin; do
+  if [ -d "${trial:?}/$part" ]; then mv "$trial/$part" "$trial/$part.saved"; fi
+done
+```
+
+断网后进入临时 Git 工作树的根目录。示例使用以下 `.aiwb/project-context.json`。
+
+```json
+{"version":1,"instructions":"PROJECT_CONTEXT_PROBE_ONLY","additiveEntry":{"clients":["codex","trae"]}}
+```
+
+```sh
+entry="$HOME/.local/bin/setup-aiwb-context"
+"$entry" --help
+"$entry" --repo "$PWD"
+"$entry" --repo "$PWD" --check
+# 首次检查有待写入项时返回 1。确认预览范围和冲突后再应用。
+"$entry" --repo "$PWD" --apply
+"$entry" --repo "$PWD" --check
+```
+
+声明按 `--declaration`、`AIWB_PROJECT_DECLARATION`、项目默认文件的顺序选择。没有声明时使用 `none`。只在明确授权后追加 `--manage-trust`。要包含附加工作树，在预览、应用和检查时都加 `--worktree <绝对路径>`。检查通过表示受管配置符合声明，原生客户端实际加载需单独验证。
+
+### 分别恢复工具和项目
+
+**切换工具**需要保留管理 CLI。在 `aiwb-tools context check` 中找到 `previous`，把它设为下面的 `previous` 变量。首次安装为 `null` 时没有可回滚版本。0.2.0 没有分发固定入口。切换只修改工具登记，重新执行候选的 `context install` 可切回 0.3.0。
+
+```sh
+aiwb-tools context rollback --version "$previous"
+aiwb-tools context check --version "$previous"
+```
+
+**恢复项目**使用固定入口。把 `backup` 设为本次应用打印的备份目录名，省略路径。先检查预览，再确认执行。
+
+```sh
+"$entry" --repo "$PWD" --restore "$backup" --dry-run
+"$entry" --repo "$PWD" --restore "$backup"
+"$entry" --repo "$PWD" --check
+```
+
+恢复只处理受管配置和登记。工具版本和声明源保持原样。声明仍指向新规则时，检查会报告漂移。由项目方恢复原声明后再检查。发生中断或冲突时，保留快照、已写文件和用户编辑，核对报出的组件与 `.ai-workbench/project-context/backups/` 下的清单，解决冲突后重新预览。
+
 ## 维护者本地演练
 
-从 AIWB 根目录运行，使用 Python 3.11、uv 0.8.4 及已获取的 `origin/main`。本地候选使用当前工作树的 CLI 和构建代码，从指定主线提交读取 Skill 和许可。要复现正式 0.2.0，请在 `aiwb-tools-v0.2.0` 对应的干净工作树中运行。其他提交会写入不同的来源信息，导致同版本摘要冲突。
+从 AIWB 根目录运行，使用 Python 3.11、uv 0.8.4 及已获取的 `origin/main`。本地候选使用当前工作树的 CLI 和构建代码，从指定主线提交读取 Skill、许可和上下文资源。无标签演练允许使用安装器文件清单内的本地修改，并标记 `source_dirty=true`。正式构建只从发布提交获取上下文资源。要复现正式 0.2.0，请在 `aiwb-tools-v0.2.0` 对应的干净工作树中运行。其他提交会写入不同的来源信息，导致同版本摘要冲突。
 
 记录工作树状态、资源提交和 wheel 的 SHA-256。构建完成后，可在临时 Git 项目中用 `uvx --from "$wheel" aiwb-tools skills plan --only test-design` 预览，或在隔离环境中用 `uv tool install "$wheel"` 持久安装。演练中断时请用同一个 wheel 重试。
 
@@ -115,22 +198,23 @@ uvx aiwb-tools@0.1.0 skills check --only test-design
 out="$(mktemp -d)"
 python3.11 -B tools/environment/release_aiwb_tools.py candidate --revision "$(git rev-parse HEAD)" --out-dir "$out"
 python3 tools/environment/tests/regression.py
-wheel="$out/aiwb_tools-0.2.0-py3-none-any.whl"
+wheel="$out/aiwb_tools-0.3.0-py3-none-any.whl"
 uvx --from "$wheel" aiwb-tools --version
 uvx --from "$wheel" aiwb-tools skills list
 digest="$(shasum -a 256 "$wheel" | cut -d ' ' -f 1)"
-python3.11 -B tools/environment/release_aiwb_tools.py gate --version 0.2.0 --sha256 "$digest"
+python3.11 -B tools/environment/release_aiwb_tools.py gate --version 0.3.0 --sha256 "$digest"
 ```
 
-`candidate` 先从正式 PyPI 获取并核对 0.1.0 的固定摘要，从上游准备固定版本的只读依赖，再在独立临时 HOME、空缓存和临时 Git 项目中离线验证两种安装方式。检查缺失、重复安装、清除临时缓存、预览撤销和恢复原项目，并验证多选、共享依赖、两轮升级与回滚以及旧版检查和撤销。另用 `python3 -B tools/environment/tests/test_aiwb_tools.py -v` 运行冲突、写入中断、重试和发布隔离测试。`gate` 只读查询正式索引，`upload=true` 仅表示该版本不存在。已有同摘要发行物返回 `upload=false`，冲突则失败。这些命令不创建标签或上传文件。
+`candidate` 先从正式 PyPI 获取并核对 0.1.0 和 0.2.0 的固定摘要，从上游准备固定版本的只读依赖，再在独立临时 HOME、空缓存和临时 Git 项目中离线验证两种安装方式。检查缺失、重复安装、清除临时缓存、预览撤销和恢复原项目，并验证多选、共享依赖、两轮升级与回滚以及旧版检查和撤销。演练还会移除临时 wheel、CLI 和 uv 缓存，直接运行固定入口，并独立验证工具回滚、项目恢复和 0.2.0 Skill 登记。另用 `python3 -B tools/environment/tests/test_aiwb_tools.py -v` 运行冲突、写入中断、重试和发布隔离测试。`gate` 只读查询正式索引，`upload=true` 仅表示该版本不存在。已有同摘要发行物返回 `upload=false`，冲突则失败。这些命令不创建标签或上传文件。
 
 ## 正式发布和复验
 
 沿用独立的 PyPI Trusted Publisher。项目名为 `aiwb-tools`，GitHub 仓库为 `blackfaced/ai-workbench`，工作流为 [publish-aiwb-tools.yml](../../.github/workflows/publish-aiwb-tools.yml)，环境为 `pypi-aiwb-tools`。GitHub 侧将该环境限制到 `aiwb-tools-v*` 标签，限制创建人并禁止改写和删除。保留 `setup-aiwb` 原有绑定与规则。
 
-仅在上述配置完成、主线检查通过且获准发布后，创建指向该主线提交的专用版本标签。标签版本、包版本和 wheel 元数据必须一致。仅上传任务使用 OIDC。上传结果不确定时先查 PyPI。若已发布但验收失败，保留发行物，用工作流手动复验或以下只读命令，传入正式候选的原始摘要。
+仅在上述配置完成、主线检查通过且获准发布后，创建指向该主线提交的专用版本标签。标签版本、包版本和 wheel 元数据必须一致。仅上传任务使用 OIDC。上传结果不确定时先查 PyPI。若已发布但验收失败，保留发行物，用工作流手动复验或以下只读命令，传入对应正式版本和原始摘要。以下以已发布的 0.2.0 为例，使用该版本的 SHA-256。
 
 ```sh
+digest=ce2c30090dd68d9d843e8e75e1f5d31374f3c38953e4019215858223847d6a87
 python3.11 -B tools/environment/release_aiwb_tools.py verify --version 0.2.0 --sha256 "$digest"
 ```
 

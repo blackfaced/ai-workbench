@@ -1,4 +1,4 @@
-"""Manage pinned project Skills. No network access or client startup."""
+"""Manage pinned project Skills and the standalone context launcher. No network access or client startup."""
 import argparse
 import base64
 import errno
@@ -426,10 +426,46 @@ class Project:
                 "rollback": "rolled back"}[action]
 
 
+def context_command(args, source):
+    command = [args.action]
+    if args.action == "install":
+        python = Path(args.python).resolve(strict=True)
+        cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+        data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+        transient = [Path(os.environ.get("UV_CACHE_DIR", cache / "uv")),
+                     Path(os.environ.get("UV_TOOL_DIR", data / "uv/tools"))]
+        if sys.prefix != sys.base_prefix:
+            transient.append(Path(sys.prefix))
+        require(not any(path.resolve() in python.parents for path in transient),
+                "choose a durable --python outside the uv cache and CLI environment")
+        command.extend(["--version", source["version"], "--python", str(python)])
+    elif args.version is not None:
+        command.extend(["--version", args.version])
+
+    # Give the source installer's absolute imports only verified files. Never
+    # import from the target checkout or ship the CLI environment as a runtime.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for name, expected in source["context"]["files"].items():
+            data = (HERE / "context" / name).read_bytes()
+            require(digest(data) == expected, f"modified context resource: {name}")
+            (root / name).write_bytes(data)
+        (root / "wheel-source.json").write_text(json.dumps(source))
+        return subprocess.run([sys.executable, "-EsB", str(root / "install_project_context.py"),
+                               *command], cwd=root).returncode
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog=NAME, description=__doc__)
     parser.add_argument("--version", action="version", version=f"{NAME} {version(NAME)}")
-    skills = parser.add_subparsers(required=True).add_parser("skills")
+    groups = parser.add_subparsers(dest="group", required=True)
+    context = groups.add_parser("context", help="manage the standalone setup-aiwb-context entry")
+    operations = context.add_subparsers(dest="action", required=True)
+    operations.add_parser("install").add_argument("--python", default=sys.executable,
+                                                  help="durable Python with tomllib or tomli")
+    operations.add_parser("check").add_argument("--version")
+    operations.add_parser("rollback").add_argument("--version", required=True)
+    skills = groups.add_parser("skills")
     actions = skills.add_subparsers(dest="action", required=True)
     actions.add_parser("list")
     for verb in ("plan", "apply", "check", "remove", "update", "rollback"):
@@ -441,6 +477,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         source = resources()
+        if args.group == "context":
+            return context_command(args, source)
         if args.action == "list":
             for name, package in sorted(source["packages"].items()):
                 print(f"{name} source={package['source']} revision={source['revision']} "

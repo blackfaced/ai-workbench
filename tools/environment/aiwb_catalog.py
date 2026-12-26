@@ -45,6 +45,17 @@ def validate(manifest, number, read):
     packages, pins = manifest["packages"], manifest["references"]
     require(manifest["version"] == number and re.fullmatch("[0-9a-f]{40}", manifest["revision"])
             and packages and not packages.keys() & pins.keys(), "invalid distribution manifest")
+    if number != "0.2.0":
+        context = manifest["context"]
+        files = context["files"]
+        require(context["license"] == "Apache-2.0" and isinstance(context["dirty"], bool)
+                and {"install_project_context.py", "project_context.py", "context_release.py"} <= files.keys()
+                and files.keys() == context["mapping"].keys(), "invalid context manifest")
+        for name, expected in files.items():
+            require(re.fullmatch(r"[a-z][a-z0-9_]*\.py", name)
+                    and context["mapping"][name] == "tools/environment/" + name,
+                    f"invalid context mapping: {name}")
+            require(digest(read("context/" + name)) == expected, f"modified context resource: {name}")
     for name in [*packages, *pins]:
         require(re.fullmatch("[a-z0-9]+(-[a-z0-9]+)*", name), "invalid package name")
     closure(packages, packages)

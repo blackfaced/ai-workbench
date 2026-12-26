@@ -1,9 +1,26 @@
 """Conflict-protected v2 project snapshot restore; never restore arbitrary paths."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import context_io
+
+
+def verified_backup(root, entry):
+    previous = entry.get('backup_file')
+    if not previous:
+        if entry.get('existed'):
+            raise RuntimeError('missing backup file')
+        return b''
+    if Path(previous).name != previous:
+        raise RuntimeError('unsafe backup file')
+    src = root / previous
+    context_io.guard(src)
+    data = src.read_bytes()
+    if hashlib.sha256(data).hexdigest() != entry['sha256']:
+        raise RuntimeError('backup digest mismatch')
+    return data
 
 
 def restore(pc, repo, backup, dry_run, force):
@@ -14,11 +31,13 @@ def restore(pc, repo, backup, dry_run, force):
     manifest = json.loads((root/'manifest.json').read_text())
     if manifest.get('version') != context_io.MANIFEST_VERSION:
         raise RuntimeError('backup version mismatch')
+    # A corrupt earlier entry must not be discovered after restoring later ones.
+    originals = [verified_backup(root, entry) for entry in manifest['entries']]
     state = pc.load_state(repo)
     recovery = pc.ProjectBackup(repo)
     done=skipped=0
     global_paths = {os.path.join(os.path.realpath(os.path.expanduser('~')), p[2:]) for p in pc.GLOBAL_TRUST_CONFIG.values()}
-    for entry in reversed(manifest['entries']):
+    for entry, raw_before in zip(reversed(manifest['entries']), reversed(originals)):
         target = os.path.abspath(entry['original_path'])
         cid = entry.get('component','')
         if entry['kind'] == 'config_block':
@@ -52,15 +71,6 @@ def restore(pc, repo, backup, dry_run, force):
         observed=context_io.fingerprint(target)
         text,nl=pc._read_for_edit(target)
         pc.validate_toml(text,target)
-        previous=entry.get('backup_file')
-        raw_before=b''
-        if previous:
-            if Path(previous).name != previous: raise RuntimeError('unsafe backup file')
-            src=root/previous
-            context_io.guard(src)
-            raw_before=src.read_bytes()
-            if context_io.sha256_file(str(src)) != entry['sha256']: raise RuntimeError('backup digest mismatch')
-        changed=False
         new_text=text
         try:
             if entry['kind']=='trust':
@@ -141,9 +151,17 @@ def restore(pc, repo, backup, dry_run, force):
                 else: state.get('components',{}).pop(cid,None)
             done+=1
             print('  '+('would restore ' if dry_run else 'restored ')+target)
+        except OSError:
+            # A failed recovery backup must abort before any further writes.
+            print(f'  restore stopped at {target} after {done} completed. Review --restore {backup} --dry-run')
+            if done and not dry_run:
+                pc.save_state(repo, state)
+            raise
         except RuntimeError as exc:
             skipped+=1
-            print('  restore blocked: '+str(exc))
+            print(f'  restore blocked: {target}: {exc}')
     if not dry_run: pc.save_state(repo,state)
     print('restore done=%s skipped=%s' % (done,skipped))
+    if skipped:
+        print(f'Keep the snapshot and reconcile conflicts before retrying --restore {backup} --dry-run')
     return 1 if skipped else 0
