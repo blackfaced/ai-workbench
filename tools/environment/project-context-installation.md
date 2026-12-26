@@ -4,7 +4,9 @@ This candidate extends [ADR 0013](../../decisions/0013-project-owned-agent-conte
 
 ## Install only the tool
 
-From the chosen, reviewed AIWB source revision:
+For the unpublished 0.3.0 wheel, follow the [local install and offline checks](aiwb-tools.md#030-本地候选的项目上下文). The package and source installers share the same fixed entry and release ledger. Keep a durable Python interpreter outside the CLI installation and uv cache.
+
+For a reviewed AIWB source revision, run these commands from the repository root.
 
 ```sh
 python3.11 tools/environment/install_project_context.py install --version <immutable-version>

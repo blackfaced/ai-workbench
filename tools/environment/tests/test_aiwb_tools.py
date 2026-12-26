@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import release_aiwb_tools as release
 from release_setup_aiwb import published, sha, snapshot
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 NAME = "aiwb-tools"
 SKILL = "test-design"
 WORKFLOW = release.ROOT / ".github/workflows/publish-aiwb-tools.yml"
@@ -39,6 +39,7 @@ class Projects(unittest.TestCase):
         source = root / "fixture"
         profile = "tools/environment/profiles/home-mac.json"
         names = [profile, "skills/sources.lock.json", "LICENSE", release.VERIFIER]
+        names.extend("tools/environment/" + name for name in release.CONTEXT_FILES)
         for component in release.selected_components(json.loads((release.ROOT / profile).read_text()), release.ROOTS):
             names.append(component["body"])
             names.extend(component["clients"]["shared"]["files"].values())
@@ -50,6 +51,7 @@ class Projects(unittest.TestCase):
         git(source, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
         cls.revision = git(source, "rev-parse", "HEAD")
         (source / "skills/test-design/SKILL.md").write_text("dirty resource")
+        (source / "tools/environment/project_context.py").write_text("dirty renderer")
         with patch.object(release, "package_version", return_value=VERSION):
             release.stage(source, cls.revision, root)
         source.rename(root / "hidden")
@@ -93,6 +95,74 @@ class Projects(unittest.TestCase):
         for verb in verbs:
             self.assertIn("BLOCKED", self.invoke(verb, rc=1))
             self.assertEqual(before, snapshot(self.base))
+
+    def context(self, *args, rc=0, **extra):
+        runner = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
+                  "import aiwb_tools; sys.exit(aiwb_tools.main(sys.argv[1:]))")
+        result = subprocess.run([sys.executable, "-IB", "-c", runner, self.cli.HERE.parent,
+                                 "context", *args], env=dict(os.environ, **extra), cwd=self.root,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+        return result.stderr if rc else json.loads(result.stdout)
+
+    def test_pinned_context_resources(self):
+        context = self.catalog["context"]
+        self.assertFalse(context["dirty"])
+        self.assertEqual(set(context["files"]), set(release.CONTEXT_FILES))
+        renderer = self.cli.HERE / "context/project_context.py"
+        original = renderer.read_bytes()
+        self.assertEqual(original, (release.HERE / renderer.name).read_bytes())
+        self.addCleanup(renderer.write_bytes, original)
+        renderer.write_bytes(b"raise SystemExit(0)")
+        self.assertIn("modified context", self.context("install", rc=1))
+        renderer.unlink()
+        self.context("install", rc=1)
+        self.assertFalse((self.home / ".local").exists())
+
+    def test_context_refuses_unsafe_inputs(self):
+        self.context("install", "--version", "other", rc=2)
+        self.context("rollback", rc=2)
+        self.context("rollback", "--version", "../escape", rc=2)
+        bad = self.base / "python"
+        bad.write_text("#!/bin/sh\nexit 1\n")
+        bad.chmod(0o755)
+        self.assertIn("durable", self.context("install", "--python", bad, rc=1, UV_CACHE_DIR=str(self.base)))
+        self.assertIn("TOML", self.context("install", "--python", bad, rc=1))
+        entry = self.home / ".local/bin/setup-aiwb-context"
+        self.assertFalse(entry.exists())
+        entry.parent.mkdir(parents=True)
+        entry.write_text("user owned")
+        self.assertIn("takeover", self.context("install", rc=1))
+        self.assertEqual(entry.read_text(), "user owned")
+
+    def test_context_from_project_keeps_installer_and_project_separate(self):
+        initial = snapshot(self.root)
+        self.assertIn("missing", self.context("check", rc=1))
+        if sys.version_info < (3, 11):
+            # The portability job runs without tomli in its isolated HOME.
+            probe = subprocess.run([os.path.realpath(sys.executable), "-EB", "-c", "import tomli"],
+                                   cwd=self.base, capture_output=True)
+            if probe.returncode:
+                self.assertIn("TOML", self.context("install", rc=1))
+                self.assertEqual(initial, snapshot(self.root))
+                return
+        self.context("install", "--python", sys.executable)
+        status = self.context("check", "--version", VERSION)
+        self.assertEqual(status["source_commit"], self.revision)
+        self.assertFalse(status["source_dirty"])
+        self.assertIsNone(status["previous"])
+        self.assertIn("no previous", self.context("rollback", "--version", VERSION, rc=1))
+        self.assertIn("requested", self.context("check", "--version", "other", rc=1))
+        release_dir = Path(status["root"])
+        files = snapshot(release_dir.parent)
+        self.context("install", "--python", self.base / "missing", rc=1)
+        self.context("install", "--python", shutil.which("false"), rc=1)
+        self.assertEqual(snapshot(release_dir.parent), files)
+        self.context("check")
+        (release_dir / "context_io.py").unlink()
+        self.context("check", rc=1)
+        self.context("install", rc=1)
+        self.assertEqual(initial, snapshot(self.root))
 
     def test_lifecycle(self):
         initial = snapshot(self.base)
@@ -425,7 +495,7 @@ class Release(unittest.TestCase):
             wheel.write_bytes(b"tested")
             env = dict(os.environ, VERSION=VERSION, DIGEST=sha(b"tested"),
                        GITHUB_STEP_SUMMARY=str(Path(tmp) / "summary"))
-            for tag, rc in [("setup-aiwb-v0.1.0", 1), ("aiwb-tools-v0.2.0", 0), ("aiwb-tools-v0.2.0", 1)]:
+            for tag, rc in [("setup-aiwb-v0.1.0", 1), (NAME + "-v" + VERSION, 0), (NAME + "-v" + VERSION, 1)]:
                 result = subprocess.run(["bash", "-e", "-c", script], env=dict(env, GITHUB_REF_NAME=tag), cwd=tmp)
                 self.assertEqual(result.returncode, rc)
                 if not rc:
@@ -433,7 +503,7 @@ class Release(unittest.TestCase):
 
     @patch("release_setup_aiwb.download")
     def test_gate_uses_only_own_project(self, download):
-        url = "https://pypi.org/pypi/aiwb-tools/0.2.0/json"
+        url = f"https://pypi.org/pypi/aiwb-tools/{VERSION}/json"
         download.side_effect = HTTPError(url, 404, "missing", None, None)
         digest = sha(b"wheel")
         self.assertIsNone(published(VERSION, digest, name=NAME))

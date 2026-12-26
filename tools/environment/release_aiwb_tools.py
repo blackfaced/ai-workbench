@@ -1,6 +1,7 @@
 """Build and exercise aiwb-tools without upload credentials. Only Actions can publish."""
 import argparse
 from email.parser import BytesParser
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ from zipfile import ZipFile
 
 from build_setup_aiwb import build_wheel, finalize_wheel
 from env import parse_frontmatter_text, render_skill, selected_components
+from install_project_context import FILES as CONTEXT_FILES
 from aiwb_catalog import LEGACY, validate
 from setup_aiwb.cli import fetch_baseline
 from project_skill_packages import PinnedSource, active_package, dependency_pin, validate_references
@@ -23,12 +25,13 @@ NAME = "aiwb-tools"
 MODULE = "aiwb_tools"
 SKILL = "test-design"
 PREVIOUS_SHA = "9b7f7e23157f0fac66f73b083b668d4f5976a309148ad3adba07e9090ab561d2"
+SKILLS_SHA = "ce2c30090dd68d9d843e8e75e1f5d31374f3c38953e4019215858223847d6a87"
 ROOTS = [SKILL, "deliver-spec"]
 VERIFIER = "skills/setup-aiwb/scripts/verify_matt_baseline.py"
 CODE = {"__init__.py": "aiwb_tools/cli.py", "_io.py": "context_io.py", "catalog.py": "aiwb_catalog.py"}
 
 
-def pinned_files(root, revision):
+def pinned_files(root, revision, *, local=False):
     source = PinnedSource(root, revision)
     profile = json.loads(source.read("tools/environment/profiles/home-mac.json"))
     records = {item["name"]: item for item in json.loads(source.read("skills/sources.lock.json"))["skills"]}
@@ -55,6 +58,22 @@ def pinned_files(root, revision):
     manifest = dict(version=number, revision=revision, packages=packages, references=pins)
     payload = {f"skills/{name}/{path}": data for name, resources in files.items()
                for path, data in resources.items()}
+    mapping = {name: "tools/environment/" + name for name in CONTEXT_FILES}
+    context = {name: source.read(path) for name, path in mapping.items()}
+    # A rehearsal may include uncommitted runtime fixes. Release events always
+    # take every byte from the Git revision, never from the rehearsal overlay.
+    dirty = False
+    if local:
+        for name in context:
+            path = HERE / name
+            require(not path.is_symlink(), f"unexpected local context symlink: {name}")
+            data = path.read_bytes()
+            if context[name] != data:
+                context[name] = data
+                dirty = True
+    manifest["context"] = dict(files={n: sha(data) for n, data in context.items()},
+                               mapping=mapping, license="Apache-2.0", dirty=dirty)
+    payload.update({"context/" + n: data for n, data in context.items()})
     validate(manifest, number, payload.__getitem__)
     payload["source.json"] = (json.dumps(manifest, sort_keys=True) + "\n").encode()
     payload["_tree.py"] = source.read(VERIFIER)
@@ -67,8 +86,8 @@ def package_version():
     return tomllib.loads((HERE / MODULE / "pyproject.toml").read_text())["project"]["version"]
 
 
-def stage(root, revision, dest):
-    for path, data in pinned_files(root, revision).items():
+def stage(root, revision, dest, *, local=False):
+    for path, data in pinned_files(root, revision, local=local).items():
         target = dest / "src" / MODULE / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
@@ -76,7 +95,7 @@ def stage(root, revision, dest):
     shutil.copyfile(HERE / MODULE / "pyproject.toml", dest / "pyproject.toml")
 
 
-def inspect_wheel(wheel, number, revision=None):
+def inspect_wheel(wheel, number, revision=None, *, local=False):
     require(wheel.name == filename(number, NAME), "unexpected wheel filename")
     with tempfile.TemporaryDirectory() as tmp:
         verified = Path(tmp) / wheel.name
@@ -95,6 +114,12 @@ def inspect_wheel(wheel, number, revision=None):
             expected.update(MODULE + "/skill/" + n for n in source["files"])
         else:
             validate(source, number, lambda path: z.read(MODULE + "/" + path))
+            if number == "0.2.0":
+                require(sha(wheel.read_bytes()) == SKILLS_SHA, "unknown 0.2.0 wheel")
+            else:
+                require(local or not source["context"]["dirty"], "dirty context in release wheel")
+                require(set(source["context"]["files"]) == set(CONTEXT_FILES), "incomplete context payload")
+                expected.update(MODULE + "/context/" + n for n in CONTEXT_FILES)
             expected.update(MODULE + "/" + n for n in (*CODE, "_tree.py", "source.json"))
             expected.update(f"{MODULE}/skills/{name}/{n}" for name, pkg in source["packages"].items()
                             for n in pkg["files"])
@@ -103,7 +128,7 @@ def inspect_wheel(wheel, number, revision=None):
         require(z.read(info + "licenses/LICENSE").strip(), "missing license")
         if revision:
             require(source["revision"] == revision and all(z.read(MODULE + "/" + n) == data
-                    for n, data in pinned_files(ROOT, revision).items())
+                    for n, data in pinned_files(ROOT, revision, local=local).items())
                     and z.read(info + "licenses/LICENSE") == PinnedSource(ROOT, revision).read("LICENSE"),
                     "wheel differs from candidate")
         return source
@@ -127,10 +152,17 @@ def smoke(number, source, wheel=None):
             verifier["SOURCE"] = dict(repository=pin["source"], commit=pin["revision"],
                                       path=pin["source_path"], tree=pin["tree_digest"])
             fetch_baseline(fixtures / name, verifier)
+        if "context" in source:
+            previous = fixtures / filename("0.2.0", NAME)
+            payload = published("0.2.0", SKILLS_SHA, name=NAME)
+            require(payload is not None, "0.2.0 unavailable on PyPI")
+            previous.write_bytes(payload)
+            inspect_wheel(previous, "0.2.0")
+            exercise(number, source, fixtures, wheel, fresh_context=True)
         exercise(number, source, fixtures, wheel)
 
 
-def exercise(number, source, fixtures, wheel):
+def exercise(number, source, fixtures, wheel, *, fresh_context=False):
     for persistent in (False, True):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp).resolve()
@@ -155,11 +187,18 @@ def exercise(number, source, fixtures, wheel):
             run(["git", "init", "-q"])
             (project / "README.md").write_text("unrelated\n")
             initial = snapshot(project)
+            local = base / wheel.name if wheel else None
+            if local:
+                shutil.copyfile(wheel, local)
             if persistent:
-                run(["uv", "tool", "install", str(wheel) if wheel else f"{NAME}=={number}"])
+                run(["uv", "tool", "install", str(local) if wheel else f"{NAME}=={number}"])
                 command = [str(base / "bin" / NAME)]
             else:
-                command = ["uvx", "--from", str(wheel), NAME] if wheel else ["uvx", f"{NAME}@{number}"]
+                command = ["uvx", "--from", str(local), NAME] if wheel else ["uvx", f"{NAME}@{number}"]
+
+            if fresh_context:
+                fresh_install(run, command, project, home, source, local, env)
+                continue
 
             def skill(action, *args, expected=0):
                 return run([*command, "skills", action, "--only", SKILL, *args], expected)
@@ -228,6 +267,134 @@ def exercise(number, source, fixtures, wheel):
             report("PASS " + ("uv tool install" if persistent else "uvx") +
                    " multi-Skill, reference-only, 0.1.0 update, rollback twice, old CLI check/remove")
 
+            if "context" in source:
+                recovery(run, command, project, home, source, fixtures / filename("0.2.0", NAME))
+
+
+def check_context(run, command, home, source):
+    number = source["version"]
+    output = run([*command, "context", "check", "--version", number])
+    status = json.loads(next(line for line in output.splitlines() if line.startswith("{")))
+    root = home / ".local/share/setup-aiwb-tools/releases" / number
+    require(status["verified"] and status["version"] == number and status["root"] == str(root)
+            and status["entry"] == str(home / ".local/bin/setup-aiwb-context")
+            and status["source_commit"] == source["revision"]
+            and status["source_dirty"] == source["context"]["dirty"]
+            and status["release_sha256"] == sha((root / "release.json").read_bytes())
+            and json.loads((root / "release.json").read_bytes())["files"] == source["context"]["files"],
+            "wrong context release or provenance")
+    return status
+
+
+def declaration(project):
+    path = project / ".aiwb/project-context.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps(dict(version=1, instructions="CONTEXT_FIXTURE_ONE", trust=True,
+                                    additiveEntry=dict(clients=["codex", "trae"]))))
+    return path
+
+
+def fresh_install(run, command, project, home, source, local, env):
+    entry = home / ".local/bin/setup-aiwb-context"
+    require(not entry.exists(), "CLI installation created a launcher")
+    run([*command, "context", "check"], 1)
+    declaration(project)
+    initial = snapshot(project)
+    run([*command, "context", "install", "--python", sys.executable])
+    status = check_context(run, command, home, source)
+    require(status["previous"] is None and snapshot(project) == initial, "unexpected project or rollback state")
+    run([*command, "context", "rollback", "--version", source["version"]], 1)
+    run([*command, "context", "check", "--version", "missing"], 1)
+
+    # Remove only these temporary fixtures. The original artifact stays intact.
+    for path in (Path(env["UV_CACHE_DIR"]), Path(env["UV_TOOL_DIR"]), home.parent / "bin"):
+        if path.exists():
+            shutil.rmtree(path)
+    if local:
+        local.unlink()
+    env.update(UV_OFFLINE="1", UV_NO_INDEX="1")
+    run([entry, "--help"])
+    render = [entry, "--repo", project]
+    require("profile=project" in run(render), "missing project preview")
+    run([*render, "--check"], 1)
+    require(snapshot(project) == initial, "preview/check wrote project files")
+    run([*render, "--apply"])
+    applied = snapshot(project)
+    run([*render, "--check"])
+    run([*render, "--apply"])
+    require(snapshot(project) == applied, "second apply changed project")
+    for name in (".codex/config.toml", ".trae/traecli.toml"):
+        require("CONTEXT_FIXTURE_ONE" in (project / name).read_text() and not (home / name).exists(),
+                "missing project config or unexpected global trust")
+    report(f"PASS {Path(command[0]).name} standalone preview/apply/check after CLI, cache and wheel removal")
+
+
+def recovery(run, command, project, home, source, previous):
+    old = ["uvx", "--from", str(previous), NAME, "skills"]
+    selection = ["--only", SKILL]
+    run([*old, "apply", *selection])
+    receipts = home / ".local/share/aiwb-tools"
+    records = snapshot(receipts)
+    # 0.2.0 had no context launcher. Seed a distinguishable source installation.
+    seed = home.parent / "seed"
+    seed.mkdir()
+    for name in CONTEXT_FILES:
+        shutil.copyfile(HERE / name, seed / name)
+    renderer = seed / "project_context.py"
+    renderer.write_bytes(b'print("CONTEXT_RELEASE_A")\n' + renderer.read_bytes())
+    run([sys.executable, "-EB", seed / "install_project_context.py", "install", "--version", "fixture-A"])
+    shutil.rmtree(seed)
+    entry = home / ".local/bin/setup-aiwb-context"
+    launcher = entry.read_bytes()
+    require("CONTEXT_RELEASE_A" in run([entry, "--help"]), "old launcher not live")
+    install = [*command, "context", "install", "--python", sys.executable]
+    initial = snapshot(project)
+    run(install)
+    run(install)
+    status = check_context(run, command, home, source)
+    require(status["previous"] == "fixture-A" and snapshot(project) == initial
+            and "CONTEXT_RELEASE_A" not in run([entry, "--help"]), "failed to switch to candidate")
+    tools = home / ".local/share/setup-aiwb-tools"
+    installed = snapshot(tools)
+    decl = declaration(project)
+    first = decl.read_text()
+    render = [entry, "--repo", project]
+    run([*render, "--apply"])
+    configs = [project / name for name in (".codex/config.toml", ".trae/traecli.toml")]
+    original = [path.read_bytes() for path in configs]
+    backups = project / ".ai-workbench/project-context/backups"
+    before = set(backups.iterdir())
+    decl.write_text(first.replace("FIXTURE_ONE", "FIXTURE_TWO"))
+    run([*render, "--apply"])
+    backup, = set(backups.iterdir()) - before
+    changed = snapshot(project)
+    rollback = ["--version", status["previous"]]
+    run([*command, "context", "rollback", *rollback])
+    run([*command, "context", "check", *rollback])
+    require("CONTEXT_RELEASE_A" in run([entry, "--help"]) and snapshot(project) == changed,
+            "tool rollback failed or modified project")
+    run(install)
+    check_context(run, command, home, source)
+    require(snapshot(project) == changed and snapshot(tools) == installed and entry.read_bytes() == launcher,
+            "reactivation changed project or tool state")
+
+    restore = [*render, "--restore", backup.name]
+    run([*restore, "--dry-run"])
+    require(snapshot(project) == changed, "restore preview modified project")
+    run(restore)
+    require([path.read_bytes() for path in configs] == original and "FIXTURE_TWO" in decl.read_text(),
+            "restore changed declaration or did not restore managed files")
+    run([*render, "--check"], 1)
+    decl.write_text(first)
+    run([*render, "--check"])
+    check_context(run, command, home, source)
+    require(snapshot(tools) == installed and entry.read_bytes() == launcher and snapshot(receipts) == records
+            and not any((home / d).exists() for d in (".codex", ".trae")), "restore changed tools, Skills or trust")
+    run([*old, "check", *selection])
+    run([*old, "remove", *selection])
+    report(f"PASS {Path(command[0]).name} fixture-A -> {source['version']} -> fixture-A -> "
+           f"{source['version']}, independent project restore, 0.2.0 check/remove")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -248,8 +415,10 @@ def main():
         report(f"tag={args.tag or 'local'} commit={args.revision}")
         out = args.out_dir.resolve()
         require(not out.exists() or not any(out.iterdir()), "use an empty output directory")
-        wheel = build_wheel(stage, args.revision, out)
-        source = inspect_wheel(wheel, number, args.revision)
+        local = args.tag is None
+        wheel = build_wheel(partial(stage, local=local), args.revision, out)
+        source = inspect_wheel(wheel, number, args.revision, local=local)
+        report(f"context source_dirty={source['context']['dirty']}")
         digest = sha(wheel.read_bytes())
         output(version=number, digest=digest)
         smoke(number, source, wheel)

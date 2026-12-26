@@ -69,14 +69,39 @@ def probe_launcher(content):
         raise RuntimeError('stable entry interpreter cannot run Python')
 
 
+def probe_python(python):
+    # Test the resolved runtime, not the interpreter running the installer.
+    script = """import sys
+if sys.version_info < (3, 9):
+    sys.exit(1)
+try:
+    import tomllib as parser
+except ImportError:
+    import tomli as parser
+print(parser.loads("ready = true")["ready"])
+"""
+    result = subprocess.run([python, '-EB', '-c', script], cwd=Path(python).parent, capture_output=True)
+    if result.returncode or result.stdout != b'True\n':
+        raise RuntimeError('Python 3.9+ with TOML parser required; use Python 3.11+ or install tomli')
+
+
 def prepare_release(root, python, registered):
     # Interrupted preparation can leave an unpublished directory. Reuse it
     # only if it is complete and matches the immutable requested source.
     files = {name: digest((HERE / name).read_bytes()) for name in FILES}
+    provenance = None
+    wheel = HERE / 'wheel-source.json'
+    if wheel.exists():
+        source = json.loads(wheel.read_bytes())
+        if source['version'] != root.name or source['context']['files'] != files:
+            raise RuntimeError('wheel version or context payload mismatch')
+        provenance = dict(source_commit=source['revision'], source_dirty=source['context']['dirty'])
+    probe_python(python)
     if registered is not None or root.exists():
         manifest = registered if registered is not None else json.loads(read_manifest(root))
         verify_payload(root, manifest)
-        if manifest['files'] != files:
+        if manifest['files'] != files or (provenance and any(
+                manifest.get(key) != value for key, value in provenance.items())):
             raise RuntimeError('immutable version collision; choose new version')
         if registered is None and manifest['python'] != python:
             raise RuntimeError('unregistered release interpreter differs; choose new version')
@@ -89,17 +114,17 @@ def prepare_release(root, python, registered):
             shutil.copy2(HERE / name, stage / name)
         manifest = {'version': root.name, 'files': files, 'python': python,
                     'source_commit': None, 'source_dirty': None}
-        revision = context_io.git_checkout(HERE, 'rev-parse', 'HEAD', capture_output=True, text=True)
-        if revision.returncode == 0:
-            manifest['source_commit'] = revision.stdout.strip()
-            status = context_io.git_checkout(HERE, 'status', '--porcelain', capture_output=True,
-                                             text=True, check=True)
-            manifest['source_dirty'] = bool(status.stdout.strip())
+        if provenance:
+            manifest.update(provenance)
+        else:
+            revision = context_io.git_checkout(HERE, 'rev-parse', 'HEAD', capture_output=True, text=True)
+            if revision.returncode == 0:
+                manifest['source_commit'] = revision.stdout.strip()
+                status = context_io.git_checkout(HERE, 'status', '--porcelain', capture_output=True,
+                                                 text=True, check=True)
+                manifest['source_dirty'] = bool(status.stdout.strip())
         (stage / 'release.json').write_bytes(encode_ledger(manifest))
         verify_payload(stage, manifest, version=root.name)
-        command = [python, '-EB', '-c']
-        if subprocess.run([*command, 'import tomllib'], capture_output=True).returncode:
-            subprocess.run([*command, 'import tomli'], check=True)
         probe_release(stage, manifest)
         stage.rename(root)
         return manifest
@@ -119,12 +144,14 @@ def check_installation(base, entry, version):
         raise RuntimeError('stable entry is missing')
     ledger = read_installation(base, entry)
     root, manifest, sha = verify_activation(base, ledger)
+    probe_python(manifest['python'])
     verify_entry(entry)
     if version is not None and root.name != version:
         raise RuntimeError('active release is %s; requested %s' % (root.name, version))
     modes = sorted(mode for mode, name in STARTUP_MODES.items() if name in manifest['files'])
     return {'version': root.name, 'root': str(root), 'entry': str(entry), 'verified': True,
-            'previous': ledger.get('previous'), 'release_sha256': sha,
+            'source_commit': manifest.get('source_commit'), 'source_dirty': manifest.get('source_dirty'),
+            'python': manifest['python'], 'previous': ledger.get('previous'), 'release_sha256': sha,
             'startup_modes': modes if ledger.get('launcher') == LAUNCHER_FORMAT else []}
 
 
@@ -159,8 +186,12 @@ def activate(base, state, entry, version, python, install):
         manifest = prepare_release(root, python, manifest)
         ledger['versions'][version] = manifest
     elif manifest is None:
-        raise RuntimeError('release not registered in installation ledger')
+        raise RuntimeError('cannot roll back: release not registered in installation ledger')
+    elif version == ledger.get('active') and not ledger.get('previous'):
+        raise RuntimeError('cannot roll back: no previous release')
     verify_payload(root, manifest)
+    if not install or manifest['python'] != python:
+        probe_python(manifest['python'])
     probe_release(root, manifest)
 
     launcher = None if stable else active_launch_text(base, manifest['python'])

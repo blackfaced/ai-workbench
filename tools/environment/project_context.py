@@ -984,37 +984,33 @@ def _main(argv):
     if not plan["changes"] and not trust_changes and not trust_cleanups:
         return 0
     ctx = Ctx(repo, force=args.force)
-    exit_code = 0
-    for cid, summary, spec in plan["changes"]:
-        spec["cid_key"] = cid
-        try:
+    written = []
+    try:
+        for cid, summary, spec in plan["changes"]:
+            spec["cid_key"] = cid
             execute_change(ctx, spec)
-            for next_cid, _summary, next_spec in plan["changes"]:
+            written.append(cid)
+            for _, _, next_spec in plan["changes"]:
                 if next_spec["abs"] == spec["abs"]:
                     next_spec["observed_hash"] = ctx.last_write_digest
             print("  ✓ %s applied" % cid)
-        except RuntimeError as exc:
-            print("  ✗ %s 中止：%s" % (cid, exc))
-            save_state(repo, ctx.state)
-            return 1
-    for cid, spec in trust_changes:
-        spec["cid_key"] = cid
-        try:
+        for cid, spec in trust_changes:
+            spec["cid_key"] = cid
             execute_trust(ctx, spec)
+            written.append(cid)
             print("  ✓ %s trust ensured" % cid)
-        except RuntimeError as exc:
-            print("  ✗ %s trust 中止：%s" % (cid, exc))
-            save_state(repo, ctx.state)
-            return 1
-    for cid, spec in trust_cleanups:
-        spec["cid_key"] = cid
-        try:
+        for cid, spec in trust_cleanups:
+            spec["cid_key"] = cid
             execute_trust_cleanup(ctx, spec)
+            written.append(cid)
             print("  ✓ %s alias cleaned" % cid)
-        except RuntimeError as exc:
-            print("  ✗ %s cleanup 中止：%s" % (cid, exc))
-            save_state(repo, ctx.state)
-            return 1
+    except (RuntimeError, OSError) as exc:
+        print("  ✗ %s 中止：%s" % (cid, exc))
+        if ctx.backup.dir:
+            print("已完成 %s，保留现场并预览恢复 --restore %s --dry-run"
+                  % (written, os.path.basename(ctx.backup.dir)))
+        save_state(repo, ctx.state)
+        return 1
     save_state(repo, ctx.state)
     if ctx.backup.dir:
         print("备份：%s" % ctx.backup.dir)
