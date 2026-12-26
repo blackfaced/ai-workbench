@@ -1,0 +1,67 @@
+"""Validate the pinned distribution graph independently of the project state."""
+import hashlib
+import re
+
+
+# Only this published release can be migrated. A matching directory is not
+# sufficient: the old per-project receipt must also prove file identities.
+LEGACY = {
+    "version": "0.1.0", "name": "test-design", "source": "repo:skills/test-design",
+    "revision": "70719c11d8dce4ed6da4565d1ab2b1da501174b3",
+    "files": {
+        "SKILL.md": "3db198f350ea04d0e1fc3632915fb94a630fb6bfe53c9d3f8a39ae086e0043b5",
+        "agents/openai.yaml": "da68867ffec2c4f3caa70662da28d600dff006bd9c086aceb066c79448a45606",
+        "assets/design-template.md": "856972094edb0ac0998c6ad8f8ac95152391dbf98e91e639fef9bc6ce8060888",
+    },
+}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def closure(packages, names):
+    selected = set()
+
+    def include(name, path):
+        require(name in packages, f"unknown Skill: {name}")
+        require(name not in path, f"install_with cycle: {path + [name]}")
+        if name not in selected:
+            for child in packages[name]["install_with"]:
+                include(child, path + [name])
+            selected.add(name)
+
+    for name in sorted(names):
+        include(name, [])
+    return selected
+
+
+def validate(manifest, number, read):
+    packages, pins = manifest["packages"], manifest["references"]
+    require(manifest["version"] == number and re.fullmatch("[0-9a-f]{40}", manifest["revision"])
+            and packages and not packages.keys() & pins.keys(), "invalid distribution manifest")
+    for name in [*packages, *pins]:
+        require(re.fullmatch("[a-z0-9]+(-[a-z0-9]+)*", name), "invalid package name")
+    closure(packages, packages)
+    for name, package in packages.items():
+        files = package["files"]
+        require(package["name"] == name and package["source"] == "repo:skills/" + name
+                and package["version"] == number and package["revision"] == manifest["revision"]
+                and set(package["depends_on"]) <= pins.keys()
+                and "SKILL.md" in files and files.keys() == package["mapping"].keys(),
+                f"invalid package: {name}")
+        for path, expected in files.items():
+            require(all(part not in ("", ".", "..") for part in path.split("/")),
+                    f"invalid resource path: {path}")
+            require(digest(read(f"skills/{name}/{path}")) == expected,
+                    f"missing or modified distribution resource: {name}/{path}")
+    for name, pin in pins.items():
+        require(re.fullmatch("[0-9a-f]{40}", pin["tree_digest"])
+                and re.fullmatch("[0-9a-f]{40}", pin["revision"]) and pin["license"],
+                f"invalid fixed reference: {name}")
+    return manifest

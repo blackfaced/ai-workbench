@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import release_aiwb_tools as release
 from release_setup_aiwb import published, sha, snapshot
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 NAME = "aiwb-tools"
 SKILL = "test-design"
 WORKFLOW = release.ROOT / ".github/workflows/publish-aiwb-tools.yml"
@@ -37,15 +37,19 @@ class Projects(unittest.TestCase):
         cls.addClassCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
         source = root / "fixture"
-        for name in [*release.MAPPING.values(), "skills/sources.lock.json", "LICENSE",
-                     "tools/environment/profiles/home-mac.json"]:
+        profile = "tools/environment/profiles/home-mac.json"
+        names = [profile, "skills/sources.lock.json", "LICENSE", release.VERIFIER]
+        for component in release.selected_components(json.loads((release.ROOT / profile).read_text()), release.ROOTS):
+            names.append(component["body"])
+            names.extend(component["clients"]["shared"]["files"].values())
+        for name in names:
             (source / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(release.ROOT / name, source / name)
         git(source, "init", "-q")
         git(source, "add", ".")
         git(source, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
         cls.revision = git(source, "rev-parse", "HEAD")
-        (source / release.MAPPING["SKILL.md"]).write_text("dirty resource")
+        (source / "skills/test-design/SKILL.md").write_text("dirty resource")
         with patch.object(release, "package_version", return_value=VERSION):
             release.stage(source, cls.revision, root)
         source.rename(root / "hidden")
@@ -71,14 +75,16 @@ class Projects(unittest.TestCase):
                                       "GIT_CONFIG_NOSYSTEM": "1"}, clear=True)
         env.start()
         self.addCleanup(env.stop)
-        self.package = self.root / self.cli.PACKAGE
-        self.alias = self.root / self.cli.ALIAS
-        self.receipt = self.cli.Installation(self.root, self.cli.resources()).receipt
+        self.catalog = self.cli.resources()
+        self.unit = self.cli.Installation(self.root, self.catalog["packages"][SKILL])
+        self.package = self.unit.package
+        self.alias = self.unit.alias
+        self.receipt = self.unit.receipt
 
-    def invoke(self, verb, *args, rc=0):
+    def invoke(self, verb, *args, rc=0, name=SKILL):
         buf = io.StringIO()
         with redirect_stdout(buf), redirect_stderr(buf):
-            code = self.cli.main(["skills", verb, "--only", SKILL, "--project", str(self.root), *args])
+            code = self.cli.main(["skills", verb, "--only", name, "--project", str(self.root), *args])
         self.assertEqual(code, rc, buf.getvalue())
         return buf.getvalue()
 
@@ -95,7 +101,7 @@ class Projects(unittest.TestCase):
         self.assertEqual(initial, snapshot(self.base))
         before = snapshot(self.root)
         self.invoke("apply")
-        for path, src in release.MAPPING.items():
+        for path, src in self.catalog["packages"][SKILL]["mapping"].items():
             self.assertEqual((self.alias / path).read_bytes(), (release.ROOT / src).read_bytes())
         installed = snapshot(self.base)
         stamp = self.receipt.stat().st_mtime_ns
@@ -119,7 +125,7 @@ class Projects(unittest.TestCase):
             self.cli.main(["skills", "apply"])
 
     def test_unmanaged_even_if_identical_and_tracked_missing(self):
-        shutil.copytree(self.cli.HERE / "skill", self.package)
+        shutil.copytree(self.cli.HERE / "skills" / SKILL, self.package)
         self.blocked("plan", "apply", "remove")
         git(self.root, "add", "-f", ".agents")
         shutil.rmtree(self.package)
@@ -129,7 +135,7 @@ class Projects(unittest.TestCase):
         (self.root / ".claude").symlink_to(self.home)
         self.blocked("apply")
         (self.root / ".claude").unlink()
-        (self.home / self.cli.PACKAGE).mkdir(parents=True)
+        (self.home / self.cli.SLOT / SKILL).mkdir(parents=True)
         self.blocked("apply", "plan")
 
     def test_drift_and_broken_alias(self):
@@ -139,7 +145,7 @@ class Projects(unittest.TestCase):
         self.blocked("check", "apply", "remove")
         body.unlink()
         self.blocked("check", "remove")
-        body.write_bytes((self.cli.HERE / "skill/SKILL.md").read_bytes())
+        body.write_bytes((self.cli.HERE / "skills/test-design/SKILL.md").read_bytes())
         self.alias.unlink()
         self.alias.symlink_to("dangling")
         self.blocked("apply", "remove", "check")
@@ -150,7 +156,7 @@ class Projects(unittest.TestCase):
         other.write_text("preserve")
         self.invoke("apply")
         original = self.alias.rename(self.root / "saved")
-        self.alias.symlink_to(self.cli.LINK)
+        self.alias.symlink_to(self.unit.link)
         self.blocked("apply", "check", "remove")
         self.alias.unlink()
         original.rename(self.alias)
@@ -187,11 +193,206 @@ class Projects(unittest.TestCase):
         self.assertEqual(before, snapshot(self.root))
 
     def test_tampered_distribution(self):
-        file = self.cli.HERE / "skill/SKILL.md"
+        file = self.cli.HERE / "skills/test-design/SKILL.md"
         saved = file.read_bytes()
         self.addCleanup(file.write_bytes, saved)
         file.write_bytes(b"changed")
         self.blocked("apply", "plan")
+
+    def reference(self):
+        entry = self.root / self.cli.SLOT / "writing-for-agents"
+        entry.mkdir(parents=True)
+        body = entry / "SKILL.md"
+        body.write_text("pinned upstream")
+        self.catalog["references"][entry.name]["tree_digest"] = self.cli._tree.tree_id(entry).hex()
+        override = patch.object(self.cli, "resources", return_value=self.catalog)
+        override.start()
+        self.addCleanup(override.stop)
+        return body
+
+    def legacy(self):
+        # An actual byte change is required even if both releases ship
+        # identical Skill text. Release smoke separately uses the PyPI CLI.
+        package = self.catalog["packages"][SKILL]
+        contents = {name: (self.cli.HERE / "skills" / SKILL / name).read_bytes() + b"\nold\n"
+                    for name in package["files"]}
+        old = dict(release.LEGACY, files={p: sha(b) for p, b in contents.items()})
+        override = patch.object(self.cli, "LEGACY", old)
+        override.start()
+        self.addCleanup(override.stop)
+        unit = self.cli.Installation(self.root, old)
+        self.assertIsNone(unit.inspect())
+        unit.apply(None, {}, contents)
+        return unit
+
+    def test_graph(self):
+        packages = self.catalog["packages"]
+        self.assertEqual(self.cli.closure(packages, [SKILL]), {SKILL})
+        self.assertEqual(self.cli.closure(packages, ["deliver-spec"]),
+                         {"deliver-spec", "writing-docs", "self-test-report", SKILL})
+        self.assertEqual(set(self.catalog["references"]), {"writing-for-agents"})
+        self.invoke("apply", "--only", "unknown", rc=1)
+        for child in ("unknown", "deliver-spec"):
+            packages[SKILL]["install_with"] = [child]
+            with self.assertRaises(ValueError):
+                self.cli.closure(packages, ["deliver-spec"])
+        self.assertFalse(self.package.exists())
+
+    def test_reference_failure_before_any_write(self):
+        before = snapshot(self.base)
+        self.assertIn("reference-only", self.invoke("apply", "--only", "deliver-spec", rc=1))
+        self.assertEqual(before, snapshot(self.base))
+        ref = self.reference()
+        ref.write_text("changed")
+        before = snapshot(self.base)
+        self.invoke("apply", "--only", "deliver-spec", rc=1)
+        self.assertEqual(before, snapshot(self.base))
+        self.invoke("apply")
+        self.invoke("check")
+
+    def test_batch_selection_and_removal(self):
+        self.reference()
+        before = snapshot(self.base)
+        extra = ("--only", "deliver-spec")
+        self.assertIn("install-with", self.invoke("plan", *extra))
+        self.assertEqual(before, snapshot(self.base))
+        self.invoke("apply", *extra, *extra)
+        installed = snapshot(self.base)
+        self.assertIn("unchanged", self.invoke("apply", "--only", SKILL, name="deliver-spec"))
+        self.assertIn("required by", self.invoke("remove", rc=1))
+        self.invoke("remove", "--dry-run", name="deliver-spec")
+        self.assertEqual(installed, snapshot(self.base))
+        self.invoke("remove", name="deliver-spec")
+        self.invoke("check")
+        self.invoke("remove")
+        self.assertEqual((self.root / "AGENTS.md").read_text(), "keep")
+        self.assertEqual({p.name for p in self.package.parent.iterdir()}, {"writing-for-agents"})
+        self.assertFalse(self.alias.parent.exists())
+
+    def test_explicit_selection_survives_companion_removal(self):
+        self.reference()
+        initial = snapshot(self.root)
+        self.invoke("apply", name="deliver-spec")
+        self.invoke("remove", name="deliver-spec")
+        self.assertEqual(initial, snapshot(self.root))
+        self.invoke("apply")
+        self.invoke("apply", name="deliver-spec")
+        self.invoke("remove", name="deliver-spec")
+        self.invoke("check")
+        self.invoke("remove")
+        self.assertEqual(initial, snapshot(self.root))
+
+    def test_batch_conflict_and_retry(self):
+        ref = self.reference()
+        other = self.root / self.cli.CLAUDE / "writing-docs"
+        other.parent.mkdir(parents=True)
+        other.write_text("owned elsewhere")
+        before = snapshot(self.base)
+        self.invoke("apply", name="deliver-spec", rc=1)
+        self.assertEqual(before, snapshot(self.base))
+        other.unlink()
+        original = os.link
+
+        def interrupt(src, dst, **kw):
+            if Path(dst).name == SKILL:
+                raise OSError("power loss")
+            return original(src, dst, **kw)
+
+        with patch.object(os, "link", interrupt):
+            self.assertIn("power loss", self.invoke("apply", name="deliver-spec", rc=1))
+        self.invoke("check", name="deliver-spec", rc=1)
+        self.invoke("apply", rc=1)
+        self.invoke("apply", name="deliver-spec")
+        self.invoke("check", name="deliver-spec")
+        self.assertEqual(ref.read_text(), "pinned upstream")
+
+    def test_legacy_transition_and_recovery(self):
+        old = self.legacy()
+        before = snapshot(self.root)
+        all_files = snapshot(self.base)
+        self.invoke("update", "--dry-run")
+        self.invoke("apply", rc=1)
+        self.assertEqual(all_files, snapshot(self.base))
+        for verb in ("update", "rollback"):
+            with patch.object(os, "link", side_effect=OSError("interrupted transition")):
+                self.assertIn("interrupted transition", self.invoke(verb, rc=1))
+            self.invoke("check", rc=1)
+            self.invoke(verb)
+            if verb == "update":
+                self.assertNotEqual(before, snapshot(self.root))
+                self.invoke("check")
+                self.assertIn("unchanged", self.invoke("update"))
+                upgraded = snapshot(self.base)
+                self.invoke("rollback", "--dry-run")
+                self.assertEqual(upgraded, snapshot(self.base))
+        self.assertEqual(before, snapshot(self.root))
+        self.assertEqual(old.inspect()["phase"], "active")
+        self.invoke("update")
+        self.invoke("rollback")
+        old.remove(old.inspect())
+        self.assertFalse(self.package.exists())
+
+    def test_backup_failure_drift_and_damage(self):
+        self.legacy()
+        with patch.object(self.cli.io, "atomic_write", side_effect=OSError("disk full")):
+            self.blocked("update")
+        self.invoke("update")
+        file = self.package / "SKILL.md"
+        saved = file.read_bytes()
+        file.write_text("personal edits")
+        self.blocked("rollback")
+        file.write_bytes(saved)
+        backup, = (self.receipt.parent / "backups").glob("*.json")
+        backup.write_text("damaged")
+        self.blocked("rollback")
+
+    def test_new_dependents_block_rollback(self):
+        self.reference()
+        self.legacy()
+        self.invoke("update")
+        self.invoke("apply", name="deliver-spec")
+        self.blocked("rollback")
+        self.invoke("remove", name="deliver-spec")
+        self.invoke("rollback")
+
+    def test_unrelated_roots_and_shared_directories(self):
+        self.reference()
+        initial = snapshot(self.root)
+        self.invoke("apply", name="writing-docs")
+        self.legacy()
+        self.invoke("update")
+        self.invoke("rollback")
+        self.invoke("check", name="writing-docs")
+        self.invoke("update")
+        self.invoke("remove", name="writing-docs")
+        self.invoke("remove")
+        self.assertEqual(initial, snapshot(self.root))
+
+    def test_independent_install_order(self):
+        self.reference()
+        initial = snapshot(self.root)
+        self.invoke("apply")
+        self.invoke("apply", name="writing-docs")
+        self.invoke("remove")
+        self.invoke("remove", name="writing-docs")
+        self.assertEqual(initial, snapshot(self.root))
+
+    def test_group_migration(self):
+        self.reference()
+        old = self.legacy()
+        before = snapshot(self.root)
+        self.invoke("update", "--only", "deliver-spec")
+        backup, = (self.receipt.parent / "backups").glob("*.json")
+        saved = json.loads(backup.read_bytes())
+        self.assertEqual(saved["receipt"]["installation"]["source"]["version"], "0.1.0")
+        self.assertEqual(saved["release"]["version"], VERSION)
+        self.assertEqual(saved["restore"], [NAME, "skills", "rollback", "--project", str(self.root),
+                                            "--only", "deliver-spec", "--only", SKILL])
+        self.invoke("check", name="deliver-spec")
+        self.blocked("rollback")
+        self.invoke("rollback", "--only", "deliver-spec")
+        self.assertEqual(old.inspect()["phase"], "active")
+        self.assertEqual(before, snapshot(self.root))
 
 
 class Release(unittest.TestCase):
@@ -201,7 +402,7 @@ class Release(unittest.TestCase):
         tag = NAME + "-v" + VERSION
         for spec, prefix in [(workflow, NAME), (old, "setup-aiwb")]:
             pattern = spec.split("tags: ['")[1].split("']")[0]
-            for ref in ("main", "v0.1.0", "setup-aiwb-v0.2.1", tag):
+            for ref in ("main", "v0.2.0", "setup-aiwb-v0.2.1", tag):
                 self.assertEqual(fnmatch.fnmatchcase(ref, pattern), ref.startswith(prefix + "-v"))
         self.assertEqual(workflow.count("id-token: write"), 1)
         publish = workflow.split("\n  publish:\n")[1].split("\n  verify:\n")[0]
@@ -210,7 +411,7 @@ class Release(unittest.TestCase):
                      "environment: pypi-aiwb-tools", "id-token: write"):
             self.assertIn(rule, publish)
         self.assertNotIn("actions/checkout", publish)
-        for wrong in ("setup-aiwb-v0.1.0", "aiwb-tools-v0.1.1", "aiwb-tools-v0.1.0-rc1"):
+        for wrong in ("setup-aiwb-v0.1.0", "aiwb-tools-v0.1.1", "aiwb-tools-v0.2.0-rc1"):
             with self.assertRaises(ValueError):
                 release.check_ref(wrong, "a" * 40, VERSION, prefix=NAME + "-v")
 
@@ -224,7 +425,7 @@ class Release(unittest.TestCase):
             wheel.write_bytes(b"tested")
             env = dict(os.environ, VERSION=VERSION, DIGEST=sha(b"tested"),
                        GITHUB_STEP_SUMMARY=str(Path(tmp) / "summary"))
-            for tag, rc in [("setup-aiwb-v0.1.0", 1), ("aiwb-tools-v0.1.0", 0), ("aiwb-tools-v0.1.0", 1)]:
+            for tag, rc in [("setup-aiwb-v0.1.0", 1), ("aiwb-tools-v0.2.0", 0), ("aiwb-tools-v0.2.0", 1)]:
                 result = subprocess.run(["bash", "-e", "-c", script], env=dict(env, GITHUB_REF_NAME=tag), cwd=tmp)
                 self.assertEqual(result.returncode, rc)
                 if not rc:
@@ -232,7 +433,7 @@ class Release(unittest.TestCase):
 
     @patch("release_setup_aiwb.download")
     def test_gate_uses_only_own_project(self, download):
-        url = "https://pypi.org/pypi/aiwb-tools/0.1.0/json"
+        url = "https://pypi.org/pypi/aiwb-tools/0.2.0/json"
         download.side_effect = HTTPError(url, 404, "missing", None, None)
         digest = sha(b"wheel")
         self.assertIsNone(published(VERSION, digest, name=NAME))
