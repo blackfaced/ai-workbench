@@ -1,19 +1,30 @@
 # aiwb-tools 0.2.0 项目级 Skill
 
-在 macOS 或 Linux 上准备 Git、uv 和 Python 3.9 及以上版本。无需克隆 AIWB、加载个人 Profile 或安装 `setup-aiwb`。0.2.0 仍是本地候选，请先核对维护者提供的 wheel 和 SHA-256。建议在临时 Git 项目中试用，正式构建的来源提交可能不同。
+在 macOS 或 Linux 上准备 Git、uv 和 Python 3.9 及以上版本，即可从 [PyPI](https://pypi.org/project/aiwb-tools/0.2.0/) 使用 `aiwb-tools`。无需克隆 AIWB、加载个人 Profile 或安装 `setup-aiwb`。
 
 ## 选择运行方式
 
+用 `uvx` **临时运行**，在任意目录查看版本和可用的 Skill。
+
 ```sh
-wheel=/absolute/path/aiwb_tools-0.2.0-py3-none-any.whl
-uvx --from "$wheel" aiwb-tools --version
-uvx --from "$wheel" aiwb-tools skills list
-uvx --from "$wheel" aiwb-tools skills plan --only test-design
+uvx aiwb-tools@0.2.0 --version
+uvx aiwb-tools@0.2.0 skills list
 ```
 
-也可以用 `uv tool install "$wheel"` 持久安装，将 uv 的工具目录加入 PATH。以下命令使用持久入口。临时运行时把开头的 `aiwb-tools` 换成 `uvx --from "$wheel" aiwb-tools`。安装、替换或卸载 CLI 都不改动项目。
+如需**持久安装**，确保 uv 的工具目录在 `PATH` 中，再安装固定版本。
 
-`list` 和 `--version` 在任意目录可用。其余命令在目标 Git 工作树根目录运行，也可在命令末尾加 `--project <项目根目录>`。每个工作树独立登记，不接受子目录或用户主目录。
+```sh
+uv tool install aiwb-tools==0.2.0
+aiwb-tools --version
+```
+
+安装、替换或卸载 CLI 都不改动项目。下文使用持久入口。临时运行时，将命令开头的 `aiwb-tools` 换成 `uvx aiwb-tools@0.2.0`。在目标 Git 工作树根目录运行以下命令可预览安装计划。
+
+```sh
+uvx aiwb-tools@0.2.0 skills plan --only test-design
+```
+
+从其他目录运行时，可在命令末尾加 `--project <项目根目录>`。每个工作树独立登记，不接受子目录或用户主目录。
 
 ## 安装和撤销
 
@@ -92,17 +103,21 @@ uvx aiwb-tools@0.1.0 skills check --only test-design
 - 分别新开 Codex 和 Claude Code 会话检查发现列表，再用 `$test-design`、`/test-design` 或对应的 `deliver-spec` 入口明确要求只读预览。撤销或回滚后新开会话复查。CLI 不启动客户端，也不修改信任设置。
 - 本机 `~/.local/share/aiwb-tools/projects/<项目绝对路径摘要>/` 下保存各包登记、`selection.json` 和 `backups/<SHA-256>.json`。保留这些记录，不将受管目标加入 Git。移动工作树前先在原位置撤销。文件相同也不能替代原有归属记录。
 - 遇到 `BLOCKED` 先保留现场。检查同名全局或项目入口、Git 跟踪状态、用户改动、链接和登记文件。若备份损坏，按报错路径从可信副本恢复相同摘要的备份后重试。无法证明归属时请原管理方处理，避免手改登记或强制覆盖。
-- `plan` 和 `--dry-run` 不写项目、登记或备份。变更中断后，按错误提示用相同 wheel、原动作和原选择重试，例如 `aiwb-tools skills update --only test-design`。中断期间检查不会通过。若中断发生在 0.1.0 的操作中，先用原版完成该操作。
+- `plan` 和 `--dry-run` 不写项目、登记或备份。变更中断后，按错误提示用原版本、原动作和原选择重试，例如 `uvx aiwb-tools@0.2.0 skills update --only test-design`。中断期间检查不会通过。若中断发生在 0.1.0 的操作中，先用原版完成该操作。
 
 ## 维护者本地演练
 
-从 AIWB 根目录运行，使用 Python 3.11、uv 0.8.4 及已获取的 `origin/main`。本地候选使用当前工作树的 CLI 和构建代码，从指定主线提交读取 Skill 和许可。记录工作树状态、资源提交及本次输出的 SHA-256。合并后重新构建会写入新的来源提交。
+从 AIWB 根目录运行，使用 Python 3.11、uv 0.8.4 及已获取的 `origin/main`。本地候选使用当前工作树的 CLI 和构建代码，从指定主线提交读取 Skill 和许可。要复现正式 0.2.0，请在 `aiwb-tools-v0.2.0` 对应的干净工作树中运行。其他提交会写入不同的来源信息，导致同版本摘要冲突。
+
+记录工作树状态、资源提交和 wheel 的 SHA-256。构建完成后，可在临时 Git 项目中用 `uvx --from "$wheel" aiwb-tools skills plan --only test-design` 预览，或在隔离环境中用 `uv tool install "$wheel"` 持久安装。演练中断时请用同一个 wheel 重试。
 
 ```sh
 out="$(mktemp -d)"
 python3.11 -B tools/environment/release_aiwb_tools.py candidate --revision "$(git rev-parse HEAD)" --out-dir "$out"
 python3 tools/environment/tests/regression.py
 wheel="$out/aiwb_tools-0.2.0-py3-none-any.whl"
+uvx --from "$wheel" aiwb-tools --version
+uvx --from "$wheel" aiwb-tools skills list
 digest="$(shasum -a 256 "$wheel" | cut -d ' ' -f 1)"
 python3.11 -B tools/environment/release_aiwb_tools.py gate --version 0.2.0 --sha256 "$digest"
 ```

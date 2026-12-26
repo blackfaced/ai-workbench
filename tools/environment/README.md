@@ -7,7 +7,7 @@
 
 ## Skill installation scope
 
-在目标 Git 项目中用 [aiwb-tools 0.2.0 本地 wheel](aiwb-tools.md) 预览、安装、检查和撤销多个 Skill，或从 0.1.0 升级并回滚。无需克隆 AIWB。该 CLI 与用户级 `setup-aiwb` 分开发行。
+无需克隆 AIWB。运行 `uvx aiwb-tools@0.2.0 skills list` 查看可用的 Skill，或用 `uv tool install aiwb-tools==0.2.0` 从 PyPI 持久安装 CLI。[aiwb-tools 使用指南](aiwb-tools.md)介绍多 Skill 预览、安装、检查、撤销，以及从 0.1.0 升级和回滚。该 CLI 与用户级 `setup-aiwb` 分开发行。
 
 Before asking for credentials or identifiers, use the opt-in
 [managed configuration preflight](managed-preflight.md) in the actual task environment.
