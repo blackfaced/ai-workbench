@@ -7,7 +7,7 @@
 
 ## Skill installation scope
 
-在目标 Git 项目中试用 [aiwb-tools 0.1.0 本地 wheel](aiwb-tools.md)，可以预览、安装、检查和撤销项目级 `test-design`，无需 AIWB 源码仓库。该 CLI 与用户级 `setup-aiwb` 分开发行。
+在目标 Git 项目中用 [aiwb-tools 0.2.0 本地 wheel](aiwb-tools.md) 预览、安装、检查和撤销多个 Skill，或从 0.1.0 升级并回滚。无需克隆 AIWB。该 CLI 与用户级 `setup-aiwb` 分开发行。
 
 Before asking for credentials or identifiers, use the opt-in
 [managed configuration preflight](managed-preflight.md) in the actual task environment.

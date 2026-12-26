@@ -4,7 +4,7 @@ from email.parser import BytesParser
 import json
 import os
 from pathlib import Path
-import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -12,33 +12,54 @@ import tempfile
 from zipfile import ZipFile
 
 from build_setup_aiwb import build_wheel, finalize_wheel
-from env import parse_frontmatter_text, render_skill
-from project_skill_packages import PinnedSource, active_package, validate_references
+from env import parse_frontmatter_text, render_skill, selected_components
+from aiwb_catalog import LEGACY, validate
+from setup_aiwb.cli import fetch_baseline
+from project_skill_packages import PinnedSource, active_package, dependency_pin, validate_references
 from release_setup_aiwb import (HERE, ROOT, check_ref, filename, output, published, report,
                                 require, sha, snapshot)
 
 NAME = "aiwb-tools"
 MODULE = "aiwb_tools"
 SKILL = "test-design"
-MAPPING = {"SKILL.md": "skills/test-design/SKILL.md",
-           "agents/openai.yaml": "skills/test-design/clients/openai.yaml",
-           "assets/design-template.md": "skills/test-design/assets/design-template.md"}
+PREVIOUS_SHA = "9b7f7e23157f0fac66f73b083b668d4f5976a309148ad3adba07e9090ab561d2"
+ROOTS = [SKILL, "deliver-spec"]
+VERIFIER = "skills/setup-aiwb/scripts/verify_matt_baseline.py"
+CODE = {"__init__.py": "aiwb_tools/cli.py", "_io.py": "context_io.py", "catalog.py": "aiwb_catalog.py"}
 
 
 def pinned_files(root, revision):
     source = PinnedSource(root, revision)
-    # Read the existing mapping at build time. Ship neither Profiles nor the raw catalog.
     profile = json.loads(source.read("tools/environment/profiles/home-mac.json"))
-    component, = [c for c in profile["components"] if c["id"] == SKILL]
-    record, = [c for c in json.loads(source.read("skills/sources.lock.json"))["skills"]
-               if c["name"] == SKILL]
-    entry, files = active_package(source, component, record, [SKILL], root,
-                                  render_skill, parse_frontmatter_text)
-    require(entry["name"] == SKILL and entry["files"] == MAPPING and not entry.get("frontmatter")
-            and not component.get("install_with") and not component.get("depends_on")
-            and not record.get("depends_on"), "review changed Skill mapping or dependencies")
-    validate_references({SKILL: files})
-    return files
+    records = {item["name"]: item for item in json.loads(source.read("skills/sources.lock.json"))["skills"]}
+    number = package_version()
+    packages, files, pins = {}, {}, {}
+    components = profile["components"]
+    require(len({c["id"] for c in components}) == len(components), "ambiguous component mapping")
+    for component in selected_components(profile, ROOTS):
+        name = component["name"]
+        require(component["type"] == "skill" and component["id"] == name and name not in packages,
+                f"invalid Skill mapping: {name}")
+        record = records.get(name, {})
+        entry, resources = active_package(source, component, record, ROOTS, root,
+                                          render_skill, parse_frontmatter_text)
+        dependencies = sorted(set(component.get("depends_on", [])) | set(record.get("depends_on", [])))
+        for ref in dependencies:
+            pins[ref] = dependency_pin(ref, records)
+        packages[name] = dict(name=name, version=number, source=entry["source"], revision=revision,
+                              files={n: sha(data) for n, data in resources.items()},
+                              mapping=entry["files"], license=entry["license"], depends_on=dependencies,
+                              install_with=component.get("install_with", []))
+        files[name] = resources
+    validate_references(files)
+    manifest = dict(version=number, revision=revision, packages=packages, references=pins)
+    payload = {f"skills/{name}/{path}": data for name, resources in files.items()
+               for path, data in resources.items()}
+    validate(manifest, number, payload.__getitem__)
+    payload["source.json"] = (json.dumps(manifest, sort_keys=True) + "\n").encode()
+    payload["_tree.py"] = source.read(VERIFIER)
+    payload.update({dest: (HERE / src).read_bytes() for dest, src in CODE.items()})
+    return payload
 
 
 def package_version():
@@ -47,19 +68,12 @@ def package_version():
 
 
 def stage(root, revision, dest):
-    files = pinned_files(root, revision)
-    package = dest / "src" / MODULE
-    for path, data in files.items():
-        target = package / "skill" / path
+    for path, data in pinned_files(root, revision).items():
+        target = dest / "src" / MODULE / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
-    manifest = dict(name=SKILL, version=package_version(), source="repo:skills/" + SKILL,
-                    revision=revision, files={name: sha(data) for name, data in files.items()})
-    (package / "source.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
     (dest / "LICENSE").write_bytes(PinnedSource(root, revision).read("LICENSE"))
     shutil.copyfile(HERE / MODULE / "pyproject.toml", dest / "pyproject.toml")
-    shutil.copyfile(HERE / MODULE / "cli.py", package / "__init__.py")
-    shutil.copyfile(HERE / "context_io.py", package / "_io.py")
 
 
 def inspect_wheel(wheel, number, revision=None):
@@ -71,29 +85,52 @@ def inspect_wheel(wheel, number, revision=None):
     with ZipFile(wheel) as z:
         info = f"{MODULE}-{number}.dist-info/"
         expected = {info + name for name in ("METADATA", "WHEEL", "entry_points.txt", "RECORD", "licenses/LICENSE")}
-        expected.update(MODULE + "/" + name for name in ("__init__.py", "_io.py", "source.json"))
-        expected.update(MODULE + "/skill/" + name for name in MAPPING)
-        require(len(set(z.namelist())) == len(z.namelist()) and
-                {f.filename for f in z.infolist() if not f.is_dir()} == expected, "unexpected wheel contents")
         meta = BytesParser().parsebytes(z.read(info + "METADATA"))
         require(meta["Name"] == NAME and meta["Version"] == number and not meta.get_all("Requires-Dist"),
                 "wrong distribution metadata")
         source = json.loads(z.read(MODULE + "/source.json"))
-        files = {name: z.read(MODULE + "/skill/" + name) for name in MAPPING}
-        require(source["version"] == number and source["name"] == SKILL
-                and source["source"] == "repo:skills/" + SKILL and re.fullmatch("[0-9a-f]{40}", source["revision"])
-                and source["files"] == {n: sha(b) for n, b in files.items()}, "wrong resource manifest")
+        if number == LEGACY["version"]:
+            require(sha(wheel.read_bytes()) == PREVIOUS_SHA and source == LEGACY, "unknown legacy wheel")
+            expected.update(MODULE + "/" + n for n in ("__init__.py", "_io.py", "source.json"))
+            expected.update(MODULE + "/skill/" + n for n in source["files"])
+        else:
+            validate(source, number, lambda path: z.read(MODULE + "/" + path))
+            expected.update(MODULE + "/" + n for n in (*CODE, "_tree.py", "source.json"))
+            expected.update(f"{MODULE}/skills/{name}/{n}" for name, pkg in source["packages"].items()
+                            for n in pkg["files"])
+        require(len(set(z.namelist())) == len(z.namelist()) and
+                {f.filename for f in z.infolist() if not f.is_dir()} == expected, "unexpected wheel contents")
         require(z.read(info + "licenses/LICENSE").strip(), "missing license")
         if revision:
-            require(source["revision"] == revision and files == pinned_files(ROOT, revision)
-                    and z.read(info + "licenses/LICENSE") == PinnedSource(ROOT, revision).read("LICENSE")
-                    and z.read(MODULE + "/__init__.py") == (HERE / MODULE / "cli.py").read_bytes()
-                    and z.read(MODULE + "/_io.py") == (HERE / "context_io.py").read_bytes(),
+            require(source["revision"] == revision and all(z.read(MODULE + "/" + n) == data
+                    for n, data in pinned_files(ROOT, revision).items())
+                    and z.read(info + "licenses/LICENSE") == PinnedSource(ROOT, revision).read("LICENSE"),
                     "wheel differs from candidate")
         return source
 
 
 def smoke(number, source, wheel=None):
+    with tempfile.TemporaryDirectory() as temp:
+        fixtures = Path(temp)
+        if number != LEGACY["version"]:
+            previous = fixtures / filename(LEGACY["version"], NAME)
+            payload = published(LEGACY["version"], PREVIOUS_SHA, name=NAME)
+            require(payload is not None, "0.1.0 unavailable on PyPI")
+            previous.write_bytes(payload)
+            inspect_wheel(previous, LEGACY["version"])
+            # Only the release harness prepares the passive dependency. The CLI
+            # never fetches it, nor is the upstream package included in the wheel.
+            name, = source["references"]
+            pin = source["references"][name]
+            require(pin["source"] == "https://github.com/mattpocock/skills", "unexpected reference origin")
+            verifier = runpy.run_path(str(ROOT / VERIFIER))
+            verifier["SOURCE"] = dict(repository=pin["source"], commit=pin["revision"],
+                                      path=pin["source_path"], tree=pin["tree_digest"])
+            fetch_baseline(fixtures / name, verifier)
+        exercise(number, source, fixtures, wheel)
+
+
+def exercise(number, source, fixtures, wheel):
     for persistent in (False, True):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp).resolve()
@@ -140,7 +177,7 @@ def smoke(number, source, wheel=None):
             shared = project / ".agents/skills" / SKILL
             alias = project / ".claude/skills" / SKILL
             require(alias.resolve(strict=True) == shared and not shared.is_symlink(), "invalid activation")
-            for name, digest in source["files"].items():
+            for name, digest in source.get("packages", {SKILL: source})[SKILL]["files"].items():
                 require(sha((shared / name).read_bytes()) == digest, "installed file mismatch")
             require("PASS" in skill("check") and "unchanged" in skill("apply"), "idempotence failed")
             require("PREVIEW" in skill("remove", "--dry-run") and snapshot(project) == installed,
@@ -149,6 +186,47 @@ def smoke(number, source, wheel=None):
             require(snapshot(project) == initial, "remove did not restore project")
             report("PASS " + ("uv tool install" if persistent else "uvx") +
                    " list, plan, apply, check, repeat, remove")
+            if number == LEGACY["version"]:
+                continue
+
+            passive, = source["references"]
+            target = project / ".agents/skills" / passive
+            companion = ["--only", "deliver-spec"]
+            require("reference-only" in skill("apply", *companion, expected=1) and snapshot(project) == initial,
+                    "missing reference did not block entire install")
+            shutil.copytree(fixtures / passive, target)
+            prepared = snapshot(project)
+            skill("plan", *companion)
+            skill("apply", *companion)
+            skill("check", *companion)
+            run([*command, "skills", "remove", *companion, "--dry-run"])
+            run([*command, "skills", "remove", *companion])
+            skill("check")
+            skill("remove")
+            require(snapshot(project) == prepared, "removal changed passive reference or project")
+
+            previous = fixtures / filename(LEGACY["version"], NAME)
+            old = ["uvx", "--from", str(previous), NAME, "skills"]
+            selection = ["--only", SKILL]
+            run([*old, "apply", *selection])
+            for action in ("update", "rollback"):
+                before = snapshot(project)
+                skill(action, "--dry-run")
+                require(snapshot(project) == before, f"{action} preview changed files")
+                skill(action)
+                if action == "update":
+                    skill("check")
+                    if cache.exists():
+                        shutil.rmtree(cache)
+                else:
+                    run([*old, "check", *selection])
+            skill("update")
+            skill("check")
+            skill("rollback")
+            run([*old, "remove", *selection])
+            require(snapshot(project) == prepared, "rollback + old CLI remove did not restore project")
+            report("PASS " + ("uv tool install" if persistent else "uvx") +
+                   " multi-Skill, reference-only, 0.1.0 update, rollback twice, old CLI check/remove")
 
 
 def main():
