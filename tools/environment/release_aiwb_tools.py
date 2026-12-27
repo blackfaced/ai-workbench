@@ -19,13 +19,14 @@ from aiwb_catalog import LEGACY, validate
 from setup_aiwb.cli import fetch_baseline
 from project_skill_packages import PinnedSource, active_package, dependency_pin, validate_references
 from release_setup_aiwb import (HERE, ROOT, check_ref, filename, output, published, report,
-                                require, sha, snapshot)
+                                require, sha, snapshot, version_tuple)
 
 NAME = "aiwb-tools"
 MODULE = "aiwb_tools"
 SKILL = "test-design"
 PREVIOUS_SHA = "9b7f7e23157f0fac66f73b083b668d4f5976a309148ad3adba07e9090ab561d2"
 SKILLS_SHA = "ce2c30090dd68d9d843e8e75e1f5d31374f3c38953e4019215858223847d6a87"
+CONTEXT_SHA = "680dd543fe7499d42c567af929db29d50280fb94c12621ce745a5be10f9165a9"
 ROOTS = [SKILL, "deliver-spec"]
 VERIFIER = "skills/setup-aiwb/scripts/verify_matt_baseline.py"
 CODE = {"__init__.py": "aiwb_tools/cli.py", "_io.py": "context_io.py", "catalog.py": "aiwb_catalog.py"}
@@ -134,15 +135,19 @@ def inspect_wheel(wheel, number, revision=None, *, local=False):
         return source
 
 
+def baseline(fixtures, number, digest):
+    previous = fixtures / filename(number, NAME)
+    payload = published(number, digest, name=NAME)
+    require(payload is not None, f"{number} unavailable on PyPI")
+    previous.write_bytes(payload)
+    return inspect_wheel(previous, number)
+
+
 def smoke(number, source, wheel=None):
     with tempfile.TemporaryDirectory() as temp:
         fixtures = Path(temp)
         if number != LEGACY["version"]:
-            previous = fixtures / filename(LEGACY["version"], NAME)
-            payload = published(LEGACY["version"], PREVIOUS_SHA, name=NAME)
-            require(payload is not None, "0.1.0 unavailable on PyPI")
-            previous.write_bytes(payload)
-            inspect_wheel(previous, LEGACY["version"])
+            baseline(fixtures, LEGACY["version"], PREVIOUS_SHA)
             # Only the release harness prepares the passive dependency. The CLI
             # never fetches it, nor is the upstream package included in the wheel.
             name, = source["references"]
@@ -152,17 +157,16 @@ def smoke(number, source, wheel=None):
             verifier["SOURCE"] = dict(repository=pin["source"], commit=pin["revision"],
                                       path=pin["source_path"], tree=pin["tree_digest"])
             fetch_baseline(fixtures / name, verifier)
+        previous_context = None
         if "context" in source:
-            previous = fixtures / filename("0.2.0", NAME)
-            payload = published("0.2.0", SKILLS_SHA, name=NAME)
-            require(payload is not None, "0.2.0 unavailable on PyPI")
-            previous.write_bytes(payload)
-            inspect_wheel(previous, "0.2.0")
+            baseline(fixtures, "0.2.0", SKILLS_SHA)
+            if version_tuple(number) >= (0, 4, 0):
+                previous_context = baseline(fixtures, "0.3.0", CONTEXT_SHA)
             exercise(number, source, fixtures, wheel, fresh_context=True)
-        exercise(number, source, fixtures, wheel)
+        exercise(number, source, fixtures, wheel, previous_context=previous_context)
 
 
-def exercise(number, source, fixtures, wheel, *, fresh_context=False):
+def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_context=None):
     for persistent in (False, True):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp).resolve()
@@ -178,8 +182,9 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False):
             else:
                 env["UV_DEFAULT_INDEX"] = "https://pypi.org/simple"
 
-            def run(cmd, expected=0):
-                result = subprocess.run(cmd, cwd=project, env=env, text=True, capture_output=True, timeout=120)
+            def run(cmd, expected=0, *, stdin=None):
+                result = subprocess.run(cmd, cwd=project, env=env, text=True, capture_output=True,
+                                        input=stdin, timeout=120)
                 require(result.returncode == expected, f"{cmd[0]} {cmd[-1]} exit {result.returncode}: "
                         + result.stderr[-500:])
                 return result.stdout + result.stderr
@@ -196,9 +201,14 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False):
             else:
                 command = ["uvx", "--from", str(local), NAME] if wheel else ["uvx", f"{NAME}@{number}"]
 
+            require(snapshot(project) == initial, "CLI installation modified project")
             if fresh_context:
                 fresh_install(run, command, project, home, source, local, env)
                 continue
+
+            if previous_context:
+                knowledge_smoke(run, command, project, home, cache)
+                initial = snapshot(project)
 
             def skill(action, *args, expected=0):
                 return run([*command, "skills", action, "--only", SKILL, *args], expected)
@@ -268,7 +278,75 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False):
                    " multi-Skill, reference-only, 0.1.0 update, rollback twice, old CLI check/remove")
 
             if "context" in source:
-                recovery(run, command, project, home, source, fixtures / filename("0.2.0", NAME))
+                recovery(run, command, project, home, source, fixtures, previous_context)
+
+
+def knowledge_smoke(run, command, project, home, cache):
+    """Exercise the wheel alone, before installing any Skill or context entry."""
+    sample = HERE / "tests/knowledge_sample"
+    shared, drafts = home.parent / "private source", home.parent / "drafts"
+    shared.mkdir(mode=0o700)
+    drafts.mkdir(mode=0o700)
+    (shared / ".aiwb").mkdir()
+    shutil.copyfile(sample / "index.json", shared / ".aiwb/project-context.json")
+    shutil.copyfile(sample / "guide.md", shared / "guide.md")
+    for name in ("ADR.md", "catalog.py", "test_catalog.py"):
+        shutil.copyfile(sample / "legacy" / name, project / name)
+    run(["git", "add", "."])
+    run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "seed"])
+    initial, authority = snapshot(project), snapshot(shared)
+
+    def knowledge(action, *args, expected=0, stdin=None):
+        output = run([*command, "knowledge", action, *args], expected, stdin=stdin)
+        return json.loads(next(line for line in output.splitlines() if line.startswith("{")))
+
+    opts = ["--project", "sample", "--owner", "maintainer", "--team", shared]
+    plan = knowledge("plan", *opts)
+    record = Path(plan["record"])
+    require(plan["revision"] == 0 and plan["access"] == ["read"] and not record.exists()
+            and plan["checkout"] == str(project) and snapshot(project) == initial, "unsafe knowledge plan")
+    knowledge("apply", *opts, "--revision", "0")
+    if cache.exists():
+        shutil.rmtree(cache)
+    require(knowledge("resolve")["source_root"] == str(shared), "knowledge depends on CLI cache")
+    item, = knowledge("discover", "--dimension", "SECURITY")["items"]
+    require(item["id"] == "access" and item["source"] == "guide.md" and "content" not in item,
+            "incorrect knowledge index")
+    target = ["--source", item["source"], "--id", item["id"], "--revision", item["revision"]]
+    read = knowledge("read", *target)
+    require(read["complete"] and read["content"]["Exceptions"] and not read["reusable"], "incomplete read")
+    check = [*target, "--entrypoint", "request", "--environment", "test"]
+    require(knowledge("check", *check)["applicability"] == "unverified", "missing evidence accepted")
+    check += ["--evidence", '{"entry":"request"}']
+    require(knowledge("check", *check)["reusable"], "matching evidence rejected")
+    disabled = knowledge("disable")
+    require(knowledge("resolve")["status"] == "not_configured", "disable ignored")
+    knowledge("restore", "--revision", str(disabled["revision"]))
+    require(knowledge("check", *check)["reusable"], "binding not restored")
+
+    note = json.dumps(dict(finding="fixture", conclusion="verify access", evidence="catalog.py:1"))
+    capture = ["capture", "--entrypoint", "request", "--event", "sample"]
+    denied = knowledge(*capture, stdin=note, expected=1)
+    require(denied["status"] == "denied" and not denied["written"] and not snapshot(drafts),
+            "read-only binding allowed capture")
+    opts += ["--drafts", drafts]
+    plan = knowledge("plan", *opts)
+    knowledge("apply", *opts, "--revision", str(plan["revision"]))
+    require(knowledge(*capture, stdin=note)["written"]
+            and knowledge(*capture, stdin=note)["status"] == "unchanged", "draft replay failed")
+    knowledge("feedback", *target, "--entrypoint", "request", stdin=note)
+    result = knowledge("check", *check)
+    require(result["applicability"] == "conflict" and not result["reusable"], "counterexample ignored")
+    saved = snapshot(drafts)
+    disabled = knowledge("disable")
+    require(not knowledge(*capture, stdin=note, expected=1)["written"] and snapshot(drafts) == saved,
+            "draft changed after disable")
+    knowledge("restore", "--revision", str(disabled["revision"]))
+    require(knowledge("resolve")["drafts"] == str(drafts) and snapshot(drafts) == saved,
+            "restoring the binding changed drafts or lost access")
+    require(snapshot(project) == initial and snapshot(shared) == authority
+            and not (home / ".local/bin/setup-aiwb-context").exists(), "knowledge modified unrelated state")
+    report(f"PASS {Path(command[0]).name} knowledge binding, read/check, private drafts, disable/restore")
 
 
 def check_context(run, command, home, source):
@@ -329,13 +407,14 @@ def fresh_install(run, command, project, home, source, local, env):
     report(f"PASS {Path(command[0]).name} standalone preview/apply/check after CLI, cache and wheel removal")
 
 
-def recovery(run, command, project, home, source, previous):
-    old = ["uvx", "--from", str(previous), NAME, "skills"]
-    selection = ["--only", SKILL]
-    run([*old, "apply", *selection])
-    receipts = home / ".local/share/aiwb-tools"
-    records = snapshot(receipts)
-    # 0.2.0 had no context launcher. Seed a distinguishable source installation.
+def seed_context(run, home, fixtures, previous_context):
+    if previous_context:
+        number = previous_context["version"]
+        cli = ["uvx", "--from", str(fixtures / filename(number, NAME)), NAME]
+        run([*cli, "context", "install", "--python", sys.executable])
+        check_context(run, cli, home, previous_context)
+        return number
+    # Keep the original 0.3.0 verification path: 0.2.0 had no launcher.
     seed = home.parent / "seed"
     seed.mkdir()
     for name in CONTEXT_FILES:
@@ -344,15 +423,29 @@ def recovery(run, command, project, home, source, previous):
     renderer.write_bytes(b'print("CONTEXT_RELEASE_A")\n' + renderer.read_bytes())
     run([sys.executable, "-EB", seed / "install_project_context.py", "install", "--version", "fixture-A"])
     shutil.rmtree(seed)
+    require("CONTEXT_RELEASE_A" in run([home / ".local/bin/setup-aiwb-context", "--help"]),
+            "old launcher not live")
+    return "fixture-A"
+
+
+def recovery(run, command, project, home, source, fixtures, previous_context):
+    old = ["uvx", "--from", str(fixtures / filename("0.2.0", NAME)), NAME, "skills"]
+    selection = ["--only", SKILL]
+    run([*old, "apply", *selection])
+    receipts = home / ".local/share/aiwb-tools"
+    records = snapshot(receipts)
+    bindings = home / ".local/state/setup-aiwb/knowledge"
+    registered = snapshot(bindings)
+    require(not previous_context or registered, "missing binding before tool upgrade")
+    previous = seed_context(run, home, fixtures, previous_context)
     entry = home / ".local/bin/setup-aiwb-context"
     launcher = entry.read_bytes()
-    require("CONTEXT_RELEASE_A" in run([entry, "--help"]), "old launcher not live")
     install = [*command, "context", "install", "--python", sys.executable]
     initial = snapshot(project)
     run(install)
     run(install)
     status = check_context(run, command, home, source)
-    require(status["previous"] == "fixture-A" and snapshot(project) == initial
+    require(status["previous"] == previous and snapshot(project) == initial and snapshot(bindings) == registered
             and "CONTEXT_RELEASE_A" not in run([entry, "--help"]), "failed to switch to candidate")
     tools = home / ".local/share/setup-aiwb-tools"
     installed = snapshot(tools)
@@ -370,12 +463,18 @@ def recovery(run, command, project, home, source, previous):
     changed = snapshot(project)
     rollback = ["--version", status["previous"]]
     run([*command, "context", "rollback", *rollback])
-    run([*command, "context", "check", *rollback])
-    require("CONTEXT_RELEASE_A" in run([entry, "--help"]) and snapshot(project) == changed,
-            "tool rollback failed or modified project")
+    if previous_context:
+        check_context(run, command, home, previous_context)
+        run([*render, "--check"])
+    else:
+        run([*command, "context", "check", *rollback])
+        require("CONTEXT_RELEASE_A" in run([entry, "--help"]), "old launcher not restored")
+    require(snapshot(project) == changed and snapshot(bindings) == registered and snapshot(receipts) == records,
+            "tool rollback modified project, knowledge or Skills")
     run(install)
     check_context(run, command, home, source)
-    require(snapshot(project) == changed and snapshot(tools) == installed and entry.read_bytes() == launcher,
+    require(snapshot(project) == changed and snapshot(tools) == installed and entry.read_bytes() == launcher
+            and snapshot(bindings) == registered,
             "reactivation changed project or tool state")
 
     restore = [*render, "--restore", backup.name]
@@ -389,10 +488,11 @@ def recovery(run, command, project, home, source, previous):
     run([*render, "--check"])
     check_context(run, command, home, source)
     require(snapshot(tools) == installed and entry.read_bytes() == launcher and snapshot(receipts) == records
+            and snapshot(bindings) == registered
             and not any((home / d).exists() for d in (".codex", ".trae")), "restore changed tools, Skills or trust")
     run([*old, "check", *selection])
     run([*old, "remove", *selection])
-    report(f"PASS {Path(command[0]).name} fixture-A -> {source['version']} -> fixture-A -> "
+    report(f"PASS {Path(command[0]).name} {previous} -> {source['version']} -> {previous} -> "
            f"{source['version']}, independent project restore, 0.2.0 check/remove")
 
 

@@ -17,8 +17,9 @@ from urllib.error import HTTPError
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import release_aiwb_tools as release
 from release_setup_aiwb import published, sha, snapshot
+from test_project_knowledge import AUTH, DECL, ENTRY, IDENTITY, SOURCE
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 NAME = "aiwb-tools"
 SKILL = "test-design"
 WORKFLOW = release.ROOT / ".github/workflows/publish-aiwb-tools.yml"
@@ -96,14 +97,111 @@ class Projects(unittest.TestCase):
             self.assertIn("BLOCKED", self.invoke(verb, rc=1))
             self.assertEqual(before, snapshot(self.base))
 
-    def context(self, *args, rc=0, **extra):
+    def staged(self, *args, rc=0, cwd=None, stdin=None, **extra):
         runner = ("import sys; sys.path.insert(0, sys.argv.pop(1)); "
                   "import aiwb_tools; sys.exit(aiwb_tools.main(sys.argv[1:]))")
         result = subprocess.run([sys.executable, "-IB", "-c", runner, self.cli.HERE.parent,
-                                 "context", *args], env=dict(os.environ, **extra), cwd=self.root,
-                                text=True, capture_output=True)
+                                 *args], env=dict(os.environ, **extra), cwd=cwd or self.root,
+                                input=stdin, text=True, capture_output=True)
         self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
-        return result.stderr if rc else json.loads(result.stdout)
+        return result
+
+    def context(self, *args, **kwargs):
+        result = self.staged("context", *args, **kwargs)
+        return result.stderr if result.returncode else json.loads(result.stdout)
+
+    def knowledge(self, *args, **kwargs):
+        return json.loads(self.staged("knowledge", *args, **kwargs).stdout)
+
+    def seed_knowledge(self, root):
+        (root / DECL).parent.mkdir()
+        (root / DECL).write_text(json.dumps(dict(version=1, lazyPolicy="complete", knowledgeSources=[
+            dict(ref=SOURCE, entries=[ENTRY])])))
+        (root / SOURCE).write_text(AUTH)
+        (self.root / "routes.py").write_text("# fixture\n")
+        git(self.root, "add", ".")
+        git(self.root, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "seed")
+
+    def test_knowledge_checkout_and_source_interop(self):
+        (self.root / "AGENTS.md").write_text("See " + DECL)
+        self.seed_knowledge(self.root)
+        sub = self.root / "sub"
+        sub.mkdir()
+        # Neither cwd nor a caller-supplied PYTHONPATH may supply the engine.
+        (sub / "project_knowledge.py").write_text("raise SystemExit(42)")
+        opts = ("--project", "garden", "--owner", "alice", "--personal", "AGENTS.md")
+        before = snapshot(self.base)
+        plan = self.knowledge("plan", *opts, cwd=sub, PYTHONPATH=str(sub))
+        self.assertEqual((plan["revision"], plan["checkout"]), (0, str(self.root)))
+        self.assertEqual(snapshot(self.base), before)
+        source = [sys.executable, "-EB", release.HERE / "knowledge_binding.py"]
+        subprocess.run([*source, "apply", *opts, "--revision", "0"], cwd=sub, check=True, capture_output=True)
+        linked = self.base / "linked"
+        git(self.root, "worktree", "add", "-q", "--detach", linked)
+        (linked / SOURCE).write_text(AUTH.replace("The gateway", "Another gateway"))
+        original = snapshot(self.base)
+        item, = self.knowledge("discover", cwd=sub)["items"]
+        read = self.knowledge("read", *IDENTITY, "--cwd", linked)
+        self.assertIn("Another gateway", read["content"]["Conclusion"])
+        self.assertEqual(self.knowledge("read", *IDENTITY, "--revision", item["revision"],
+                                        cwd=linked, rc=1)["status"], "revision_changed")
+        self.assertEqual(self.knowledge("read", *IDENTITY, "--max-bytes", "1", rc=1)["status"], "incomplete")
+        self.assertEqual(snapshot(self.base), original)
+        self.knowledge("disable", cwd=sub)
+        result = subprocess.check_output([*source, "resolve"], cwd=linked)
+        self.assertEqual(json.loads(result)["status"], "not_configured")
+
+    def test_knowledge_team_binding_and_private_drafts(self):
+        shared, drafts = self.base / "private source", self.base / "drafts"
+        for path in (shared, drafts):
+            path.mkdir(mode=0o700)
+        self.seed_knowledge(shared)
+        clone = self.base / "clone"
+        git(self.root, "clone", "-q", ".", clone)
+        opts = ("--project", "garden", "--owner", "alice", "--team", shared)
+        initial = snapshot(self.root)
+        self.knowledge("apply", *opts, "--revision", "0")
+        self.assertEqual(self.knowledge("resolve", cwd=clone)["status"], "not_configured")
+        note = json.dumps(dict(finding="case", conclusion="check", evidence="routes.py:1"))
+        capture = ("capture", "--entrypoint", "public", "--event", "probe")
+        self.assertEqual(self.knowledge(*capture, stdin=note, rc=1)["status"], "denied")
+        self.assertFalse(snapshot(drafts))
+        self.knowledge("apply", *opts, "--drafts", drafts, "--revision", "1")
+        self.assertEqual(self.knowledge(*capture, stdin=note)["status"], "created")
+        self.assertEqual(self.knowledge(*capture, stdin=note)["status"], "unchanged")
+        item, = self.knowledge("discover", "--dimension", "SECURITY")["items"]
+        target = (*IDENTITY, "--revision", item["revision"], "--entrypoint", "public")
+        check = ("check", *target, "--environment", "test")
+        self.assertEqual(self.knowledge(*check)["applicability"], "unverified")
+        check += ("--evidence", '{"gateway":"enabled"}')
+        self.assertTrue(self.knowledge(*check)["reusable"])
+        self.assertTrue(self.knowledge("feedback", *target, stdin=note)["written"])
+        self.assertEqual(self.knowledge(*check)["applicability"], "conflict")
+        saved = snapshot(drafts)
+        revision = self.knowledge("disable")["revision"]
+        self.assertFalse(self.knowledge(*capture, stdin=note, rc=1)["written"])
+        self.assertEqual(self.knowledge("restore", "--revision", "1", rc=1)["status"], "conflict")
+        self.knowledge("restore", "--revision", str(revision))
+        self.assertEqual(self.knowledge("resolve")["drafts"], str(drafts))
+        self.assertEqual(snapshot(drafts), saved)
+        self.assertEqual(snapshot(self.root), initial)
+
+    def test_knowledge_scope_and_payload(self):
+        help_text = self.staged("knowledge", "apply", "--help").stdout
+        self.assertIn("aiwb-tools knowledge apply", help_text)
+        self.assertIn("--personal", help_text)
+        self.assertIn("--team", help_text)
+        self.staged("knowledge", "maintain", rc=2)
+        self.staged("knowledge", "apply", "--project", "garden", rc=2)
+        engine = self.cli.HERE / "context/knowledge_binding.py"
+        self.addCleanup(engine.write_bytes, engine.read_bytes())
+        engine.write_text("raise SystemExit(42)")
+        self.assertIn("modified context", self.staged("knowledge", "resolve", rc=1).stderr)
+        for field in ("mapping", "files"):
+            del self.catalog["context"][field][engine.name]
+        with self.assertRaisesRegex(ValueError, "invalid context manifest"):
+            self.cli.validate(self.catalog, VERSION, lambda path: (self.cli.HERE / path).read_bytes())
+        self.assertFalse((self.home / ".local").exists())
 
     def test_pinned_context_resources(self):
         context = self.catalog["context"]

@@ -30,7 +30,7 @@ For client loading and worktree verification, use the [Kimi and MiniMax validati
 
 ## 按需读取项目知识
 
-用 [project_knowledge.py](project-knowledge.md) 从指定 checkout 的 `knowledgeSources` 发现、读取和检查 Markdown 条目。只读命令直接从源码运行，无需安装客户端。
+已有 `aiwb-tools 0.4.0` 本地 wheel 时，按[项目知识指南](project-knowledge.md#用-040-本地候选管理绑定)单独绑定、读取、核验和停用知识，无需克隆 AIWB 或安装固定入口。正式版 0.3.0 暂无 `knowledge` 命令。已有 AIWB 源码时，也可用 [project_knowledge.py](project-knowledge.md) 直接查询指定目录。
 
 ## cc-dispatch 固定版本入口
 

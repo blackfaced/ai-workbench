@@ -1,6 +1,8 @@
-# aiwb-tools 项目级 Skill 与上下文
+# aiwb-tools 项目级 Skill、上下文与知识
 
 在 macOS 或 Linux 上准备 Git、uv 和 Python 3.9 及以上版本，即可从 [PyPI](https://pypi.org/project/aiwb-tools/0.3.0/) 使用 `aiwb-tools 0.3.0`。无需克隆 AIWB、加载个人 Profile 或安装 `setup-aiwb`。
+
+**项目知识仅在 0.4.0 本地候选中提供。** 拿到已核验的 wheel 后，按[知识绑定与查询](project-knowledge.md#用-040-本地候选管理绑定)单独接入。需要自行构建时见[维护者本地演练](#维护者本地演练)。下文 PyPI 命令仍使用正式版 0.3.0。
 
 要按项目声明配置 Codex 和 Trae，可直接跳到[项目上下文](#项目上下文)。安装 CLI 不会自动安装固定入口，也不会迁移已有 Skill。用 0.2.0 安装的 Skill 仍由原版本管理，例如 `uvx aiwb-tools@0.2.0 skills check --only test-design`。撤销时使用相同版本的 `skills remove`。
 
@@ -181,14 +183,21 @@ aiwb-tools context check --version "$previous"
 out="$(mktemp -d)"
 python3.11 -B tools/environment/release_aiwb_tools.py candidate --revision "$(git rev-parse HEAD)" --out-dir "$out"
 python3 tools/environment/tests/regression.py
-wheel="$out/aiwb_tools-0.3.0-py3-none-any.whl"
+wheel="$out/aiwb_tools-0.4.0-py3-none-any.whl"
 uvx --from "$wheel" aiwb-tools --version
 uvx --from "$wheel" aiwb-tools skills list
+uvx --from "$wheel" aiwb-tools knowledge --help
 digest="$(shasum -a 256 "$wheel" | cut -d ' ' -f 1)"
-python3.11 -B tools/environment/release_aiwb_tools.py gate --version 0.3.0 --sha256 "$digest"
+python3.11 -B tools/environment/release_aiwb_tools.py gate --version 0.4.0 --sha256 "$digest"
 ```
 
-`candidate` 先从正式 PyPI 获取并核对 0.1.0 和 0.2.0 的固定摘要，从上游准备固定版本的只读依赖，再在独立临时 HOME、空缓存和临时 Git 项目中离线验证两种安装方式。检查缺失、重复安装、清除临时缓存、预览撤销和恢复原项目，并验证多选、共享依赖、两轮升级与回滚以及旧版检查和撤销。演练还会移除临时 wheel、CLI 和 uv 缓存，直接运行固定入口，并独立验证工具回滚、项目恢复和 0.2.0 Skill 登记。另用 `python3 -B tools/environment/tests/test_aiwb_tools.py -v` 运行冲突、写入中断、重试和发布隔离测试。`gate` 只读查询正式索引，`upload=true` 仅表示该版本不存在。已有同摘要发行物返回 `upload=false`，冲突则失败。这些命令不创建标签或上传文件。
+`candidate` 先从 PyPI 获取并核对 0.1.0、0.2.0 和 0.3.0 的固定摘要，从上游准备固定版本的只读依赖。随后在独立临时 HOME、空缓存和临时 Git 项目中用本地 wheel 离线验证两种安装方式。
+
+- 单独预览、绑定、清缓存、读取和核验知识，检查只读拒写、私人草稿去重、反例、停用与恢复。
+- 验证 Skill 多选、共享依赖、两轮升级回滚和旧版检查撤销。移除临时 wheel、CLI 和 uv 缓存后直接运行固定入口。
+- 用正式 0.3.0 安装固定入口，升级到候选，回滚到 0.3.0 后再激活候选。独立验证项目快照恢复，对比知识绑定及 0.2.0 Skill 登记。
+
+另用 `python3 -B tools/environment/tests/test_aiwb_tools.py -v` 运行冲突、写入中断、重试和发布隔离测试。`gate` 只读查询正式索引，`upload=true` 仅表示该版本不存在。已有同摘要发行物返回 `upload=false`，冲突则失败。这些命令不创建标签或上传文件。
 
 ### 用本地 wheel 验证离线启动
 
@@ -210,12 +219,12 @@ export PATH="$trial/bin:$PATH" UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never
 ```sh
 # 临时运行
 uvx --from "$wheel" aiwb-tools context install --python "$(command -v python3.11)"
-uvx --from "$wheel" aiwb-tools context check --version 0.3.0
+uvx --from "$wheel" aiwb-tools context check --version 0.4.0
 
 # 或持久安装 CLI
 uv tool install "$wheel"
 aiwb-tools context install --python "$(command -v python3.11)"
-aiwb-tools context check --version 0.3.0
+aiwb-tools context check --version 0.4.0
 ```
 
 在上面的测试终端中，移走本次专用的 uv 缓存、wheel 副本和 CLI。保留独立 Python、固定入口和 `~/.local/share/setup-aiwb-tools/releases/`。需要验证工具回滚时，请在另一个保留 CLI 的隔离环境中进行。
