@@ -1,34 +1,36 @@
 # aiwb-tools 项目级 Skill、上下文与知识
 
-在 macOS 或 Linux 上准备 Git、uv 和 Python 3.9 及以上版本，即可从 [PyPI](https://pypi.org/project/aiwb-tools/0.3.0/) 使用 `aiwb-tools 0.3.0`。无需克隆 AIWB、加载个人 Profile 或安装 `setup-aiwb`。
+在 macOS 或 Linux 上准备 Git、uv 和 Python 3.9 及以上版本，即可从 [PyPI](https://pypi.org/project/aiwb-tools/0.4.0/) 使用 `aiwb-tools 0.4.0`。无需克隆 AIWB、加载个人 Profile 或安装 `setup-aiwb`。
 
-**项目知识仅在 0.4.0 本地候选中提供。** 拿到已核验的 wheel 后，按[知识绑定与查询](project-knowledge.md#用-040-本地候选管理绑定)单独接入。需要自行构建时见[维护者本地演练](#维护者本地演练)。下文 PyPI 命令仍使用正式版 0.3.0。
+要绑定、读取或核验[项目知识](project-knowledge.md#用-aiwb-tools-管理绑定)，直接使用 `knowledge` 命令。绑定默认只读，采集发现和反馈反例需要显式授权仓外私人草稿目录。要按项目声明配置 Codex 和 Trae，请单独[安装项目上下文固定入口](#项目上下文)。
 
-要按项目声明配置 Codex 和 Trae，可直接跳到[项目上下文](#项目上下文)。安装 CLI 不会自动安装固定入口，也不会迁移已有 Skill。用 0.2.0 安装的 Skill 仍由原版本管理，例如 `uvx aiwb-tools@0.2.0 skills check --only test-design`。撤销时使用相同版本的 `skills remove`。
+安装 CLI 不会自动绑定知识、安装固定入口或迁移已有 Skill。用 0.2.0 或 0.3.0 安装的 Skill 仍由原版本管理，例如 `uvx aiwb-tools@0.2.0 skills check --only test-design`。撤销时使用相同版本的 `skills remove`。
 
 ## 选择运行方式
 
-用 `uvx` **临时运行**，在任意目录查看版本和可用的 Skill。
+用 `uvx` **临时运行**，在任意目录查看版本、可用的 Skill 和知识命令。
 
 ```sh
-uvx aiwb-tools@0.3.0 --version
-uvx aiwb-tools@0.3.0 skills list
+uvx aiwb-tools@0.4.0 --version
+uvx aiwb-tools@0.4.0 skills list
+uvx aiwb-tools@0.4.0 knowledge --help
 ```
 
 如需**持久安装**，确保 uv 的工具目录在 `PATH` 中，再安装固定版本。
 
 ```sh
-uv tool install aiwb-tools==0.3.0
+uv tool install aiwb-tools==0.4.0
 aiwb-tools --version
+aiwb-tools knowledge --help
 ```
 
-安装、替换或卸载 CLI 都不改动项目。下文使用持久入口。临时运行时，将命令开头的 `aiwb-tools` 换成 `uvx aiwb-tools@0.3.0`。在目标 Git 工作树根目录运行以下命令可预览安装计划。
+安装、替换或卸载 CLI 都不改动项目。下文使用持久入口。临时运行时，将命令开头的 `aiwb-tools` 换成 `uvx aiwb-tools@0.4.0`。在目标 Git 工作树根目录运行以下命令可预览 Skill 安装计划。
 
 ```sh
-uvx aiwb-tools@0.3.0 skills plan --only test-design
+uvx aiwb-tools@0.4.0 skills plan --only test-design
 ```
 
-从其他目录运行时，可在命令末尾加 `--project <项目根目录>`。每个工作树独立登记，不接受子目录或用户主目录。
+从其他目录运行 `skills` 时，可在命令末尾加 `--project <项目根目录>`。每个工作树独立登记，不接受子目录或用户主目录。`knowledge` 使用 `--cwd` 定位工作树，允许从子目录调用。
 
 ## 安装和撤销
 
@@ -107,7 +109,7 @@ uvx aiwb-tools@0.1.0 skills check --only test-design
 - 分别新开 Codex 和 Claude Code 会话检查发现列表，再用 `$test-design`、`/test-design` 或对应的 `deliver-spec` 入口明确要求只读预览。撤销或回滚后新开会话复查。CLI 不启动客户端，也不修改信任设置。
 - 本机 `~/.local/share/aiwb-tools/projects/<项目绝对路径摘要>/` 下保存各包登记、`selection.json` 和 `backups/<SHA-256>.json`。保留这些记录，不将受管目标加入 Git。移动工作树前先在原位置撤销。文件相同也不能替代原有归属记录。
 - 遇到 `BLOCKED` 先保留现场。检查同名全局或项目入口、Git 跟踪状态、用户改动、链接和登记文件。若备份损坏，按报错路径从可信副本恢复相同摘要的备份后重试。无法证明归属时请原管理方处理，避免手改登记或强制覆盖。
-- `plan` 和 `--dry-run` 不写项目、登记或备份。变更中断后，按错误提示用原版本、原动作和原选择重试，例如 `uvx aiwb-tools@0.3.0 skills update --only test-design`。中断期间检查不会通过。若中断发生在 0.1.0 的操作中，先用原版完成该操作。
+- `plan` 和 `--dry-run` 不写项目、登记或备份。变更中断后，按错误提示用原版本、原动作和原选择重试，例如 `uvx aiwb-tools@0.4.0 skills update --only test-design`。中断期间检查不会通过。若中断发生在 0.1.0 的操作中，先用原版完成该操作。
 
 ## 项目上下文
 
@@ -118,19 +120,19 @@ uvx aiwb-tools@0.1.0 skills check --only test-design
 两种方式任选一种。用 **uvx 临时运行 CLI** 时，固定入口会在命令结束后保留。
 
 ```sh
-uvx aiwb-tools@0.3.0 context install --python "$(command -v python3.11)"
-uvx aiwb-tools@0.3.0 context check --version 0.3.0
+uvx aiwb-tools@0.4.0 context install --python "$(command -v python3.11)"
+uvx aiwb-tools@0.4.0 context check --version 0.4.0
 ```
 
-如需**持久安装 CLI**，确保 uv 的工具命令目录在 `PATH` 中。如果已按上文安装 0.3.0，跳过第一行。
+如需**持久安装 CLI**，确保 uv 的工具命令目录在 `PATH` 中。如果已按上文安装 0.4.0，跳过第一行。
 
 ```sh
-uv tool install aiwb-tools==0.3.0
+uv tool install aiwb-tools==0.4.0
 aiwb-tools context install --python "$(command -v python3.11)"
-aiwb-tools context check --version 0.3.0
+aiwb-tools context check --version 0.4.0
 ```
 
-两种方式都将 `setup-aiwb-context` 安装到 `~/.local/bin/`。`context check` 应报告 `version` 为 `0.3.0`、`verified` 为 `true`、`source_dirty` 为 `false`。同时核对实际解释器、来源提交、清单摘要和 `previous`。入口或载荷漂移时保留现场，核对[安装登记和修复边界](project-context-installation.md)。同版本不能覆盖不同内容。
+两种方式都将 `setup-aiwb-context` 安装到 `~/.local/bin/`。`context check` 应报告 `version` 为 `0.4.0`、`verified` 为 `true`、`source_dirty` 为 `false`。同时核对实际解释器、来源提交、清单摘要和 `previous`。入口或载荷漂移时保留现场，核对[安装登记和修复边界](project-context-installation.md)。同版本不能覆盖不同内容。
 
 ### 离线使用固定入口
 
@@ -156,12 +158,14 @@ entry="$HOME/.local/bin/setup-aiwb-context"
 
 ### 分别恢复工具和项目
 
-**切换工具版本**时，先用 `aiwb-tools context check` 查看 `previous`，将该值赋给 shell 变量 `previous`。首次安装时该值为 `null`，没有可回滚版本。0.2.0 未分发固定入口。以下命令使用持久 CLI，也可把命令开头的 `aiwb-tools` 换成 `uvx aiwb-tools@0.3.0`。切换只改工具登记，重新执行上面的 `context install` 可切回 0.3.0。
+**回滚固定入口**前，运行 `aiwb-tools context check`，将返回的 `previous` 值赋给同名 shell 变量。从 0.3.0 升级到 0.4.0 时，若核对结果为 `0.3.0`，设置 `previous=0.3.0`。首次安装返回 `null`，没有可回滚版本。0.2.0 未分发固定入口。以下命令使用持久 CLI，也可把命令开头的 `aiwb-tools` 换成 `uvx aiwb-tools@0.4.0`。
 
 ```sh
 aiwb-tools context rollback --version "$previous"
 aiwb-tools context check --version "$previous"
 ```
+
+回滚只切换固定入口的工具版本，保留 CLI、知识绑定、Skill 和项目配置。要重新激活 0.4.0，重复上面的 `context install` 和 `context check --version 0.4.0`。
 
 **恢复项目**使用固定入口。把 `backup` 设为本次应用打印的备份目录名，省略路径。先检查预览，再确认执行。
 
@@ -175,7 +179,9 @@ aiwb-tools context check --version "$previous"
 
 ## 维护者本地演练
 
-从 AIWB 根目录运行，使用 Python 3.11、uv 0.8.4 及已获取的 `origin/main`。本地候选使用当前工作树的 CLI 和构建代码，从指定主线提交读取 Skill、许可和上下文资源。无标签演练允许使用安装器文件清单内的本地修改，并标记 `source_dirty=true`。正式构建只从发布提交获取上下文资源。要复现正式 0.3.0，请在 `aiwb-tools-v0.3.0` 对应的干净工作树中运行。其他提交会写入不同的来源信息，导致同版本摘要冲突。
+从 AIWB 根目录运行，使用 Python 3.11、uv 0.8.4 及已获取的 `origin/main`。本地候选使用当前工作树的 CLI 和构建代码，从当前 `HEAD` 读取 Skill、许可和上下文资源。`HEAD` 必须已在主线中。无标签演练允许使用安装器文件清单内的本地修改，并标记 `source_dirty=true`。正式构建只从发布提交获取上下文资源。
+
+要复现正式 0.4.0 的摘要，请在 [`aiwb-tools-v0.4.0`](https://github.com/blackfaced/ai-workbench/tree/aiwb-tools-v0.4.0) 对应的干净工作树中运行。即使后续提交只改了文档，wheel 记录的来源提交也会改变，`gate` 会报告同版本摘要冲突。
 
 记录工作树状态、资源提交和 wheel 的 SHA-256。构建完成后，可在临时 Git 项目中用 `uvx --from "$wheel" aiwb-tools skills plan --only test-design` 预览，或在隔离环境中用 `uv tool install "$wheel"` 持久安装。演练中断时请用同一个 wheel 重试。
 
@@ -188,7 +194,6 @@ uvx --from "$wheel" aiwb-tools --version
 uvx --from "$wheel" aiwb-tools skills list
 uvx --from "$wheel" aiwb-tools knowledge --help
 digest="$(shasum -a 256 "$wheel" | cut -d ' ' -f 1)"
-python3.11 -B tools/environment/release_aiwb_tools.py gate --version 0.4.0 --sha256 "$digest"
 ```
 
 `candidate` 先从 PyPI 获取并核对 0.1.0、0.2.0 和 0.3.0 的固定摘要，从上游准备固定版本的只读依赖。随后在独立临时 HOME、空缓存和临时 Git 项目中用本地 wheel 离线验证两种安装方式。
@@ -197,7 +202,13 @@ python3.11 -B tools/environment/release_aiwb_tools.py gate --version 0.4.0 --sha
 - 验证 Skill 多选、共享依赖、两轮升级回滚和旧版检查撤销。移除临时 wheel、CLI 和 uv 缓存后直接运行固定入口。
 - 用正式 0.3.0 安装固定入口，升级到候选，回滚到 0.3.0 后再激活候选。独立验证项目快照恢复，对比知识绑定及 0.2.0 Skill 登记。
 
-另用 `python3 -B tools/environment/tests/test_aiwb_tools.py -v` 运行冲突、写入中断、重试和发布隔离测试。`gate` 只读查询正式索引，`upload=true` 仅表示该版本不存在。已有同摘要发行物返回 `upload=false`，冲突则失败。这些命令不创建标签或上传文件。
+另用 `python3 -B tools/environment/tests/test_aiwb_tools.py -v` 运行冲突、写入中断、重试和发布隔离测试。需要比对 PyPI 时，用本次构建的摘要只读查询正式索引。
+
+```sh
+python3.11 -B tools/environment/release_aiwb_tools.py gate --version 0.4.0 --sha256 "$digest"
+```
+
+与已发布的 0.4.0 摘要一致时返回 `upload=false`，冲突则失败。`upload=true` 仅表示所查版本不存在。这些命令不创建标签或上传文件。
 
 ### 用本地 wheel 验证离线启动
 
@@ -241,11 +252,11 @@ done
 
 沿用独立的 PyPI Trusted Publisher。项目名为 `aiwb-tools`，GitHub 仓库为 `blackfaced/ai-workbench`，工作流为 [publish-aiwb-tools.yml](../../.github/workflows/publish-aiwb-tools.yml)，环境为 `pypi-aiwb-tools`。GitHub 侧将该环境限制到 `aiwb-tools-v*` 标签，限制创建人并禁止改写和删除。保留 `setup-aiwb` 原有绑定与规则。
 
-仅在上述配置完成、主线检查通过且获准发布后，创建指向该主线提交的专用版本标签。标签版本、包版本和 wheel 元数据必须一致。仅上传任务使用 OIDC。上传结果不确定时先查 PyPI。若已发布但验收失败，保留发行物，用工作流手动复验或以下只读命令，传入对应正式版本和原始摘要。以下使用 PyPI 上 0.3.0 正式 wheel 的 SHA-256。
+仅在上述配置完成、主线检查通过且获准发布后，创建指向该主线提交的专用版本标签。标签版本、包版本和 wheel 元数据必须一致。仅上传任务使用 OIDC。上传结果不确定时先查 PyPI。若已发布但验收失败，保留发行物，用工作流手动复验或以下只读命令，传入对应正式版本和原始摘要。以下使用 [PyPI 0.4.0 正式 wheel](https://pypi.org/project/aiwb-tools/0.4.0/#files) 的 SHA-256。
 
 ```sh
-digest=680dd543fe7499d42c567af929db29d50280fb94c12621ce745a5be10f9165a9
-python3.11 -B tools/environment/release_aiwb_tools.py verify --version 0.3.0 --sha256 "$digest"
+digest=7ff2fe0b4de874320bf1747e0fd41a782a78647a2d33e9196119ced59959e924
+python3.11 -B tools/environment/release_aiwb_tools.py verify --version 0.4.0 --sha256 "$digest"
 ```
 
-正式复验校验 PyPI 文件和来源清单，在隔离环境验证两条安装路径、清缓存后运行、工具回滚、项目快照恢复和旧版 Skill 兼容性。若索引暂时查不到已发布的版本，核对文件摘要后仅重试 `verify`。记录实际运行链接、提交、摘要和结果。
+正式复验校验 PyPI 文件和来源清单，在隔离环境验证两条安装路径、知识绑定与私人草稿、清缓存后运行、工具回滚、项目快照恢复和旧版 Skill 兼容性。若索引暂时查不到已发布的版本，核对文件摘要后仅重试 `verify`。记录实际运行链接、提交、摘要和结果。

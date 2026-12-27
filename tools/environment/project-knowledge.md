@@ -1,19 +1,27 @@
 # 按需读取项目知识
 
-## 用 0.4.0 本地候选管理绑定
+## 用 aiwb-tools 管理绑定
 
-准备 Git、uv、Python 3.9+ 和已核验的 `aiwb_tools-0.4.0-py3-none-any.whl`。将 `wheel` 设为绝对路径。只有维护者[构建候选](aiwb-tools.md#维护者本地演练)需要 AIWB 源码。正式版 0.3.0 尚无 `knowledge` 命令。试用时请在[隔离的测试终端](aiwb-tools.md#用本地-wheel-验证离线启动)中操作，以免替换日常 CLI 或改变已有登记。
+准备 Git、uv 和 Python 3.9+，即可用 [PyPI 上的 aiwb-tools 0.4.0](https://pypi.org/project/aiwb-tools/0.4.0/) 管理项目知识。无需克隆 AIWB 或安装 `setup-aiwb-context`。以下示例使用 Bash，两种入口任选一种，在同一终端继续操作。
 
-以下使用 Bash，任选一种入口。无需安装 `setup-aiwb-context`。清除 uv 缓存后，持久入口仍可直接运行，临时入口需要保留 wheel。CLI 卸载、固定入口版本切换和项目配置恢复都不会停用知识。
+**临时运行**时，用 `uvx` 获取指定版本。清除 uv 缓存后再次运行需要重新获取该版本。
 
 ```bash
-# 临时运行
-k=(uvx --from "$wheel" aiwb-tools knowledge)
-
-# 或持久安装，确保 uv 工具目录在 PATH 中
-uv tool install "$wheel"
-k=(aiwb-tools knowledge)
+k=(uvx aiwb-tools@0.4.0 knowledge)
+"${k[@]}" --help
 ```
+
+**持久安装**后，清除 uv 缓存仍可直接运行。确保 uv 工具目录在 `PATH` 中，已安装 0.4.0 可跳过第一行。
+
+```bash
+uv tool install aiwb-tools==0.4.0
+k=(aiwb-tools knowledge)
+"${k[@]}" --help
+```
+
+使用本地文件时，改按[本地 wheel 演练](#本地-wheel-演练)设置入口。CLI 卸载、固定入口版本切换和项目配置恢复都不会停用知识。
+
+### 绑定、读取和核验
 
 将 `repo` 指向有提交的目标 Git 工作树。按[查询样例](#跑通一次查询)准备索引、Markdown 和非空的 `routes.py`，只选一种来源。
 
@@ -40,7 +48,28 @@ item=(--cwd "$repo" --source routes.md --id auth --revision "$rev")
 
 只在内容完整、已确认、`applicability=match` 且 `reusable=true` 时按适用范围复用。退出码 0 也可能表示未绑定（`not_configured`）、无匹配（`no_match`）或证据不足（`unverified`）。遇到 `revision_changed` 要重新发现并补读。来源失效时按 `review` 核对路径、权限和声明，不自动换源。
 
-默认只读。若已获私人草稿写入授权，给 `opts` 追加 `--drafts "$drafts"`，使用独立的仓外私人目录。重新执行 `plan`，用返回的登记修订执行 `apply --revision`。按[采集样例](#发现时保存结束时补证)用标准输入传入脱敏 JSON，将源码命令前缀 `python3 -B "$k"` 换为 `"${k[@]}"`。拒写时不改投工作树。待核反例会阻止对应条目的复用。采纳与发布仍需单独授权，`maintain` 仅在完整源码中提供。
+### 可选的私人草稿
+
+默认只读。仅在获准写入草稿后，将 `drafts` 设为当前用户拥有的独立仓外目录的绝对路径，权限设为 0700。沿用上面的 `opts` 重新预览。
+
+```bash
+opts+=(--drafts "$drafts")
+"${k[@]}" plan "${opts[@]}"
+```
+
+核对目录和权限，将本次计划的登记修订赋给 `binding_rev`。以下合成示例用 `capture` 保存发现，用 `feedback` 对刚读完的条目提交反例。真实项目中只通过标准输入传入[脱敏摘要](#发现时保存结束时补证)。
+
+```bash
+"${k[@]}" apply "${opts[@]}" --revision "$binding_rev"
+note='{"finding":"公共路由有例外","conclusion":"需复核入口条件","evidence":"routes.py:1"}'
+printf '%s\n' "$note" | "${k[@]}" capture --cwd "$repo" --entrypoint public --event probe-1
+printf '%s\n' "$note" | "${k[@]}" feedback "${item[@]}" --entrypoint public --event probe-2
+"${k[@]}" check "${item[@]}" --entrypoint public --environment test --evidence '{"gateway":"enabled"}'
+```
+
+同一事件按原内容重发返回 `unchanged`。待核反例使该修订返回 `applicability=conflict`、`reusable=false`。拒写时不改投工作树。草稿不会覆盖权威正文，采纳与发布仍需单独授权，`maintain` 仅在完整源码中提供。
+
+### 停用与恢复
 
 ```bash
 "${k[@]}" disable --cwd "$repo"
@@ -51,6 +80,19 @@ item=(--cwd "$repo" --source routes.md --id auth --revision "$rev")
 ```
 
 停用会保留来源和草稿。恢复只撤销最近一次本机变更。遇到 `conflict` 时保留现场，核对登记和来源，再重新预览。登记与下方源码命令互通，不会开启客户端自动加载或更改信任。
+
+### 本地 wheel 演练
+
+维护者可按[本地演练](aiwb-tools.md#维护者本地演练)构建候选。将 `wheel` 设为已核验的 `aiwb_tools-0.4.0-py3-none-any.whl` 的绝对路径，先按[隔离终端说明](aiwb-tools.md#用本地-wheel-验证离线启动)设置 HOME 和 uv 目录。在该终端中任选一种入口，然后用临时 Git 项目重放[绑定、读取和核验](#绑定读取和核验)。临时运行须保留 wheel 副本。
+
+```bash
+# 临时运行
+k=(uvx --from "$wheel" aiwb-tools knowledge)
+
+# 或持久安装到隔离目录
+uv tool install "$wheel"
+k=(aiwb-tools knowledge)
+```
 
 ## 使用源码直接查询
 
@@ -168,7 +210,7 @@ python3 -B "$tool" read --repo "$repo" --project garden --source routes.md --id 
 - **discover** 可按 `--dimension`（PRODUCT、DESIGN、SECURITY）和 `--entrypoint` 取交集。仅打开匹配的声明来源以计算修订，返回短索引 `items`、未找到可定位条目的维度 `unknown` 和逐项 `errors`。同一项目内每个 `topic` 只有一个权威条目。不同来源可用相同 ID。旧声明只有 `ref` 和可选的 `load` 时，无过滤查询给出 `id=document` 的文档指针，读取会提示缺少条目声明。原渲染入口继续按需引用，保留 `lazyPolicy=complete` 的完整加载要求。
 - **read** 按项目、来源和 ID 精确读取。`revision` 绑定项目、来源、索引项和该条完整 Markdown 块，换行统一为 LF。修改同文件其他条目不影响本条。可选 `--revision` 用于核对预期值。`--max-bytes` 限制可交付的 UTF-8 条目大小，包含边界标记。超限不返回半段正文。一次读取本身不授予复用资格。
 - **check** 要求已读修订，重读后分别给出知识状态 `state` 和本次适用性 `applicability`。入口或环境不覆盖时为 `not_applicable`，依赖值变化为 `preconditions_changed`，缺证或观测值为 `unknown` 时为 `unverified`，未决反例为 `conflict`。按 `reason`、`review` 和缺项核实。只可在 `reusable=true` 且实际任务符合正文边界和例外时沿用结论。截断时将同一 `--max-bytes` 传给 `check`，补读完整条目再判定。发现合同与实际行为矛盾时加 `--conflict "ADR.md:7 与当前路径不符"`，保留双方依据并针对性核实。SECURITY 只声明环境时返回 `unverified`，须补充保障依赖。安全、权限和数据正确性每次核实当前入口、身份与保障覆盖，运行时事实另核目标环境现状。CLI 只比较提交的观测值，不分析业务代码或授予执行权限。
-- **capture** 在已登记的私人草稿箱记录新发现。**feedback** 关联已读条目和修订，记录待核的纠正或反例。两者通过 `knowledge_binding.py` 调用。显式目录读取器 `project_knowledge.py` 没有草稿授权，写操作仍返回 `unsupported`。
+- **capture** 在已登记的私人草稿箱记录新发现。**feedback** 关联已读条目和修订，记录待核的纠正或反例。两者可通过 [`aiwb-tools knowledge`](#可选的私人草稿) 或源码入口 `knowledge_binding.py` 调用。显式目录读取器 `project_knowledge.py` 没有草稿授权，写操作仍返回 `unsupported`。
 
 ### 发现时保存，结束时补证
 
