@@ -1,5 +1,59 @@
 # 按需读取项目知识
 
+## 用 0.4.0 本地候选管理绑定
+
+准备 Git、uv、Python 3.9+ 和已核验的 `aiwb_tools-0.4.0-py3-none-any.whl`。将 `wheel` 设为绝对路径。只有维护者[构建候选](aiwb-tools.md#维护者本地演练)需要 AIWB 源码。正式版 0.3.0 尚无 `knowledge` 命令。试用时请在[隔离的测试终端](aiwb-tools.md#用本地-wheel-验证离线启动)中操作，以免替换日常 CLI 或改变已有登记。
+
+以下使用 Bash，任选一种入口。无需安装 `setup-aiwb-context`。清除 uv 缓存后，持久入口仍可直接运行，临时入口需要保留 wheel。CLI 卸载、固定入口版本切换和项目配置恢复都不会停用知识。
+
+```bash
+# 临时运行
+k=(uvx --from "$wheel" aiwb-tools knowledge)
+
+# 或持久安装，确保 uv 工具目录在 PATH 中
+uv tool install "$wheel"
+k=(aiwb-tools knowledge)
+```
+
+将 `repo` 指向有提交的目标 Git 工作树。按[查询样例](#跑通一次查询)准备索引、Markdown 和非空的 `routes.py`，只选一种来源。
+
+- 团队仓将索引和 Markdown 放入当前用户所有的仓外私人目录 `$shared`（绝对路径、权限 0700），依据 `routes.py` 留在目标项目。保持团队文件和 Git 忽略规则原样。
+- 个人仓将下例的 `--team "$shared"` 换成 `--personal AGENTS.md`。指引须提到 `.aiwb/project-context.json`，指引、索引及引用的 Markdown 都由 Git 跟踪，随当前分支读取。
+
+```bash
+opts=(--cwd "$repo" --project garden --owner alice --team "$shared")
+"${k[@]}" plan "${opts[@]}"
+# 核对项目、所有者、common_dir、来源和权限。首次登记且计划返回 revision=0 时
+"${k[@]}" apply "${opts[@]}" --revision 0
+"${k[@]}" resolve --cwd "$repo"
+"${k[@]}" discover --cwd "$repo" --dimension SECURITY
+```
+
+从 `items` 中选 `source=routes.md`、`id=auth` 的 **条目修订**，将其 `revision` 赋给 `rev`。`plan` 的整数 **登记修订** 只用于变更绑定。省略 `--cwd` 时按当前目录定位。关联工作树共享绑定，独立 clone 和另一台设备须分别登记。
+
+```bash
+item=(--cwd "$repo" --source routes.md --id auth --revision "$rev")
+"${k[@]}" read "${item[@]}"
+# 确认 complete=true，读完正文，并实际核实当前入口的网关条件后
+"${k[@]}" check "${item[@]}" --entrypoint public --environment test --evidence '{"gateway":"enabled"}'
+```
+
+只在内容完整、已确认、`applicability=match` 且 `reusable=true` 时按适用范围复用。退出码 0 也可能表示未绑定（`not_configured`）、无匹配（`no_match`）或证据不足（`unverified`）。遇到 `revision_changed` 要重新发现并补读。来源失效时按 `review` 核对路径、权限和声明，不自动换源。
+
+默认只读。若已获私人草稿写入授权，给 `opts` 追加 `--drafts "$drafts"`，使用独立的仓外私人目录。重新执行 `plan`，用返回的登记修订执行 `apply --revision`。按[采集样例](#发现时保存结束时补证)用标准输入传入脱敏 JSON，将源码命令前缀 `python3 -B "$k"` 换为 `"${k[@]}"`。拒写时不改投工作树。待核反例会阻止对应条目的复用。采纳与发布仍需单独授权，`maintain` 仅在完整源码中提供。
+
+```bash
+"${k[@]}" disable --cwd "$repo"
+"${k[@]}" resolve --cwd "$repo"   # not_configured
+# 如需撤销此次停用，将 disable 返回的最新登记 revision 赋给 disabled_rev
+"${k[@]}" restore --cwd "$repo" --revision "$disabled_rev"
+"${k[@]}" resolve --cwd "$repo"
+```
+
+停用会保留来源和草稿。恢复只撤销最近一次本机变更。遇到 `conflict` 时保留现场，核对登记和来源，再重新预览。登记与下方源码命令互通，不会开启客户端自动加载或更改信任。
+
+## 使用源码直接查询
+
 单独核对指定目录时，从 AIWB 根目录用 Python 3.9+ 标准库运行 `tools/environment/project_knowledge.py`。每次选择 `--repo` 指向当前项目根目录。可用 `--project` 传入调用方已核对的稳定项目 ID，省略时使用 checkout 的绝对路径。连续调用应使用同一身份。这里不查注册表、不继承环境变量里的声明，也不推导任何授权。
 
 ## 自愿接入项目

@@ -49,7 +49,9 @@ def validate(manifest, number, read):
         context = manifest["context"]
         files = context["files"]
         require(context["license"] == "Apache-2.0" and isinstance(context["dirty"], bool)
-                and {"install_project_context.py", "project_context.py", "context_release.py"} <= files.keys()
+                and {"install_project_context.py", "project_context.py", "context_release.py",
+                     "knowledge_binding.py", "project_knowledge.py", "knowledge_drafts.py",
+                     "execution_policy.py", "context_io.py", "context_declaration.py"} <= files.keys()
                 and files.keys() == context["mapping"].keys(), "invalid context manifest")
         for name, expected in files.items():
             require(re.fullmatch(r"[a-z][a-z0-9_]*\.py", name)

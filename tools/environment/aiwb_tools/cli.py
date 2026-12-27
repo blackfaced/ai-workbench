@@ -1,4 +1,4 @@
-"""Manage pinned project Skills and the standalone context launcher. No network access or client startup."""
+"""Manage project Skills, knowledge and the standalone context launcher. No network access or client startup."""
 import argparse
 import base64
 import errno
@@ -426,7 +426,7 @@ class Project:
                 "rollback": "rolled back"}[action]
 
 
-def context_command(args, source):
+def context_arguments(args, source):
     command = [args.action]
     if args.action == "install":
         python = Path(args.python).resolve(strict=True)
@@ -441,18 +441,26 @@ def context_command(args, source):
         command.extend(["--version", source["version"], "--python", str(python)])
     elif args.version is not None:
         command.extend(["--version", args.version])
+    return command
 
-    # Give the source installer's absolute imports only verified files. Never
-    # import from the target checkout or ship the CLI environment as a runtime.
+
+def run_payload(args, source):
+    # Both scripts use absolute imports. Stage only verified modules, ignore
+    # PYTHONPATH and keep the caller's cwd for Git knowledge discovery.
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         for name, expected in source["context"]["files"].items():
             data = (HERE / "context" / name).read_bytes()
             require(digest(data) == expected, f"modified context resource: {name}")
             (root / name).write_bytes(data)
+        python = [sys.executable, "-EsB"]
+        if args.group == "knowledge":
+            # argparse derives usage and error messages from the script basename.
+            entry = (root / "knowledge_binding.py").rename(root / f"{NAME} knowledge")
+            return subprocess.run([*python, entry, args.action, *args.options]).returncode
         (root / "wheel-source.json").write_text(json.dumps(source))
-        return subprocess.run([sys.executable, "-EsB", str(root / "install_project_context.py"),
-                               *command], cwd=root).returncode
+        return subprocess.run([*python, root / "install_project_context.py",
+                               *context_arguments(args, source)], cwd=root).returncode
 
 
 def main(argv=None):
@@ -465,6 +473,12 @@ def main(argv=None):
                                                   help="durable Python with tomllib or tomli")
     operations.add_parser("check").add_argument("--version")
     operations.add_parser("rollback").add_argument("--version", required=True)
+    knowledge = groups.add_parser("knowledge", help="bind and query project knowledge, optionally save private drafts")
+    # Keep the source parser and its JSON/exit codes. Publishing and maintaining
+    # authoritative content require a full checkout and are not CLI operations.
+    knowledge.add_argument("action", choices=("plan", "apply", "resolve", "discover", "read",
+                                              "check", "disable", "restore", "capture", "feedback"))
+    knowledge.add_argument("options", nargs=argparse.REMAINDER, help="use ACTION --help for options")
     skills = groups.add_parser("skills")
     actions = skills.add_subparsers(dest="action", required=True)
     actions.add_parser("list")
@@ -477,8 +491,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         source = resources()
-        if args.group == "context":
-            return context_command(args, source)
+        if args.group in ("context", "knowledge"):
+            return run_payload(args, source)
         if args.action == "list":
             for name, package in sorted(source["packages"].items()):
                 print(f"{name} source={package['source']} revision={source['revision']} "
