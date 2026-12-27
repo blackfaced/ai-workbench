@@ -7,7 +7,7 @@
 
 ## Skill installation scope
 
-无需克隆 AIWB。用 `uvx aiwb-tools@0.3.0 skills list` 查看可用的 Skill，或用 `uv tool install aiwb-tools==0.3.0` 从 [PyPI](https://pypi.org/project/aiwb-tools/0.3.0/) 持久安装 CLI。[aiwb-tools 使用指南](aiwb-tools.md)介绍多 Skill 安装、检查、撤销和版本回滚。该 CLI 与用户级 `setup-aiwb` 分开发行。
+无需克隆 AIWB。用 `uvx aiwb-tools@0.4.0 skills list` 查看可用的 Skill，或用 `uv tool install aiwb-tools==0.4.0` 从 [PyPI](https://pypi.org/project/aiwb-tools/0.4.0/) 持久安装 CLI。[aiwb-tools 使用指南](aiwb-tools.md)介绍多 Skill 安装、检查、撤销和版本回滚。该 CLI 与用户级 `setup-aiwb` 分开发行。
 
 要按项目声明配置 Codex 和 Trae，请单独[安装项目上下文固定入口](aiwb-tools.md#项目上下文)。安装后，即使清除 uv 缓存，也能通过 `~/.local/bin/setup-aiwb-context` 离线预览、应用、检查和恢复项目配置。
 
@@ -30,7 +30,7 @@ For client loading and worktree verification, use the [Kimi and MiniMax validati
 
 ## 按需读取项目知识
 
-已有 `aiwb-tools 0.4.0` 本地 wheel 时，按[项目知识指南](project-knowledge.md#用-040-本地候选管理绑定)单独绑定、读取、核验和停用知识，无需克隆 AIWB 或安装固定入口。正式版 0.3.0 暂无 `knowledge` 命令。已有 AIWB 源码时，也可用 [project_knowledge.py](project-knowledge.md) 直接查询指定目录。
+用 `uvx aiwb-tools@0.4.0 knowledge --help` 查看命令，或在持久安装后运行 `aiwb-tools knowledge --help`。按[项目知识指南](project-knowledge.md#用-aiwb-tools-管理绑定)绑定、读取、核验、停用和恢复知识，无需安装固定入口。绑定默认只读，写入私人草稿需单独授权。已有 AIWB 源码时，也可用 [project_knowledge.py](project-knowledge.md#使用源码直接查询) 直接查询指定目录。
 
 ## cc-dispatch 固定版本入口
 
