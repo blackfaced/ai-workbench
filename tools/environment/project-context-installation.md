@@ -1,10 +1,17 @@
 # Project context: fixed-version installation and maintenance
 
-This candidate extends [ADR 0013](../../decisions/0013-project-owned-agent-context.md); [ADR 0014](../../decisions/0014-project-context-declaration.md) records the safety and compatibility contract. It never starts an agent loop or installs a worktree hook.
+The project context installer implements [ADR 0013](../../decisions/0013-project-owned-agent-context.md). [ADR 0014](../../decisions/0014-project-context-declaration.md) records the safety and compatibility contract. Installation leaves agent sessions and worktree hooks untouched.
 
 ## Install only the tool
 
-For the unpublished 0.3.0 wheel, follow the [local install and offline checks](aiwb-tools.md#030-本地候选的项目上下文). The package and source installers share the same fixed entry and release ledger. Keep a durable Python interpreter outside the CLI installation and uv cache.
+Install [aiwb-tools 0.3.0 from PyPI](https://pypi.org/project/aiwb-tools/0.3.0/) without cloning AIWB. Use Git, uv and a durable Python 3.11+ interpreter outside the CLI installation and uv cache.
+
+```sh
+uvx aiwb-tools@0.3.0 context install --python "$(command -v python3.11)"
+uvx aiwb-tools@0.3.0 context check --version 0.3.0
+```
+
+For a persistent CLI, run `uv tool install aiwb-tools==0.3.0` and replace `uvx aiwb-tools@0.3.0` above with `aiwb-tools`. See [project context](aiwb-tools.md#项目上下文) for offline use and [local rehearsal](aiwb-tools.md#维护者本地演练) for an isolated wheel test. The package and source installers share the same fixed entry and release ledger.
 
 For a reviewed AIWB source revision, run these commands from the repository root.
 
@@ -17,7 +24,14 @@ The fixed entry is `~/.local/bin/setup-aiwb-context`. Releases and the installat
 
 `check` verifies the executable entry and reports the active `version`, manifest `release_sha256`, available `startup_modes` and registered `previous` rollback candidate, if any. Add `--version <expected-version>` to make a different active version fail the check. The source commit, dirty flag and payload hashes identify each release.
 
-Use a new immutable version for an upgrade. Repeating an install of the active version with the same payload keeps the previous rollback candidate. To select a retained version, pass its name explicitly.
+Use a new immutable version for an upgrade. Repeating an install of the active version with the same payload keeps the previous rollback candidate. To switch to a retained version, set `previous` to the version reported by `context check`. A first install reports `null` and has no rollback target.
+
+```sh
+uvx aiwb-tools@0.3.0 context rollback --version "$previous"
+uvx aiwb-tools@0.3.0 context check --version "$previous"
+```
+
+From a source checkout, use the same retained version with the source installer.
 
 ```sh
 python3.11 tools/environment/install_project_context.py rollback --version <retained-version>

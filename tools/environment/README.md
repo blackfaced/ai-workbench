@@ -7,7 +7,9 @@
 
 ## Skill installation scope
 
-无需克隆 AIWB。运行 `uvx aiwb-tools@0.2.0 skills list` 查看可用的 Skill，或用 `uv tool install aiwb-tools==0.2.0` 从 PyPI 持久安装 CLI。[aiwb-tools 使用指南](aiwb-tools.md)介绍多 Skill 预览、安装、检查、撤销，以及从 0.1.0 升级和回滚。该 CLI 与用户级 `setup-aiwb` 分开发行。[0.3.0 本地候选](aiwb-tools.md#030-本地候选的项目上下文)提供独立的项目上下文入口，尚未发布到 PyPI。
+无需克隆 AIWB。用 `uvx aiwb-tools@0.3.0 skills list` 查看可用的 Skill，或用 `uv tool install aiwb-tools==0.3.0` 从 [PyPI](https://pypi.org/project/aiwb-tools/0.3.0/) 持久安装 CLI。[aiwb-tools 使用指南](aiwb-tools.md)介绍多 Skill 安装、检查、撤销和版本回滚。该 CLI 与用户级 `setup-aiwb` 分开发行。
+
+要按项目声明配置 Codex 和 Trae，请单独[安装项目上下文固定入口](aiwb-tools.md#项目上下文)。安装后，即使清除 uv 缓存，也能通过 `~/.local/bin/setup-aiwb-context` 离线预览、应用、检查和恢复项目配置。
 
 Before asking for credentials or identifiers, use the opt-in
 [managed configuration preflight](managed-preflight.md) in the actual task environment.
