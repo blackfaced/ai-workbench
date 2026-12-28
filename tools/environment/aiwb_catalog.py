@@ -2,6 +2,8 @@
 import hashlib
 import re
 
+ENVIRONMENT_FILES = ("env.py", "external_profile.py")
+
 
 # Only this published release can be migrated. A matching directory is not
 # sufficient: the old per-project receipt must also prove file identities.
@@ -45,19 +47,26 @@ def validate(manifest, number, read):
     packages, pins = manifest["packages"], manifest["references"]
     require(manifest["version"] == number and re.fullmatch("[0-9a-f]{40}", manifest["revision"])
             and packages and not packages.keys() & pins.keys(), "invalid distribution manifest")
-    if number != "0.2.0":
-        context = manifest["context"]
-        files = context["files"]
-        require(context["license"] == "Apache-2.0" and isinstance(context["dirty"], bool)
-                and {"install_project_context.py", "project_context.py", "context_release.py",
+    groups = [] if number == "0.2.0" else ["context"]
+    if number not in ("0.2.0", "0.3.0", "0.4.0"):
+        groups.append("environment")
+    for group in groups:
+        runtime = manifest[group]
+        files = runtime["files"]
+        if group == "environment":
+            require(set(files) == set(ENVIRONMENT_FILES), "invalid environment module list")
+        else:
+            require({"install_project_context.py", "project_context.py", "context_release.py",
                      "knowledge_binding.py", "project_knowledge.py", "knowledge_drafts.py",
-                     "execution_policy.py", "context_io.py", "context_declaration.py"} <= files.keys()
-                and files.keys() == context["mapping"].keys(), "invalid context manifest")
+                     "execution_policy.py", "context_io.py", "context_declaration.py"} <= files.keys(),
+                    "invalid context manifest")
+        require(runtime["license"] == "Apache-2.0" and isinstance(runtime["dirty"], bool)
+                and files.keys() == runtime["mapping"].keys(), f"invalid {group} manifest")
         for name, expected in files.items():
             require(re.fullmatch(r"[a-z][a-z0-9_]*\.py", name)
-                    and context["mapping"][name] == "tools/environment/" + name,
-                    f"invalid context mapping: {name}")
-            require(digest(read("context/" + name)) == expected, f"modified context resource: {name}")
+                    and runtime["mapping"][name] == "tools/environment/" + name,
+                    f"invalid {group} mapping: {name}")
+            require(digest(read(group + "/" + name)) == expected, f"modified {group} resource: {name}")
     for name in [*packages, *pins]:
         require(re.fullmatch("[a-z0-9]+(-[a-z0-9]+)*", name), "invalid package name")
     closure(packages, packages)

@@ -15,7 +15,7 @@ from zipfile import ZipFile
 from build_setup_aiwb import build_wheel, finalize_wheel
 from env import parse_frontmatter_text, render_skill, selected_components
 from install_project_context import FILES as CONTEXT_FILES
-from aiwb_catalog import LEGACY, validate
+from aiwb_catalog import ENVIRONMENT_FILES, LEGACY, validate
 from setup_aiwb.cli import fetch_baseline
 from project_skill_packages import PinnedSource, active_package, dependency_pin, validate_references
 from release_setup_aiwb import (HERE, ROOT, check_ref, filename, output, published, report,
@@ -27,6 +27,7 @@ SKILL = "test-design"
 PREVIOUS_SHA = "9b7f7e23157f0fac66f73b083b668d4f5976a309148ad3adba07e9090ab561d2"
 SKILLS_SHA = "ce2c30090dd68d9d843e8e75e1f5d31374f3c38953e4019215858223847d6a87"
 CONTEXT_SHA = "680dd543fe7499d42c567af929db29d50280fb94c12621ce745a5be10f9165a9"
+KNOWLEDGE_SHA = "7ff2fe0b4de874320bf1747e0fd41a782a78647a2d33e9196119ced59959e924"
 ROOTS = [SKILL, "deliver-spec"]
 VERIFIER = "skills/setup-aiwb/scripts/verify_matt_baseline.py"
 CODE = {"__init__.py": "aiwb_tools/cli.py", "_io.py": "context_io.py", "catalog.py": "aiwb_catalog.py"}
@@ -59,26 +60,30 @@ def pinned_files(root, revision, *, local=False):
     manifest = dict(version=number, revision=revision, packages=packages, references=pins)
     payload = {f"skills/{name}/{path}": data for name, resources in files.items()
                for path, data in resources.items()}
-    mapping = {name: "tools/environment/" + name for name in CONTEXT_FILES}
-    context = {name: source.read(path) for name, path in mapping.items()}
-    # A rehearsal may include uncommitted runtime fixes. Release events always
-    # take every byte from the Git revision, never from the rehearsal overlay.
-    dirty = False
-    if local:
-        for name in context:
-            path = HERE / name
-            require(not path.is_symlink(), f"unexpected local context symlink: {name}")
-            data = path.read_bytes()
-            if context[name] != data:
-                context[name] = data
-                dirty = True
-    manifest["context"] = dict(files={n: sha(data) for n, data in context.items()},
-                               mapping=mapping, license="Apache-2.0", dirty=dirty)
-    payload.update({"context/" + n: data for n, data in context.items()})
+    for group, names in (("context", CONTEXT_FILES), ("environment", ENVIRONMENT_FILES)):
+        mapping = {name: "tools/environment/" + name for name in names}
+        files = {}
+        dirty = False
+        for name, path in mapping.items():
+            # Only untagged rehearsals can use new or edited local modules.
+            if local:
+                file = HERE / name
+                require(file.is_file() and not file.is_symlink(), f"invalid local {group} file: {name}")
+                data = file.read_bytes()
+                try:
+                    dirty |= source.read(path) != data
+                except ValueError:
+                    dirty = True
+            else:
+                data = source.read(path)
+            files[name] = sha(data)
+            payload[group + "/" + name] = data
+        manifest[group] = dict(files=files, mapping=mapping, license="Apache-2.0", dirty=dirty)
     validate(manifest, number, payload.__getitem__)
     payload["source.json"] = (json.dumps(manifest, sort_keys=True) + "\n").encode()
     payload["_tree.py"] = source.read(VERIFIER)
-    payload.update({dest: (HERE / src).read_bytes() for dest, src in CODE.items()})
+    for dest, src in CODE.items():
+        payload[dest] = (HERE / src).read_bytes() if local else source.read("tools/environment/" + src)
     return payload
 
 
@@ -93,7 +98,11 @@ def stage(root, revision, dest, *, local=False):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
     (dest / "LICENSE").write_bytes(PinnedSource(root, revision).read("LICENSE"))
-    shutil.copyfile(HERE / MODULE / "pyproject.toml", dest / "pyproject.toml")
+    metadata = (HERE / MODULE / "pyproject.toml").read_bytes()
+    if not local:
+        require(metadata == PinnedSource(root, revision).read("tools/environment/aiwb_tools/pyproject.toml"),
+                "metadata differs from revision")
+    (dest / "pyproject.toml").write_bytes(metadata)
 
 
 def inspect_wheel(wheel, number, revision=None, *, local=False):
@@ -121,6 +130,9 @@ def inspect_wheel(wheel, number, revision=None, *, local=False):
                 require(local or not source["context"]["dirty"], "dirty context in release wheel")
                 require(set(source["context"]["files"]) == set(CONTEXT_FILES), "incomplete context payload")
                 expected.update(MODULE + "/context/" + n for n in CONTEXT_FILES)
+                if version_tuple(number) >= (0, 5, 0):
+                    require(local or not source["environment"]["dirty"], "dirty environment in release wheel")
+                    expected.update(MODULE + "/environment/" + n for n in ENVIRONMENT_FILES)
             expected.update(MODULE + "/" + n for n in (*CODE, "_tree.py", "source.json"))
             expected.update(f"{MODULE}/skills/{name}/{n}" for name, pkg in source["packages"].items()
                             for n in pkg["files"])
@@ -160,7 +172,9 @@ def smoke(number, source, wheel=None):
         previous_context = None
         if "context" in source:
             baseline(fixtures, "0.2.0", SKILLS_SHA)
-            if version_tuple(number) >= (0, 4, 0):
+            if version_tuple(number) >= (0, 5, 0):
+                previous_context = baseline(fixtures, "0.4.0", KNOWLEDGE_SHA)
+            elif version_tuple(number) >= (0, 4, 0):
                 previous_context = baseline(fixtures, "0.3.0", CONTEXT_SHA)
             exercise(number, source, fixtures, wheel, fresh_context=True)
         exercise(number, source, fixtures, wheel, previous_context=previous_context)
@@ -182,14 +196,17 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_c
             else:
                 env["UV_DEFAULT_INDEX"] = "https://pypi.org/simple"
 
-            def run(cmd, expected=0, *, stdin=None):
-                result = subprocess.run(cmd, cwd=project, env=env, text=True, capture_output=True,
+            def run(cmd, expected=0, *, stdin=None, cwd=project, extra_path=None):
+                child = env if extra_path is None else dict(env, PATH=str(extra_path) + os.pathsep + env["PATH"])
+                result = subprocess.run(cmd, cwd=cwd, env=child, text=True, capture_output=True,
                                         input=stdin, timeout=120)
                 require(result.returncode == expected, f"{cmd[0]} {cmd[-1]} exit {result.returncode}: "
                         + result.stderr[-500:])
                 return result.stdout + result.stderr
 
-            run(["git", "init", "-q"])
+            machine = "environment" in source and not fresh_context
+            if not machine:
+                run(["git", "init", "-q"])
             (project / "README.md").write_text("unrelated\n")
             initial = snapshot(project)
             local = base / wheel.name if wheel else None
@@ -202,6 +219,11 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_c
                 command = ["uvx", "--from", str(local), NAME] if wheel else ["uvx", f"{NAME}@{number}"]
 
             require(snapshot(project) == initial, "CLI installation modified project")
+            if machine:
+                environment_smoke(run, command, home, cache)
+                require(snapshot(project) == initial, "machine maintenance changed working directory")
+                run(["git", "init", "-q"])
+                initial = snapshot(project)
             if fresh_context:
                 fresh_install(run, command, project, home, source, local, env)
                 continue
@@ -209,6 +231,8 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_c
             if previous_context:
                 knowledge_smoke(run, command, project, home, cache)
                 initial = snapshot(project)
+                if persistent and "environment" in source:
+                    cli_cycle(run, command, project, home, fixtures, local, number)
 
             def skill(action, *args, expected=0):
                 return run([*command, "skills", action, "--only", SKILL, *args], expected)
@@ -279,6 +303,103 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_c
 
             if "context" in source:
                 recovery(run, command, project, home, source, fixtures, previous_context)
+
+
+def environment_smoke(run, command, home, cache):
+    """No checkout, launcher, personal profile or access to a real user's configuration."""
+    target = home / ".config/aiwb-demo/settings.conf"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("theme=dark\n")
+    profile = home / "demo.json"
+    block = dict(id="demo-block", type="config_block", path="~/.config/aiwb-demo/settings.conf",
+                 body=["color=auto"])
+    tool = dict(id="demo-tool", type="tool", bin="aiwb-demo-missing", owner="user", required=True)
+    profile.write_text(json.dumps(dict(profile="demo", components=[block, tool])))
+    state = home / ".ai-workbench/environment"
+    require(not state.exists(), "CLI installation created environment state")
+
+    def op(action, *ids, expected=0, extra_path=None):
+        only = [arg for cid in ids for arg in ("--only", cid)]
+        return run([*command, "env", action, "--profile-file", profile, *only], expected, extra_path=extra_path)
+
+    def apply():
+        output = op("apply", block["id"])
+        return next(line.split("=", 1)[1] for line in output.splitlines() if line.startswith("backup="))
+
+    initial = snapshot(home)
+    require("demo-tool" not in op("plan", block["id"]), "unselected tool was probed")
+    op("check", block["id"], expected=1)
+    require("no verified" in op("plan", tool["id"]), "missing tool looked installable")
+    for action in ("check", "apply"):
+        op(action, tool["id"], expected=1)
+    require(snapshot(home) == initial, "preview or blocked tool changed home")
+    binary = home / "bin" / tool["bin"]
+    binary.parent.mkdir(exist_ok=True)
+    binary.write_text('#!/bin/sh\ntouch "$HOME/unexpected-probe"\n')
+    binary.chmod(0o700)
+    profile.write_text(json.dumps(dict(profile="demo", components=[block, tool], user_bin_dirs=["~/bin"])))
+    require("not visible" in op("check", tool["id"], expected=1), "did not diagnose PATH")
+    require(str(binary) in op("check", tool["id"], extra_path=binary.parent)
+            and not (home / "unexpected-probe").exists(), "tool not found or executed")
+    binary.unlink()
+    first = apply()
+    if cache.exists():
+        shutil.rmtree(cache)
+    installed = snapshot(home)
+    op("check", block["id"])
+    require("unchanged" in op("apply", block["id"]) and snapshot(home) == installed,
+            "non-idempotent configuration")
+    with target.open("a") as stream:
+        stream.write("font=mono\n")
+    undo = [*command, "env", "restore", "--backup", first]
+    edited = snapshot(home)
+    run([*undo, "--dry-run"], cwd=home)
+    require(snapshot(home) == edited, "restore preview modified home")
+    run(undo, cwd=home)
+    require(target.read_text() == "theme=dark\nfont=mono\n" and
+            not json.loads((state / "state.json").read_text())["components"], "first reversal failed")
+    require("change [demo-block]" in op("plan", block["id"]), "missing change after restore")
+    mixed = op("apply", block["id"], tool["id"], expected=1)
+    require("blocked [demo-tool]" in mixed and "backup=" in mixed, "lost partial apply result")
+    op("check", block["id"])
+    original = target.read_bytes()
+    profile.write_text(profile.read_text().replace("color=auto", "color=always"))
+    update = apply()
+    require("color=always" in target.read_text(), "update not applied")
+    applied = target.read_bytes()
+    target.write_bytes(applied.replace(b"color=always", b"color=user"))
+    edited = snapshot(home)
+    for options in (["--dry-run"], []):
+        run([*command, "env", "restore", "--backup", update, *options], 1)
+        require(snapshot(home) == edited, "restore ignored user edit")
+    target.write_bytes(applied)
+    run([*command, "env", "restore", "--backup", update])
+    profile.write_text(profile.read_text().replace("color=always", "color=auto"))
+    op("check", block["id"])
+    require(target.read_bytes() == original, "configuration update did not roll back")
+    report(f"PASS {Path(command[0]).name} external Profile, selective maintenance, PATH, missing tool, "
+           "mixed result, cache eviction, user edits and first/update restore")
+
+
+def cli_cycle(run, command, project, home, fixtures, local, number):
+    """Changing the installed CLI must leave all separately managed data alone."""
+    old = fixtures / filename("0.4.0", NAME)
+    target = local or f"{NAME}=={number}"
+    paths = (project, home / ".local/state/setup-aiwb/knowledge", home / ".ai-workbench/environment",
+             home / ".config/aiwb-demo")
+    def managed():
+        return [snapshot(path) for path in paths] + [(home / "demo.json").read_bytes()]
+
+    original = managed()
+    require(all(original), "missing maintenance or project fixture")
+    run(["uv", "tool", "uninstall", NAME])
+    require(not Path(command[0]).exists() and managed() == original, "CLI uninstall modified managed data")
+    for spec, expected in ((old, "0.4.0"), (target, number), (old, "0.4.0"), (target, number)):
+        run(["uv", "tool", "install", "--force", spec])
+        require(f"{NAME} {expected}" in run([*command, "--version"]), "wrong installed CLI")
+        require(managed() == original, "CLI switch modified managed data")
+    run([*command, "env", "check", "--profile-file", home / "demo.json", "--only", "demo-block"])
+    report(f"PASS installed CLI uninstall, 0.4.0 -> {number} -> 0.4.0 -> {number}, project, knowledge and backups stable")
 
 
 def knowledge_smoke(run, command, project, home, cache):
@@ -519,6 +640,7 @@ def main():
         wheel = build_wheel(partial(stage, local=local), args.revision, out)
         source = inspect_wheel(wheel, number, args.revision, local=local)
         report(f"context source_dirty={source['context']['dirty']}")
+        report(f"environment source_dirty={source['environment']['dirty']}")
         digest = sha(wheel.read_bytes())
         output(version=number, digest=digest)
         smoke(number, source, wheel)

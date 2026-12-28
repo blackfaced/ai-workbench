@@ -11,6 +11,8 @@
 
 要按项目声明配置 Codex 和 Trae，请单独[安装项目上下文固定入口](aiwb-tools.md#项目上下文)。安装后，即使清除 uv 缓存，也能通过 `~/.local/bin/setup-aiwb-context` 离线预览、应用、检查和恢复项目配置。
 
+单独维护既有机器上的配置块或检查工具路径，可用 [0.5.0 本地候选的外部 Profile](aiwb-tools.md#用外部-profile-维护既有机器)。该入口要求显式传入文件和组件，支持下方源码 Profile 的声明式子集。PyPI 0.4.0 仍使用上面的项目级命令。
+
 Before asking for credentials or identifiers, use the opt-in
 [managed configuration preflight](managed-preflight.md) in the actual task environment.
 It reports only selected field presence and question/recovery decisions; it does

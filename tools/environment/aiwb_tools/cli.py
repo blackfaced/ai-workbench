@@ -1,4 +1,4 @@
-"""Manage project Skills, knowledge and the standalone context launcher. No network access or client startup."""
+"""Manage project resources and selected machine configuration. No network access or client startup."""
 import argparse
 import base64
 import errno
@@ -449,11 +449,15 @@ def run_payload(args, source):
     # PYTHONPATH and keep the caller's cwd for Git knowledge discovery.
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        for name, expected in source["context"]["files"].items():
-            data = (HERE / "context" / name).read_bytes()
-            require(digest(data) == expected, f"modified context resource: {name}")
+        group = "environment" if args.group == "env" else "context"
+        for name, expected in source[group]["files"].items():
+            data = (HERE / group / name).read_bytes()
+            require(digest(data) == expected, f"modified {group} resource: {name}")
             (root / name).write_bytes(data)
         python = [sys.executable, "-EsB"]
+        if args.group == "env":
+            return subprocess.run([*python, root / "external_profile.py", args.action, *args.options],
+                                  cwd=root).returncode
         if args.group == "knowledge":
             # argparse derives usage and error messages from the script basename.
             entry = (root / "knowledge_binding.py").rename(root / f"{NAME} knowledge")
@@ -467,6 +471,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog=NAME, description=__doc__)
     parser.add_argument("--version", action="version", version=f"{NAME} {version(NAME)}")
     groups = parser.add_subparsers(dest="group", required=True)
+    environment = groups.add_parser("env", help="maintain selected components from a local JSON profile")
+    environment.add_argument("action", choices=("plan", "apply", "check", "restore"))
+    environment.add_argument("options", nargs=argparse.REMAINDER, help="use ACTION --help for options")
     context = groups.add_parser("context", help="manage the standalone setup-aiwb-context entry")
     operations = context.add_subparsers(dest="action", required=True)
     operations.add_parser("install").add_argument("--python", default=sys.executable,
@@ -491,7 +498,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         source = resources()
-        if args.group in ("context", "knowledge"):
+        if args.group in ("context", "knowledge", "env"):
             return run_payload(args, source)
         if args.action == "list":
             for name, package in sorted(source["packages"].items()):
