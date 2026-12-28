@@ -2,19 +2,19 @@
 
 ## 用 aiwb-tools 管理绑定
 
-准备 Git、uv 和 Python 3.9+，即可用 [PyPI 上的 aiwb-tools 0.4.0](https://pypi.org/project/aiwb-tools/0.4.0/) 管理项目知识。无需克隆 AIWB 或安装 `setup-aiwb-context`。以下示例使用 Bash，两种入口任选一种，在同一终端继续操作。
+准备 Git、uv 和 Python 3.9+，即可用 [PyPI 上的 aiwb-tools 0.5.0](https://pypi.org/project/aiwb-tools/0.5.0/) 管理项目知识。无需克隆 AIWB 或安装 `setup-aiwb-context`。以下示例使用 Bash，两种入口任选一种，在同一终端继续操作。
 
 **临时运行**时，用 `uvx` 获取指定版本。清除 uv 缓存后再次运行需要重新获取该版本。
 
 ```bash
-k=(uvx aiwb-tools@0.4.0 knowledge)
+k=(uvx aiwb-tools@0.5.0 knowledge)
 "${k[@]}" --help
 ```
 
-**持久安装**后，清除 uv 缓存仍可直接运行。确保 uv 工具目录在 `PATH` 中，已安装 0.4.0 可跳过第一行。
+**持久安装**后，清除 uv 缓存仍可直接运行。确保 uv 工具目录在 `PATH` 中，已安装 0.5.0 可跳过第一行。
 
 ```bash
-uv tool install aiwb-tools==0.4.0
+uv tool install aiwb-tools==0.5.0
 k=(aiwb-tools knowledge)
 "${k[@]}" --help
 ```
