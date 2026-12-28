@@ -83,7 +83,7 @@ printf '%s\n' "$note" | "${k[@]}" feedback "${item[@]}" --entrypoint public --ev
 
 ### 本地 wheel 演练
 
-维护者可按[本地演练](aiwb-tools.md#维护者本地演练)构建候选。将 `wheel` 设为已核验的 `aiwb_tools-0.4.0-py3-none-any.whl` 的绝对路径，先按[隔离终端说明](aiwb-tools.md#用本地-wheel-验证离线启动)设置 HOME 和 uv 目录。在该终端中任选一种入口，然后用临时 Git 项目重放[绑定、读取和核验](#绑定读取和核验)。临时运行须保留 wheel 副本。
+维护者可按[本地演练](aiwb-tools.md#维护者本地演练)构建候选。将 `wheel` 设为已核验的候选 wheel 的绝对路径，先按[隔离终端说明](aiwb-tools.md#用本地-wheel-验证离线启动)设置 HOME 和 uv 目录。在该终端中任选一种入口，然后用临时 Git 项目重放[绑定、读取和核验](#绑定读取和核验)。临时运行须保留 wheel 副本。
 
 ```bash
 # 临时运行

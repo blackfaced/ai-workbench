@@ -185,7 +185,7 @@ def open_safe_dir(dir_path, create=False, mode=0o777, stop_at=None):
 def read_file_in_dir(dir_fd, name):
     """在已校验的目录描述符内以 O_NOFOLLOW 读取普通文件，返回 (bytes, stat_result)。"""
     _validate_entry_name(name)
-    fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+    fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
     with os.fdopen(fd, "rb") as handle:
         st = os.fstat(handle.fileno())
         if not stat.S_ISREG(st.st_mode):
@@ -199,8 +199,23 @@ def _default_file_mode():
     return 0o666 & ~mask
 
 
+_UNSET = object()
+
+
+def require_unchanged(dir_fd, name, expected):
+    """Recheck the exact input after saving a backup and immediately before replacement."""
+    try:
+        current, info = read_file_in_dir(dir_fd, name)
+        if info.st_nlink != 1:
+            raise RuntimeError("refusing to replace a hard link")
+    except FileNotFoundError:
+        current = None
+    if current != expected:
+        raise RuntimeError("file changed before replacement")
+
+
 def atomic_write_in_dir(dir_fd, name, data_bytes, mode=None, allow_replace_symlink=False,
-                        prefix=".aiwb-env-", fsync=False, utime_ns=None):
+                        prefix=".aiwb-env-", fsync=False, utime_ns=None, expected=_UNSET):
     """在已校验的目录描述符内完成临时文件写入、原子替换和异常清理。"""
     _validate_entry_name(name)
     existing_st = None
@@ -259,6 +274,8 @@ def atomic_write_in_dir(dir_fd, name, data_bytes, mode=None, allow_replace_symli
                     raise RuntimeError("%s 在写入前变成符号链接，拒绝覆盖" % name)
             except FileNotFoundError:
                 pass
+        if expected is not _UNSET:
+            require_unchanged(dir_fd, name, expected)
         os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         replaced = True
     finally:
@@ -500,7 +517,7 @@ class Backup(object):
             )
 
     def save(self, path, component=None, kind="file", block=None, created_dir=None,
-             created_dirs=None, state_before=None, backup_mode=None, src_dir_fd=None):
+             created_dirs=None, state_before=None, backup_mode=None, src_dir_fd=None, transition=None):
         """写入前登记现状。路径不存在也要登记 —— 首装的撤销全靠这条。
 
         `state_before` 记的是「这次写入之前，安装记录里关于它的那条」：
@@ -549,6 +566,13 @@ class Backup(object):
                     _inspect(fd)
         except FileNotFoundError:
             entry["existed"] = False
+        if transition is not None:
+            # A journaled block has a known result. Persist a complete v2 entry
+            # in one pass so an interrupted batch remains usable.
+            before, after = transition
+            if raw_bytes != before or entry["kind"] != kind:
+                raise RuntimeError("file changed before backup")
+            entry["sha256_after_apply"] = hashlib.sha256(after).hexdigest()
         if raw_bytes is not None:
             flat = "%03d_%s" % (len(self.entries), path.lstrip("/").replace("/", "_"))
             target_mode = backup_mode if backup_mode is not None else stat.S_IMODE(src_st.st_mode)
@@ -642,11 +666,11 @@ class Plan(object):
 
 
 class Context(object):
-    def __init__(self, profile, profile_name):
+    def __init__(self, profile, profile_name, *, state=None):
         self.profile = profile
         self.name = profile_name
         self.shell = profile.get("shell", "/bin/sh")
-        self.state = load_state()
+        self.state = load_state() if state is None else state
         self.backup = Backup()
         self.resolved = {}
         self.versions = {}
@@ -717,7 +741,8 @@ def extract_block(text, begin, end):
     return "\n".join(tail[:tail.index(end)])
 
 
-def write_block(path, begin, end, body, insert_before_re, ctx, component):
+def write_block(path, begin, end, body, insert_before_re, ctx, component, *,
+                verify=None, journal=None):
     abs_path = os.path.abspath(path)
     parent = os.path.dirname(abs_path)
     name = os.path.basename(abs_path)
@@ -736,16 +761,25 @@ def write_block(path, begin, end, body, insert_before_re, ctx, component):
                 if not stat.S_ISREG(st.st_mode):
                     raise RuntimeError("%s 不是普通文件，拒绝写入" % path)
                 raw_bytes, _ = read_file_in_dir(dir_fd, name)
-                lines = raw_bytes.decode("utf-8").splitlines()
+                original = raw_bytes.decode("utf-8")
             except FileNotFoundError:
-                lines = []
+                raw_bytes = None
+                original = None
+            if verify:
+                reason = verify(original)
+                if reason:
+                    raise RuntimeError(reason)
+            text = original or ""
+            lines = text.splitlines()
+            raw_lines = text.splitlines(keepends=True)
             previous_body = extract_block("\n".join(lines), begin, end)
-            block = [begin] + body.split("\n") + [end]
+            newline = "\r\n" if "\r\n" in text else "\n"
+            block = newline.join([begin, *body.split("\n"), end]) + newline
             inserted_blank_after = False
             if begin in lines and end in lines[lines.index(begin) + 1:]:
                 start = lines.index(begin)
                 stop = lines.index(end, start + 1)
-                lines[start:stop + 1] = block
+                raw_lines[start:stop + 1] = [block]
             elif insert_before_re:
                 pattern = re.compile(insert_before_re)
                 hit = None
@@ -756,12 +790,15 @@ def write_block(path, begin, end, body, insert_before_re, ctx, component):
                 if hit is None:
                     # 宁可失败也不要插错位置：dev-a 的守卫位置决定这个块有没有效果。
                     raise RuntimeError("insert_before_re %r 在 %s 里没有命中，拒绝盲插" % (insert_before_re, path))
-                lines[hit:hit] = block + [""]
+                raw_lines[hit:hit] = [block, newline]
                 inserted_blank_after = True
             else:
-                if lines and lines[-1].strip():
-                    lines.append("")
-                lines.extend(block)
+                if text and not text.endswith(("\n", "\r")):
+                    raw_lines.append(newline)
+                if not journal and lines and lines[-1].strip():
+                    raw_lines.append(newline)
+                raw_lines.append(block)
+            updated = "".join(raw_lines).encode("utf-8")
             entry = ctx.backup_save(
                 path, component=component, kind="config_block",
                 created_dir=(created_dirs[-1] if created_dirs else None),
@@ -769,15 +806,17 @@ def write_block(path, begin, end, body, insert_before_re, ctx, component):
                 block={"begin": begin, "end": end,
                        "previous_body": previous_body,
                        "inserted_blank_after": inserted_blank_after,
-                       "applied_body": None},
-                src_dir_fd=dir_fd,
+                       "applied_body": body if journal else None},
+                src_dir_fd=dir_fd, transition=(raw_bytes, updated) if journal else None,
             )
-            atomic_write_in_dir(
-                dir_fd, name, ("\n".join(lines) + "\n").encode("utf-8"),
-                allow_replace_symlink=False, prefix=".aiwb-env-",
-            )
-            wrote = True
-            ctx.backup.mark_written(entry, src_dir_fd=dir_fd)
+            with journal(entry, updated) if journal else contextlib.nullcontext():
+                atomic_write_in_dir(
+                    dir_fd, name, updated, expected=raw_bytes if journal else _UNSET,
+                    allow_replace_symlink=False, prefix=".aiwb-env-",
+                )
+                wrote = True
+            if not journal:
+                ctx.backup.mark_written(entry, src_dir_fd=dir_fd)
     finally:
         if not wrote and created_dirs:
             safe_rmdir_empty(reversed(created_dirs))
@@ -811,7 +850,7 @@ def guarded(ctx, plan, cid, path, actual):
     return reason
 
 
-def plan_config_block(comp, ctx, plan):
+def plan_config_block(comp, ctx, plan, *, verify=None, journal=None):
     cid = comp["id"]
     path = expand(comp["path"])
     begin, end = block_markers(comp)
@@ -833,12 +872,24 @@ def plan_config_block(comp, ctx, plan):
         plan.block(cid, "%s 是符号链接（-> %s），受管块不顺着链接改写外部文件（--force 也不接管）"
                    % (path, os.readlink(path)))
         return
-    text = read_text(path) if os.path.isfile(path) else ""
-    current = extract_block(text, begin, end)
+    if verify:
+        try:
+            with open_safe_dir(os.path.dirname(path)) as (fd, _):
+                raw, _ = read_file_in_dir(fd, os.path.basename(path))
+                text = raw.decode("utf-8")
+        except FileNotFoundError:
+            text = None
+        reason = verify(text)
+        if reason:
+            plan.block(cid, reason)
+            return
+    else:
+        text = read_text(path) if os.path.isfile(path) else ""
+    current = extract_block(text or "", begin, end)
     plan.observe(cid, [
         "文件：%s%s" % (path, "" if os.path.isfile(path) else "（不存在）"),
         "受管块：%s" % ("存在" if current is not None else "缺失"),
-        "为什么受管：%s" % comp.get("why", "(未写)"),
+        "owner=%s" % comp.get("owner", "ai-workbench") if verify else "为什么受管：%s" % comp.get("why", "(未写)"),
     ])
     if current is not None and current == desired:
         plan.note(cid, "受管块已是目标形态")
@@ -855,9 +906,11 @@ def plan_config_block(comp, ctx, plan):
         summary = "写入受管块 → %s（%s）" % (path, where)
 
     def action():
-        write_block(path, begin, end, desired, comp.get("insert_before_re"), ctx, cid)
-        ctx.record(cid, {"path": path, "sha256_after_apply": sha256_text(desired),
-                         "version": None, "owner": comp.get("owner", "ai-workbench")})
+        write_block(path, begin, end, desired, comp.get("insert_before_re"), ctx, cid,
+                    verify=verify, journal=journal)
+        if not journal:
+            ctx.record(cid, {"path": path, "sha256_after_apply": sha256_text(desired),
+                             "version": None, "owner": comp.get("owner", "ai-workbench")})
 
     plan.change(cid, summary, action)
 
@@ -1861,13 +1914,15 @@ def selected_components(profile, only):
     return [c for c in profile["components"] if c["id"] in selected]
 
 
-def build_plan(ctx, only):
+def build_plan(ctx, only, *, planners=None):
     components = selected_components(ctx.profile, only)
-    probe_tools(ctx, [c for c in components if c["type"] == "tool"])
+    if planners is None:
+        planners = PLANNERS
+        probe_tools(ctx, [c for c in components if c["type"] == "tool"])
     ctx.planned_ids = set(c["id"] for c in components)
     plan = Plan()
     for comp in components:
-        planner = PLANNERS.get(comp["type"])
+        planner = planners.get(comp["type"])
         if planner is None:
             die("未知组件类型 %r（id=%s）" % (comp["type"], comp["id"]))
         planner(comp, ctx, plan)
@@ -2337,7 +2392,7 @@ def _is_valid_sha256(value):
     return isinstance(value, str) and bool(SHA256_HEX_RE.match(value))
 
 
-def restore_config_block(entry, path, force, log):
+def restore_config_block(entry, path, force, log, *, dry_run=False, journal=None):
     abs_path = os.path.abspath(path)
     bad = symlink_ancestor(abs_path)
     if bad:
@@ -2367,6 +2422,10 @@ def restore_config_block(entry, path, force, log):
             except FileNotFoundError:
                 log("    文件已不存在，跳过")
                 return RESTORE_SKIPPED
+            lines = text.splitlines()
+            if lines.count(block["begin"]) > 1 or lines.count(block["end"]) > 1:
+                log("    跳过：受管块标记重复")
+                return RESTORE_SKIPPED
             body = extract_block(text, block["begin"], block["end"])
             if body is None:
                 log("    受管块已不在文件里，无需回滚")
@@ -2374,22 +2433,39 @@ def restore_config_block(entry, path, force, log):
             if block.get("applied_body") is not None and body != block["applied_body"] and not force:
                 log("    块内容与安装后记录不一致（安装后被改过），跳过；确认要覆盖再加 --force")
                 return RESTORE_SKIPPED
-            lines = text.splitlines()
+            raw_lines = text.splitlines(keepends=True)
             start = lines.index(block["begin"])
             stop = lines.index(block["end"], start + 1)
             if block["previous_body"] is None:
                 cut_to = stop + 1
                 if block.get("inserted_blank_after") and cut_to < len(lines) and not lines[cut_to].strip():
                     cut_to += 1  # 连同当初为它插入的那个空行一起撤掉
-                del lines[start:cut_to]
+                del raw_lines[start:cut_to]
                 log("    删除受管块（安装前它不存在）")
             else:
-                lines[start:stop + 1] = [block["begin"]] + block["previous_body"].split("\n") + [block["end"]]
+                newline = "\r\n" if raw_lines[start].endswith("\r\n") else "\n"
+                raw_lines[start + 1:stop] = [line + newline for line in block["previous_body"].split("\n")]
                 log("    回滚受管块到安装前的正文")
-            atomic_write_in_dir(
-                dir_fd, name, ("\n".join(lines) + "\n").encode("utf-8"),
-                allow_replace_symlink=False, prefix=".aiwb-restore-",
-            )
+            if dry_run:
+                return RESTORE_OK
+            updated = "".join(raw_lines).encode("utf-8")
+            # Undo an added line terminator only when the exact original is proven.
+            if updated.endswith(b"\n"):
+                trim = 2 if updated.endswith(b"\r\n") else 1
+                if hashlib.sha256(updated[:-trim]).hexdigest() == entry.get("sha256"):
+                    updated = updated[:-trim]
+            remove = not entry["existed"] and not updated
+            with journal(entry, raw_bytes, None if remove else updated) if journal else contextlib.nullcontext():
+                if remove:
+                    require_unchanged(dir_fd, name, raw_bytes)
+                    safe_unlink_in_dir(dir_fd, name, expect_symlink=False)
+                else:
+                    atomic_write_in_dir(
+                        dir_fd, name, updated, allow_replace_symlink=False, prefix=".aiwb-restore-",
+                        expected=raw_bytes if journal else _UNSET,
+                    )
+        if remove:
+            safe_rmdir_empty(reversed(_entry_created_dirs(entry)), log)
     except FileNotFoundError:
         log("    文件已不存在，跳过")
         return RESTORE_SKIPPED

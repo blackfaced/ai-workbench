@@ -19,7 +19,7 @@ import release_aiwb_tools as release
 from release_setup_aiwb import published, sha, snapshot
 from test_project_knowledge import AUTH, DECL, ENTRY, IDENTITY, SOURCE
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 NAME = "aiwb-tools"
 SKILL = "test-design"
 WORKFLOW = release.ROOT / ".github/workflows/publish-aiwb-tools.yml"
@@ -41,6 +41,9 @@ class Projects(unittest.TestCase):
         profile = "tools/environment/profiles/home-mac.json"
         names = [profile, "skills/sources.lock.json", "LICENSE", release.VERIFIER]
         names.extend("tools/environment/" + name for name in release.CONTEXT_FILES)
+        names.extend("tools/environment/" + name for name in release.ENVIRONMENT_FILES)
+        names.extend("tools/environment/" + name for name in release.CODE.values())
+        names.append("tools/environment/aiwb_tools/pyproject.toml")
         for component in release.selected_components(json.loads((release.ROOT / profile).read_text()), release.ROOTS):
             names.append(component["body"])
             names.extend(component["clients"]["shared"]["files"].values())
@@ -53,6 +56,8 @@ class Projects(unittest.TestCase):
         cls.revision = git(source, "rev-parse", "HEAD")
         (source / "skills/test-design/SKILL.md").write_text("dirty resource")
         (source / "tools/environment/project_context.py").write_text("dirty renderer")
+        (source / "tools/environment/external_profile.py").write_text("dirty environment")
+        (source / "tools/environment/aiwb_tools/cli.py").write_text("dirty cli")
         with patch.object(release, "package_version", return_value=VERSION):
             release.stage(source, cls.revision, root)
         source.rename(root / "hidden")
@@ -121,6 +126,367 @@ class Projects(unittest.TestCase):
         (self.root / "routes.py").write_text("# fixture\n")
         git(self.root, "add", ".")
         git(self.root, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "seed")
+
+    def environment(self, action, *names, rc=0, **extra):
+        return self.staged("env", action, "--profile-file", self.home / "demo.json",
+                           *(arg for name in names for arg in ("--only", name)),
+                           rc=rc, cwd=self.base, **extra).stdout
+
+    def config(self, *items, **fields):
+        profile = self.home / "demo.json"
+        profile.write_text(json.dumps(dict(profile="demo", components=items, **fields)))
+        return profile
+
+    def backups(self):
+        return sorted((self.home / ".ai-workbench/environment/backups").iterdir())
+
+    def restore_env(self, directory, preview=False, rc=0):
+        return self.staged("env", "restore", "--backup", directory.name,
+                           *(["--dry-run"] if preview else []), rc=rc, cwd=self.base).stdout
+
+    def test_env_explicit_selection_and_static_probes(self):
+        block = dict(type="config_block", id="example", path="~/settings", body=["color=auto"])
+        tool = dict(type="tool", id="tool", owner="user", bin="demo-missing", required=True)
+        profile = self.config(block, tool, user_bin_dirs=["~/bin"])
+        marker = self.home / "ran"
+        (self.base / "env.py").write_text("raise SystemExit(42)")
+        (self.home / "bin").mkdir()
+        initial = snapshot(self.base)
+        self.staged("env", "apply", "--profile-file", profile, rc=2)
+        self.staged("env", "apply", "--only", "example", rc=2)
+        self.staged("env", "apply", "--profile", profile, "--only", "example", rc=2)
+        self.environment("apply", "unknown", rc=2)
+        self.assertNotIn("demo-missing", self.environment("plan", "example", PYTHONPATH=str(self.base)))
+        self.assertIn("no verified", self.environment("plan", "tool"))
+        self.environment("check", "tool", rc=1)
+        self.environment("apply", "tool", rc=1)
+        self.assertEqual(snapshot(self.base), initial)
+        exe = self.home / "bin/demo-missing"
+        exe.write_text(f'#!/bin/sh\ntouch "{marker}"\n')
+        exe.chmod(0o700)
+        self.assertIn("not visible", self.environment("check", "tool", rc=1))
+        self.assertIn(str(exe), self.environment("check", "tool", PATH=str(exe.parent)))
+        self.assertFalse(marker.exists())
+        self.config(dict(block, install_with=["companion"]),
+                    dict(block, id="companion", path="~/extra", opt_in=True, install_with=["tool"]), tool)
+        out = self.environment("apply", "example", "tool", "tool", rc=1)
+        self.assertIn("install_with=companion", out)
+        self.assertIn("blocked [tool]", out)
+        self.assertTrue((self.home / "extra").exists())
+        self.assertTrue((self.home / "settings").exists())
+        backup, = self.backups()
+        self.restore_env(backup)
+        self.assertFalse((self.home / "settings").exists())
+        self.assertFalse((self.home / "extra").exists())
+        self.assertFalse(marker.exists())
+
+    def test_env_invalid_profile_before_any_write(self):
+        block = dict(id="demo", type="config_block", path="~/demo.conf", body=["keep"])
+        other = dict(block, id="second")
+        for items in ([block, dict(other, install_with=["missing"])],
+                      [dict(block, install_with=["second"]), dict(other, install_with=["demo"])]):
+            self.config(*items)
+            before = snapshot(self.base)
+            self.environment("apply", "demo", rc=2)
+            self.assertEqual(snapshot(self.base), before)
+        for items in ([block, block],
+                      [block, dict(other, type="installer")], [block, dict(other, version_cmd="SENSITIVE")],
+                      [dict(block, body=["# ai-workbench:other BEGIN"])], [dict(block, body=["two\nlines"])],
+                      [dict(block, id="x;y")], [dict(block, path="relative")],
+                      [dict(block, path="~/../escape")], [dict(block, path=str(self.base / "outside"))],
+                      [dict(block, path="~/.ai-workbench")],
+                      [dict(block, path="~/.AI-WORKBENCH/Environment/state.json")],
+                      [dict(block, path="~/.ai-workbench/environment/backups/note")],
+                      [dict(block, path="~/demo.json")]):
+            self.config(*items)
+            before = snapshot(self.base)
+            self.environment("apply", "demo", rc=1)
+            self.assertEqual(snapshot(self.base), before)
+        self.config(block, dict(other, path="~/demo.conf/child"))
+        self.environment("apply", "demo", "second", rc=1)
+        self.assertFalse((self.home / "demo.conf").exists())
+        marker = self.home / "should-not-run"
+        for field in ("install_cmd", "update_cmd", "version_cmd"):
+            invalid = dict(id="other", type="tool", bin="demo", owner="user", **{field: f"touch {marker}"})
+            profile = self.config(block, invalid)
+            result = self.staged("env", "apply", "--profile-file", profile, "--only", "demo", rc=1)
+            self.assertIn(field, result.stderr)
+            self.assertNotIn(str(marker), result.stderr)
+            self.assertFalse(marker.exists())
+            self.assertFalse((self.home / "demo.conf").exists())
+        profile = self.config(block, shell="SENSITIVE")
+        for raw in (profile.read_text(), '{"components":[],"components":[]}', '{"profile":"SENSITIVE"'):
+            profile.write_text(raw)
+            res = self.staged("env", "apply", "--profile-file", profile, "--only", "demo", rc=1)
+            self.assertNotIn("SENSITIVE", res.stdout + res.stderr)
+        profile.unlink()
+        self.environment("apply", "demo", rc=1)
+        profile.mkdir()
+        self.environment("apply", "demo", rc=1)
+        self.assertFalse((self.home / ".ai-workbench").exists())
+
+    def test_env_symlinks_and_state_boundary(self):
+        block = dict(id="demo", type="config_block", path="~/demo.conf", body=["keep"])
+        outside = self.base / "outside"
+        outside.write_text("private\n")
+        (self.home / "demo.conf").symlink_to(outside)
+        os.link(outside, self.home / "hard-link")
+        (self.home / "alias").symlink_to(self.base)
+        for path in ["~/demo.conf", "~/alias/outside", "~/hard-link"]:
+            self.config(dict(block, path=path))
+            before = snapshot(self.base)
+            self.environment("apply", "demo", rc=1)
+            self.assertEqual(snapshot(self.base), before)
+        self.config(dict(block, path="~/safe"))
+        (self.home / ".ai-workbench").symlink_to(self.base)
+        self.environment("apply", "demo", rc=1)
+        self.assertFalse((self.home / "safe").exists())
+        self.assertEqual(outside.read_text(), "private\n")
+
+    def test_env_lifecycle_ownership_and_user_edits(self):
+        conf = self.home / "example config"
+        original = b"theme=dark\r\npreserve=1\r\n"
+        conf.write_bytes(original)
+        conf.chmod(0o600)
+        block = dict(id="color", type="config_block", path="~/example config", body=["color=auto"])
+        self.config(block)
+        self.environment("check", "color", rc=1)
+        self.environment("apply", "color")
+        first, = self.backups()
+        before = snapshot(self.base)
+        self.environment("check", "color")
+        self.assertIn("unchanged", self.environment("apply", "color"))
+        self.assertEqual(before, snapshot(self.base))
+        for changes in (dict(owner="foreign"), dict(path="~/unrelated")):
+            self.config(dict(block, **changes))
+            before = snapshot(self.base)
+            self.environment("apply", "color", rc=1)
+            self.assertEqual(before, snapshot(self.base))
+        profile = self.config(dict(block, body=["color=always"]))
+        self.environment("apply", "color")
+        second, = set(self.backups()) - {first}
+        self.restore_env(first, rc=1)
+        conf.write_bytes(conf.read_bytes() + b"font=mono\r\n")
+        applied = conf.read_bytes()
+        conf.write_bytes(applied.replace(b"always", b"edited"))
+        before = snapshot(self.base)
+        for preview in (True, False):
+            self.assertIn("skipped", self.restore_env(second, preview, rc=1))
+        self.environment("apply", "color", rc=1)
+        self.assertEqual(before, snapshot(self.base))
+        conf.write_bytes(applied)
+        profile.unlink()
+        before = snapshot(self.base)
+        self.restore_env(second, preview=True)
+        self.assertEqual(before, snapshot(self.base))
+        self.restore_env(second)
+        self.assertIn(b"color=auto", conf.read_bytes())
+        self.config(block)
+        self.environment("check", "color")
+        self.restore_env(first)
+        self.assertEqual(conf.read_bytes(), original + b"font=mono\r\n")
+        self.assertEqual(conf.stat().st_mode & 0o777, 0o600)
+        self.environment("check", "color", rc=1)
+
+    def test_env_unmanaged_markers_and_shared_file(self):
+        block = dict(id="one", type="config_block", path="~/example", body=["value=1"])
+        self.config(block, dict(block, id="two", body=["value=2"]))
+        path = self.home / "example"
+        marker = "# ai-workbench:one BEGIN\nvalue=1\n# ai-workbench:one END\n"
+        for text in (marker, marker * 2, marker.splitlines()[0]):
+            path.write_text(text)
+            before = snapshot(self.base)
+            self.environment("apply", "one", rc=1)
+            self.assertEqual(before, snapshot(self.base))
+        path.write_text("original")
+        self.environment("apply", "one", "two")
+        self.environment("check", "one", "two")
+        first, = self.backups()
+        self.restore_env(first)
+        self.assertEqual(path.read_text(), "original")
+        path.unlink()
+        self.environment("apply", "one")
+        path.write_text(path.read_text() + "mine\n")
+        self.restore_env(next(iter(set(self.backups()) - {first})))
+        self.assertEqual(path.read_text(), "mine\n")
+
+    def test_env_manifest_integrity_and_whole_batch_validation(self):
+        block = dict(id="one", type="config_block", path="~/first", body=["value=1"])
+        (self.home / "first").write_text("keep\n")
+        self.config(block, dict(block, id="two", path="~/second"))
+        self.environment("apply", "one", "two")
+        backup, = self.backups()
+        manifest = backup / "manifest.json"
+        original = manifest.read_text()
+        first = json.loads(original)["entries"][0]
+        for change in (dict(kind="file"), dict(original_path=str(self.base / "outside")),
+                       dict(backup_file="../outside"), dict(created_dirs=[str(self.base)]),
+                       dict(block=dict(first["block"], previous_body="modified"))):
+            data = json.loads(original)
+            data["entries"][0].update(change)
+            manifest.write_text(json.dumps(data))
+            before = snapshot(self.base)
+            for preview in (True, False):
+                self.restore_env(backup, preview, rc=1)
+            self.assertEqual(before, snapshot(self.base))
+        manifest.write_text(original)
+        backup_file = backup / first["backup_file"]
+        backup_file.unlink()
+        backup_file.symlink_to(self.home / "first")
+        before = snapshot(self.base)
+        self.restore_env(backup, rc=1)
+        self.assertEqual(snapshot(self.base), before)
+        backup_file.unlink()
+        (backup / first["backup_file"]).write_text("broken")
+        before = snapshot(self.base)
+        self.restore_env(backup, rc=1)
+        self.staged("env", "restore", "--backup", "../other", rc=1)
+        self.assertEqual(before, snapshot(self.base))
+
+    def test_env_conflicting_batch_retry_and_receipt_loss(self):
+        block = dict(id="one", type="config_block", path="~/first", body=["value=1"])
+        self.config(block, dict(block, id="two", path="~/second"))
+        self.environment("apply", "one", "two")
+        backup, = self.backups()
+        receipt = backup.parent.parent / "state.json"
+        saved = receipt.read_bytes()
+        self.assertNotIn(b"value=1", saved)
+        receipt.unlink()
+        before = snapshot(self.base)
+        self.assertIn("ownership", self.restore_env(backup, rc=1))
+        self.assertEqual(before, snapshot(self.base))
+        receipt.write_text("{")
+        before = snapshot(self.base)
+        self.environment("apply", "one", "two", rc=1)
+        self.restore_env(backup, rc=1)
+        self.assertEqual(before, snapshot(self.base))
+        receipt.write_bytes(saved)
+        first, second = self.home / "first", self.home / "second"
+        applied = first.read_bytes()
+        first.write_bytes(applied.replace(b"value=1", b"value=2"))
+        before = snapshot(self.base)
+        preview = self.restore_env(backup, preview=True, rc=1)
+        self.assertIn("would restore", preview)
+        self.assertIn("skipped", preview)
+        self.assertEqual(before, snapshot(self.base))
+        self.assertIn("restored", self.restore_env(backup, rc=1))
+        self.assertFalse(second.exists())
+        self.assertIn("value=2", first.read_text())
+        first.write_bytes(applied)
+        self.assertIn("skipped", self.restore_env(backup))
+        self.assertFalse(first.exists())
+        self.assertFalse(json.loads(receipt.read_bytes())["components"])
+
+    def test_env_source_and_wheel_interop(self):
+        profile = self.config(dict(id="block", type="config_block", path="~/example", body=["color=auto"]))
+        source = self.base / "source"
+        (source / "profiles").mkdir(parents=True)
+        shutil.copyfile(release.HERE / "env.py", source / "env.py")
+        shutil.copyfile(profile, source / "profiles/demo.json")
+
+        def legacy(*args):
+            return subprocess.run([sys.executable, "-IB", source / "env.py", *args],
+                                  cwd=self.base, capture_output=True, check=True)
+
+        legacy("apply", "--profile", "demo", "--only", "block")
+        first, = self.backups()
+        self.environment("check", "block")
+        self.restore_env(first)
+        self.assertFalse((self.home / "example").exists())
+        self.environment("apply", "block")
+        second, = set(self.backups()) - {first}
+        legacy("check", "--profile", "demo", "--only", "block")
+        legacy("restore", "--backup", second.name)
+        self.assertFalse((self.home / "example").exists())
+        self.environment("apply", "block")
+
+    def inject_env(self, code, *args, rc):
+        runner = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import external_profile as ext\n"
+                  + textwrap.dedent(code) + "\nsys.exit(ext.main())")
+        result = subprocess.run([sys.executable, "-IB", "-c", runner, self.cli.HERE / "environment", *args],
+                                cwd=self.base, capture_output=True, text=True)
+        self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_env_edits_between_backup_and_replace_or_unlink(self):
+        profile = self.config(dict(id="block", type="config_block", path="~/settings", body=["managed"]))
+        target = self.home / "settings"
+        edit = """
+            from pathlib import Path
+            original = ext.env.require_unchanged
+            def changed(fd, name, expected):
+                with (Path.home() / name).open("a") as stream:
+                    stream.write("edited\\n")
+                original(fd, name, expected)
+            ext.env.require_unchanged = changed
+        """
+        target.write_text("mine\n")
+        self.inject_env(edit, "apply", "--profile-file", profile, "--only", "block", rc=1)
+        self.assertEqual(target.read_text(), "mine\nedited\n")
+        for existed in (True, False):
+            if not existed:
+                target.unlink()
+            previous = set(self.backups())
+            self.environment("apply", "block")
+            backup, = set(self.backups()) - previous
+            original = target.read_text()
+            self.assertIn("failed", self.inject_env(edit, "restore", "--backup", backup.name, rc=1))
+            self.assertEqual(target.read_text(), original + "edited\n")
+            self.restore_env(backup)
+            self.assertEqual(target.read_text(), ("mine\nedited\n" if existed else "") + "edited\n")
+
+    def test_env_interruption_on_both_sides_of_replacement(self):
+        profile = self.config(dict(id="color", type="config_block", path="~/example", body=["color=auto"]))
+        path = self.home / "example"
+        path.write_text("theme=dark\n")
+
+        def crash(where, *args):
+            self.inject_env("def stop(*a, **kw): raise SystemExit(73)\n" + where, *args, rc=73)
+
+        apply = ["apply", "--profile-file", profile, "--only", "color"]
+        crash("ext.prepare_apply = stop", *apply)
+        crash("ext.env.require_unchanged = stop", *apply)
+        self.assertEqual(path.read_text(), "theme=dark\n")
+        # Let the retry clear the pre-replace journal and stop after the actual write.
+        after = "finish = ext.finish\next.finish = lambda state, written=True: stop() if written else finish(state, False)"
+        crash(after, *apply)
+        self.assertIn("color=auto", path.read_text())
+        before = snapshot(self.base)
+        self.environment("check", "color", rc=1)
+        self.assertEqual(snapshot(self.base), before)
+        saved = path.read_bytes()
+        path.write_text("edited\n")
+        self.environment("apply", "color", rc=1)
+        self.assertEqual(path.read_text(), "edited\n")
+        path.write_bytes(saved)
+        backup = self.backups()[-1]
+        manifest = backup / "manifest.json"
+        original = manifest.read_bytes()
+        manifest.write_text("{}")
+        self.environment("apply", "color", rc=1)
+        manifest.write_bytes(original)
+        self.assertIn("recovered", self.environment("apply", "color"))
+        self.environment("check", "color")
+        crash("ext.env.require_unchanged = stop", "restore", "--backup", backup.name)
+        self.assertEqual(path.read_bytes(), saved)
+        crash(after, "restore", "--backup", backup.name)
+        self.assertEqual(path.read_text(), "theme=dark\n")
+        self.assertIn("recovered", self.restore_env(backup))
+        self.environment("apply", "color")
+
+    def test_env_pinned_runtime(self):
+        source = self.catalog["environment"]
+        self.assertFalse(source["dirty"])
+        self.assertEqual(set(source["files"]), {"env.py", "external_profile.py"})
+        for name in source["files"]:
+            path = self.cli.HERE / "environment" / name
+            contents = path.read_bytes()
+            try:
+                path.write_text("raise SystemExit(42)")
+                result = self.staged("env", "restore", "--backup", "invalid", rc=1)
+                self.assertIn("modified environment", result.stderr)
+            finally:
+                path.write_bytes(contents)
 
     def test_knowledge_checkout_and_source_interop(self):
         (self.root / "AGENTS.md").write_text("See " + DECL)
