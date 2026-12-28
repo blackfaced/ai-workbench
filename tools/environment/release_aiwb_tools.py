@@ -547,8 +547,9 @@ def knowledge_smoke(run, command, project, home, cache, seed=None, *, personal=F
     for name in ("ADR.md", "catalog.py", "test_catalog.py"):
         shutil.copyfile(sample / "legacy" / name, project / name)
     run(["git", "add", "."], cwd=project)
-    run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "seed"],
-        cwd=project)
+    # Background Git maintenance can change .git during the read-only snapshot check.
+    run(["git", "-c", "maintenance.auto=false", "-c", "user.name=Fixture",
+         "-c", "user.email=test@example.invalid", "commit", "-qm", "seed"], cwd=project)
     initial, authority = snapshot(project), snapshot(shared)
 
     def knowledge(action, *args, expected=0, stdin=None, cli=command):

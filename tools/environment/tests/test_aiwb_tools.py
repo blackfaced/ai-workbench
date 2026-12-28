@@ -125,7 +125,9 @@ class Projects(unittest.TestCase):
         (root / SOURCE).write_text(AUTH)
         (self.root / "routes.py").write_text("# fixture\n")
         git(self.root, "add", ".")
-        git(self.root, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "seed")
+        # Background Git maintenance can change .git during the read-only snapshot check.
+        git(self.root, "-c", "maintenance.auto=false", "-c", "user.name=Fixture",
+            "-c", "user.email=test@example.invalid", "commit", "-qm", "seed")
 
     def environment(self, action, *names, rc=0, **extra):
         return self.staged("env", action, "--profile-file", self.home / "demo.json",
