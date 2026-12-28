@@ -1,12 +1,40 @@
 # AI Workbench
 
-Maintain a personal development environment from one repository: inspect drift, update tools, and install or restore selected configuration and Skills.
-
-The current verified scope is maintenance of the **work Mac, home Mac mini, and two existing Linux development machines, dev-a and dev-b**. The [home Mac validation](tools/environment/home-mac-validation.md) covers installed tools and native Skill discovery in Codex CLI, the desktop runtime, and Kimi Code. Full fresh-machine bootstrap remains incomplete, including Linux installation channels for `codex`, `uv`, and `rg`.
+Manage project Skills, context and knowledge with [aiwb-tools from PyPI](#run-without-cloning-ai-workbench). You can also check tools and restore selected configuration on an existing machine, or [run a repository profile](#run-a-repository-profile) from a checkout.
 
 ## Use
 
-Requires Git, Python 3.9 or newer, and a POSIX shell. Run from this checkout:
+### Run without cloning AI Workbench
+
+On macOS or Linux, use uv and Python 3.9+ to run [aiwb-tools 0.5.0](https://pypi.org/project/aiwb-tools/0.5.0/). Project operations also require Git.
+
+If `PYTHONPATH` includes the current directory, a local `aiwb_tools.py` can load before the installed package. Prefix a command with `env -u PYTHONPATH` to [clear the variable for that invocation](tools/environment/aiwb-tools.md#选择运行方式).
+
+Try the CLI with `uvx` to see what's available without applying a profile or changing a project.
+
+```sh
+uvx aiwb-tools@0.5.0 --version
+uvx aiwb-tools@0.5.0 skills list
+uvx aiwb-tools@0.5.0 env --help
+```
+
+For a persistent installation, put uv's tool bin directory on `PATH` and run the following commands.
+
+```sh
+uv tool install aiwb-tools==0.5.0
+aiwb-tools --version
+aiwb-tools env --help
+```
+
+- To [maintain an existing machine](tools/environment/aiwb-tools.md#用外部-profile-维护既有机器), preview changes with `aiwb-tools env plan`. Use `--profile-file` for the absolute path to a trusted local JSON file and `--only` to select components. Restore managed configuration blocks by backup ID. Tool checks report availability without installing software.
+- For a Git project, [install and remove Skills](tools/environment/aiwb-tools.md#安装和撤销), [set up the offline context launcher](tools/environment/aiwb-tools.md#项目上下文) or [bind project knowledge](tools/environment/project-knowledge.md#用-aiwb-tools-管理绑定).
+- For [local wheel tests](tools/environment/aiwb-tools.md#维护者本地演练) or [CLI rollback and configuration recovery](tools/environment/aiwb-tools.md#回退-cli-与恢复机器配置), follow the version-specific instructions in the guide.
+
+### Run a repository profile
+
+For named profiles and their installation channels, run the commands below from the repository root with Git, Python 3.9 or newer and a POSIX shell.
+
+The current verified scope is maintenance of the **work Mac, home Mac mini, and two existing Linux development machines, dev-a and dev-b**. The [home Mac validation](tools/environment/home-mac-validation.md) covers installed tools and native Skill discovery in Codex CLI, the desktop runtime, and Kimi Code. Full fresh-machine bootstrap remains incomplete, including Linux installation channels for `codex`, `uv`, and `rg`.
 
 AIWB works without an external workspace manager. For new Skill adoption, follow the [project-scoped installation policy](skills/README.md#installation-policy): select fixed source versions and project/client targets directly, or use an existing manager if you have one. For `setup-aiwb`, read its [standalone dependency preparation and check](skills/setup-aiwb/references/matt-project-baseline.md). The commands below describe the existing environment maintenance tool. Unfiltered `--apply` still installs profile-selected Skills into user-global directories; it is not the recommended project activation path. Limit unrelated maintenance to explicitly selected components with `env.py --only` as documented in the environment guide.
 
