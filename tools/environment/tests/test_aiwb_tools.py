@@ -19,7 +19,7 @@ import release_aiwb_tools as release
 from release_setup_aiwb import published, sha, snapshot
 from test_project_knowledge import AUTH, DECL, ENTRY, IDENTITY, SOURCE
 
-VERSION = "0.5.0"
+VERSION = "1.0.0"
 NAME = "aiwb-tools"
 SKILL = "test-design"
 WORKFLOW = release.ROOT / ".github/workflows/publish-aiwb-tools.yml"
@@ -648,6 +648,33 @@ class Projects(unittest.TestCase):
         self.assertEqual(before, snapshot(self.root))
         self.assertFalse(self.receipt.exists())
 
+    def test_cli_contract(self):
+        commands = {
+            "skills": "list plan apply check remove update rollback",
+            "context": "install check rollback",
+            "knowledge": "plan apply resolve discover read check disable restore capture feedback",
+            "env": "plan apply check restore",
+        }
+        initial = snapshot(self.base)
+        self.assertEqual(self.staged("--version").stdout, f"{NAME} {VERSION}\n")
+        root_help = self.staged("--help").stdout
+        for group, actions in commands.items():
+            with self.subTest(group=group):
+                self.assertIn(group, root_help)
+                help_text = self.staged(group, "--help").stdout
+                for action in actions.split():
+                    self.assertIn(action, help_text)
+                error = self.staged(group, rc=2)
+                self.assertEqual(error.stdout, "")
+                self.assertIn("usage:", error.stderr)
+        error = self.staged("skills", "check", "--only", SKILL, rc=1)
+        self.assertIn("BLOCKED:", error.stderr)
+        self.assertIn("PREVIEW", self.staged("skills", "plan", "--only", SKILL).stdout)
+        response = self.staged("knowledge", "resolve")
+        self.assertEqual(json.loads(response.stdout)["status"], "not_configured")
+        self.assertEqual(response.stderr, "")
+        self.assertEqual(initial, snapshot(self.base))
+
     def test_target_and_selection(self):
         child = self.root / "sub"
         child.mkdir()
@@ -771,6 +798,160 @@ class Projects(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.cli.closure(packages, ["deliver-spec"])
         self.assertFalse(self.package.exists())
+
+    def previous_selection(self, *roots):
+        # 0.2.0 has no context/environment payload. Reconstruct its actual
+        # source.json from the common files and pins, not a hand-edited receipt.
+        number = "0.2.0"
+        revision, checksum = self.cli.SKILL_RELEASES[number]
+        old = dict(version=number, revision=revision, references=self.catalog["references"],
+                   packages=self.cli.previous_packages(self.catalog, number))
+        self.assertEqual(sha(self.cli.encoded(old)), checksum)
+        if set(roots) != {SKILL}:
+            pin = old["references"]["writing-for-agents"]
+            ref = self.root / self.cli.SLOT / "writing-for-agents"
+            ref.mkdir(parents=True)
+            mock = patch.object(self.cli._tree, "tree_id", return_value=bytes.fromhex(pin["tree_digest"]))
+            mock.start()
+            self.addCleanup(mock.stop)
+        with redirect_stdout(io.StringIO()):
+            self.cli.Project(self.root, old).run("apply", set(roots), False)
+        return old
+
+    def test_complete_migration_keeps_original_files_and_ownership(self):
+        old = self.previous_selection("deliver-spec", SKILL)
+        extra = ("--only", "deliver-spec")
+        path = self.receipt.parent / "selection.json"
+        initial = snapshot(self.base)
+        original = path.read_bytes()
+        files = {p: self.cli.identity(p) for p in self.package.rglob("*")}
+        self.assertIn("upgrade available from 0.2.0", self.invoke("plan"))
+        self.blocked("apply", "check", "remove", "rollback")
+        self.assertIn("missing=['deliver-spec']", self.invoke("update", rc=1))
+        self.assertIn("extra=['writing-docs']", self.invoke("update", *extra, "--only", "writing-docs", rc=1))
+        preview = self.invoke("update", *extra, "--dry-run")
+        for value in ("0.2.0", VERSION, "install-with", "reference-only", "backup="):
+            self.assertIn(value, preview)
+        self.assertEqual(initial, snapshot(self.base))
+        update = self.invoke("update", *extra)
+        backup, = (self.receipt.parent / "backups").glob("*.json")
+        for output in (preview, update):
+            self.assertIn(f"backup={backup}", output)
+        self.invoke("check", *extra)
+        migrated = snapshot(self.base)
+        self.assertIn("unchanged", self.invoke("update", *extra))
+        self.invoke("rollback", rc=1)
+        preview = self.invoke("rollback", *extra, "--dry-run")
+        self.assertIn(f"source={self.catalog['revision']} target={old['revision']}", preview)
+        self.assertEqual(migrated, snapshot(self.base))
+        self.invoke("rollback", *extra)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(files, {p: self.cli.identity(p) for p in files})
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(self.cli.Project(self.root, old).run("check", {SKILL, "deliver-spec"}, False), "verified")
+
+    def test_migration_refuses_unproven_origin_or_selection(self):
+        self.previous_selection(SKILL)
+        path = self.receipt.parent / "selection.json"
+        state = json.loads(path.read_bytes())
+        for change in (dict(release=dict(state["release"], catalog="0" * 64)),
+                       dict(release=dict(state["release"], project="/another")),
+                       dict(release=dict(state["release"], version="2.0.0")),
+                       dict(pending=dict(action="apply", only=[SKILL])), dict(format=99)):
+            path.write_bytes(self.cli.encoded(dict(state, **change)))
+            self.blocked("update", "apply", "check")
+        path.write_bytes(self.cli.encoded(state))
+        data = json.loads(self.receipt.read_bytes())
+        self.receipt.write_bytes(self.cli.encoded(dict(data, format=99)))
+        self.blocked("update", "plan")
+        data["installation"]["source"]["revision"] = "0" * 40
+        self.receipt.write_bytes(self.cli.encoded(data))
+        self.blocked("update", "plan")
+
+    def test_migration_checks_whole_group_before_changing_receipts(self):
+        self.previous_selection("deliver-spec")
+        edit = self.package.parent / "writing-docs/SKILL.md"
+        original = edit.read_bytes()
+        edit.write_text("user changed last package")
+        before = snapshot(self.base)
+        for flags in (["--dry-run"], []):
+            self.invoke("update", *flags, name="deliver-spec", rc=1)
+            self.assertEqual(before, snapshot(self.base))
+        edit.write_bytes(original)
+        self.invoke("update", name="deliver-spec")
+        self.invoke("check", name="deliver-spec")
+        self.alias.unlink()
+        self.alias.symlink_to("broken")
+        before = snapshot(self.base)
+        self.invoke("rollback", name="deliver-spec", rc=1)
+        self.assertEqual(before, snapshot(self.base))
+
+    def test_migration_refuses_incomplete_registration(self):
+        self.previous_selection("deliver-spec", SKILL)
+        path = self.receipt.parent / "selection.json"
+        state = json.loads(path.read_bytes())
+        path.write_bytes(self.cli.encoded(dict(state, roots=[SKILL])))
+        before = snapshot(self.base)
+        self.assertIn("receipt outside selection", self.invoke("update", rc=1))
+        self.assertEqual(before, snapshot(self.base))
+
+    def test_migration_retry_partial_receipts_and_final_selection(self):
+        self.previous_selection("deliver-spec", SKILL)
+        extra = ("--only", "deliver-spec")
+        writer = self.cli.io.atomic_write
+        def interrupt(path, content, *args, **kwargs):
+            if path.name == "test-design.json":
+                raise OSError("between receipts")
+            return writer(path, content, *args, **kwargs)
+        def before_commit(path, content, *args, **kwargs):
+            if path.name == "selection.json" and "pending" not in json.loads(content):
+                raise OSError("before commit")
+            return writer(path, content, *args, **kwargs)
+        initial = snapshot(self.root)
+        for verb in ("update", "rollback"):
+            for failure in (interrupt, before_commit):
+                with patch.object(self.cli.io, "atomic_write", side_effect=failure):
+                    self.invoke(verb, *extra, rc=1)
+                self.blocked("check", "remove", verb)
+                before = snapshot(self.base)
+                self.invoke(verb, *extra, "--dry-run")
+                self.assertEqual(before, snapshot(self.base))
+            self.invoke(verb, *extra)
+            self.assertEqual(snapshot(self.root), initial)
+        self.assertEqual(len(list((self.receipt.parent / "backups").glob("*.json"))), 1)
+
+    def test_migration_missing_reference(self):
+        self.previous_selection("deliver-spec", SKILL)
+        (self.package.parent / "writing-for-agents").rmdir()
+        before = snapshot(self.base)
+        self.assertIn("missing or invalid reference", self.invoke("update", "--only", "deliver-spec", rc=1))
+        self.assertEqual(snapshot(self.base), before)
+
+    def test_migration_conflicting_new_roots(self):
+        self.previous_selection("deliver-spec")
+        self.invoke("update", name="deliver-spec")
+        self.invoke("apply")
+        self.assertIn("complete selection", self.invoke("rollback", name="deliver-spec", rc=1))
+        self.invoke("remove", rc=1)  # Still required by deliver-spec.
+
+    def test_migration_damaged_backup(self):
+        self.previous_selection(SKILL)
+        preview = self.invoke("update", "--dry-run")
+        backup = Path(next(line[7:] for line in preview.splitlines() if line.startswith("backup=")))
+        backup.parent.mkdir()
+        backup.write_bytes(b"damaged")
+        before = snapshot(self.base)
+        for flags in (["--dry-run"], []):
+            self.assertIn("existing backup damaged", self.invoke("update", *flags, rc=1))
+            self.assertEqual(before, snapshot(self.base))
+        backup.unlink()
+        self.invoke("update")
+        backup.write_bytes(b"damaged")
+        before = snapshot(self.base)
+        for flags in (["--dry-run"], []):
+            for action in ("update", "rollback"):
+                self.assertIn("backup missing or damaged", self.invoke(action, *flags, rc=1))
+                self.assertEqual(before, snapshot(self.base))
 
     def test_reference_failure_before_any_write(self):
         before = snapshot(self.base)

@@ -30,6 +30,10 @@ aiwb-tools env --help
 - For a Git project, [install and remove Skills](tools/environment/aiwb-tools.md#安装和撤销), [set up the offline context launcher](tools/environment/aiwb-tools.md#项目上下文) or [bind project knowledge](tools/environment/project-knowledge.md#用-aiwb-tools-管理绑定).
 - For [local wheel tests](tools/environment/aiwb-tools.md#维护者本地演练) or [CLI rollback and configuration recovery](tools/environment/aiwb-tools.md#回退-cli-与恢复机器配置), follow the version-specific instructions in the guide.
 
+**Testing 1.0.0 locally.** Use the [candidate wheel and migration example](tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill) in an isolated home. The current PyPI version remains 0.5.0. The candidate supports `test-design` from 0.1.0, complete Skill selections from 0.2.0–0.5.0, context installations from 0.3.0, knowledge bindings from 0.4.0 and configuration backups from 0.5.0.
+
+Changing the CLI leaves managed data in place. Resolve conflicts without overwriting user edits. After an interruption, retry the original operation with the same version and selection. To go back, restore each changed resource separately before switching the CLI. The [1.x contract](tools/environment/aiwb-tools.md#1x-cli-兼容约定) covers flags, defaults, exit codes and output fields. Deprecated commands keep working throughout 1.x and get a documented replacement before removal in a later major version.
+
 ### Run a repository profile
 
 For named profiles and their installation channels, run the commands below from the repository root with Git, Python 3.9 or newer and a POSIX shell.

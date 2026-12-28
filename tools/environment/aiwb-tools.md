@@ -6,7 +6,9 @@
 
 要绑定、读取或核验[项目知识](project-knowledge.md#用-aiwb-tools-管理绑定)，直接使用 `knowledge` 命令。绑定默认只读，采集发现和反馈反例需要显式授权仓外私人草稿目录。要按项目声明配置 Codex 和 Trae，请单独[安装项目上下文固定入口](#项目上下文)。
 
-安装 CLI 不会自动绑定知识、安装固定入口或迁移已有 Skill。用 0.2.0、0.3.0 或 0.4.0 安装的 Skill 仍由原版本管理，例如 `uvx aiwb-tools@0.4.0 skills check --only test-design`。撤销时使用相同版本的 `skills remove`。
+安装 CLI 不会自动绑定知识、安装固定入口或迁移已有 Skill。在正式版 0.5.0 下，0.2.0、0.3.0 和 0.4.0 的 Skill 仍由原版本管理，例如 `uvx aiwb-tools@0.4.0 skills check --only test-design`。撤销时使用相同版本的 `skills remove`。
+
+**1.0.0 目前仅供本地演练。** 使用[隔离环境中的候选 wheel](#用本地-wheel-验证离线启动)验证[整组迁移和回滚](#用候选包迁移和回滚-skill)。以下 PyPI 示例继续使用已发布的版本。
 
 ## 选择运行方式
 
@@ -111,6 +113,41 @@ uvx aiwb-tools@0.1.0 skills check --only test-design
 
 升级前会校验旧版来源、文件身份、摘要和入口，备份原文件与登记信息。备份的 `restore` 字段按参数列出恢复命令。回滚时原样指定升级时全部 `--only` 参数。若升级后又安装了依赖它的组合，先预览并撤销新增选择。保留升级组直至完成回滚，`remove` 会放弃该组的回滚入口。回滚恢复旧版资源和归属，CLI 仍为原来使用的版本。可再次升级，也可用 `uvx aiwb-tools@0.1.0 skills remove --only test-design` 撤销。
 
+## 1.x CLI 兼容约定
+
+`aiwb-tools` 支持 macOS、Linux 和 Python 3.9+。项目操作需要 Git。1.x 保留下列命令、参数、默认行为、写入范围、退出码和输出字段的名称、类型及含义。小版本可增加兼容的命令、可选参数和字段，补丁版本只修复问题。弃用时提供替代命令和迁移示例，在下一主版本前保留旧调用。帮助排版、诊断原文和内部 Python API 可以变化。
+
+每次只操作指定范围。包版本、受管资源和备份分别校验。后续 1.x 须识别此前 1.x 的登记，格式变化时提供显式、可预览、可恢复的迁移。未知格式停止写入。旧 CLI 只管理它能识别的状态。
+
+| 已发布的起点 | 1.0.0 候选支持的操作 | 退回原状态 |
+| --- | --- | --- |
+| 0.1.0 | 单个 `test-design`，可在升级时加入组合 | [按升级时的整组选择回滚](#从正式-010-升级和回滚)，再用 0.1.0 检查 |
+| 0.2.0、0.3.0、0.4.0、0.5.0 | 原工作树内直接迁移全部显式 Skill 选择 | [原组回滚](#用候选包迁移和回滚-skill)，保留更早的 0.1.0 备份 |
+| 0.3.0 至 0.5.0 | `context install` 切换固定入口，沿用项目快照 | [工具回滚和快照恢复分别执行](#分别恢复工具和项目)，声明、信任保持原样 |
+| 0.4.0、0.5.0 | 直接读取个人或团队绑定，沿用私人草稿 | 用停用时返回的整数修订[恢复最近一次登记](project-knowledge.md#停用与恢复) |
+| 0.5.0 | 用外部 Profile 检查、更新受管配置块 | 按 `backup=` 返回的 ID 从新到旧[恢复 v2 备份](#回退-cli-与恢复机器配置)，保留块外编辑 |
+
+### 调用与返回值
+
+全局 `--help` 和各组、各动作的 `--help` 输出帮助。`--version` 输出 `aiwb-tools 1.0.0`（版本号随包变化）。帮助和成功操作退出 0，检查未通过或操作受阻通常退出 1，参数解析错误退出 2。正常结果写标准输出，参数错误和诊断写标准错误。只读命令和 `--dry-run` 不改受管内容、登记或备份。脚本应同时检查退出码和对应结果，保留未知的附加字段，避免解析诊断原文。
+
+| 命令组 | 公开调用和默认值 | 判断结果与写入范围 |
+| --- | --- | --- |
+| `skills` | `list` 无参数。`plan / apply / check / remove / update / rollback` 需要至少一个 `--only 名称`，可重复。`--project` 默认为当前目录，须为工作树根目录。后三项可加 `--dry-run`，默认执行 | `list` 列出 `source=`、`revision=`、`version=`、`install_with=` 和 `depends_on=`。预览成功有 `PREVIEW`，执行或检查通过有 `PASS` 和 `scope=project`。漂移退出 1，错误以 `BLOCKED:` 提示。只管理项目入口和本机登记、备份 |
+| `context` | `install [--python 路径]` 默认用当前解释器，临时解释器会被拒绝。`check [--version 版本]` 默认检查当前入口。`rollback --version 版本` 要求指定上一个版本 | 安装和回滚仅切换固定入口及本机工具登记。成功输出 JSON。`check` 包含布尔值 `verified`，字符串 `version`、`entry`、`root`、`python`、`release_sha256`，`source_commit` 和 `previous` 为字符串或 `null`，`source_dirty` 为布尔值或 `null`，`startup_modes` 为数组。入口缺失或漂移退出 1 |
+| `knowledge` | 所有动作可加 `--cwd 目录`，默认从当前目录定位 Git 工作树。参数见下表 | 标准输出为单个 JSON 对象。`status` 为字符串，`ok / no_match / not_configured / created / supplemented / unchanged` 退出 0。冲突、拒写、修订变化等退出 1。只修改本机绑定和已授权的私人草稿 |
+| `env` | `plan / check / apply` 需要 `--profile-file 绝对路径` 和可重复的 `--only ID`。`restore --backup ID` 默认执行，加 `--dry-run` 仅预览 | `selected=`、`install_with=` 列出范围。`plan` 有 `blocked` 仍可退出 0，`check` 发现待改或受阻项退出 1。`apply` 部分成功可同时返回 `applied`、`blocked` 和 `backup=` 并退出 1。只写受管配置块和本机登记、备份，工具只查路径 |
+
+### 知识命令的修订与权限
+
+| `knowledge` 动作 | 参数与默认值 | JSON 结果 |
+| --- | --- | --- |
+| `plan / apply` | `--project ID --owner 所有者`，`--personal 已跟踪指引` 或 `--team 私人目录` 二选一。默认只读，`--drafts 私人目录` 授权草稿。`apply` 初次可省 `--revision`，修改已有绑定时传入计划返回的整数 | `revision` 为整数登记修订，`changed` 为布尔值，`record` 为登记路径字符串 |
+| `resolve / disable / restore` | 前两项无其他参数。`restore --revision 整数` 恢复最近一次变更 | 未绑定时 `resolve` 退出 0 且 `status=not_configured`。停用保留原文和草稿。`binding_revision` 为当前登记修订 |
+| `discover` | 可用 `--dimension` 和 `--entrypoint` 筛选，默认不筛选 | `items` 为条目数组。每项的 `source`、`id`、`revision` 是字符串，条目修订与登记修订分开使用 |
+| `read / check` | 传 `--source 路径 --id 条目`。`read` 可省 `--revision` 读取当前条目，`check` 必须传条目修订、`--entrypoint` 和 `--environment`。两者均可用 `--max-bytes` 限制读取，默认不限。`check` 另有 `--evidence`（默认 `{}`）、`--conflict` 和 `--visible-feedback`（显式从标准输入读 JSON 数组） | `complete`、`reusable` 为布尔值。`revision_changed` 要重新发现和读取。仅在 `applicability=match` 且 `reusable=true` 时复用，证据不足可退出 0 但不可复用 |
+| `capture / feedback` | 从标准输入读脱敏 JSON，必传 `--entrypoint`，可用 `--event` 标识重试、`--ref` 指向已有草稿。`feedback` 还须传 `--source --id --revision` 的条目值 | `written` 是布尔值。没有写权限则拒绝，同事件同内容重复提交返回 `unchanged`。详见[私人草稿示例](project-knowledge.md#可选的私人草稿) |
+
 ## 检查和恢复
 
 - `check` 的 `PASS` 和 `scope=project` 表示项目资源校验通过。正文、模板和客户端元数据位于 `.agents/skills/<名称>/`，Claude Code 通过 `.claude/skills/<名称>` 的相对链接使用同一份包。清理 uv 缓存不会影响项目入口。
@@ -197,7 +234,7 @@ aiwb-tools context check --version "$previous"
 out="$(mktemp -d)"
 python3.11 -B tools/environment/release_aiwb_tools.py candidate --revision "$(git rev-parse HEAD)" --out-dir "$out"
 python3 tools/environment/tests/regression.py
-wheel="$out/aiwb_tools-0.5.0-py3-none-any.whl"
+wheel="$out/aiwb_tools-1.0.0-py3-none-any.whl"
 uvx --from "$wheel" aiwb-tools --version
 uvx --from "$wheel" aiwb-tools skills list
 uvx --from "$wheel" aiwb-tools knowledge --help
@@ -205,17 +242,17 @@ uvx --from "$wheel" aiwb-tools env --help
 digest="$(shasum -a 256 "$wheel" | cut -d ' ' -f 1)"
 ```
 
-`candidate` 先从 PyPI 获取并核对 0.1.0、0.2.0 和 0.4.0 的固定摘要，从上游准备固定版本的只读依赖。随后在独立临时 HOME、空缓存中用本地 wheel 离线验证两种安装方式。
+`candidate` 先校验候选来源、许可、`RECORD` 和文件清单，从 PyPI 获取 0.1.0 至 0.5.0 的五个正式 wheel 并核对固定摘要，核验上游只读依赖。随后在独立临时 HOME、空缓存中用本地 wheel 离线验证 `uvx` 和 `uv tool install`。CLI 自身迁移时无需下载旧包。
 
-- 建 Git 项目前，用合成 Profile 验证选择性维护、工具缺失、部分成功、清缓存和两种配置恢复。持久 CLI 在 0.4.0 与候选间切换时核对环境备份、项目文件和知识登记。
-- 单独预览、绑定、清缓存、读取和核验知识，检查只读拒写、私人草稿去重、反例、停用与恢复。
-- 验证 Skill 多选、共享依赖、两轮升级回滚和旧版检查撤销。移除临时 wheel、CLI 和 uv 缓存后直接运行固定入口。
-- 用正式 0.4.0 安装固定入口，升级到候选，回滚到 0.4.0 后再激活候选。独立验证项目快照恢复，对比知识绑定及 0.2.0 Skill 登记。
+- 对照 0.5.0 的帮助、缺参、未配置、同名冲突和部分成功。用合成 Profile 验证选择性维护、工具缺失、清缓存和两次倒序恢复。卸载持久 CLI，再执行 `0.5.0 → 1.0.0 → 0.5.0 → 1.0.0`，核对四类受管数据不变。
+- 复用 0.4.0 和 0.5.0 的个人、团队绑定，验证读取、修订变化、证据不足、只读拒写、私人草稿去重、反例、停用与恢复。
+- 五个旧版分别往返迁移单个 Skill，0.2.0 至 0.5.0 另验组合、漏选、重复更新和旧版检查撤销。重放 `0.1.0 → 0.5.0 → 1.0.0` 后逐级回滚。
+- 清除临时 wheel、CLI 和 uv 缓存后离线检查固定入口。分别从 0.3.0、0.4.0、0.5.0 切换到候选，回滚到原版后再激活候选，独立恢复升级前的项目快照。
 
 另用 `python3 -B tools/environment/tests/test_aiwb_tools.py -v` 运行冲突、写入中断、重试和发布隔离测试。需要比对 PyPI 时，用本次构建的摘要只读查询正式索引。
 
 ```sh
-python3.11 -B tools/environment/release_aiwb_tools.py gate --version 0.5.0 --sha256 "$digest"
+python3.11 -B tools/environment/release_aiwb_tools.py gate --version 1.0.0 --sha256 "$digest"
 ```
 
 与已发布的同版摘要一致时返回 `upload=false`，冲突则失败。`upload=true` 仅表示所查版本不存在。这些命令不创建标签或上传文件。
@@ -250,12 +287,12 @@ e=(uvx --from "$wheel" aiwb-tools env)
 ```sh
 # 临时运行
 uvx --from "$wheel" aiwb-tools context install --python "$(command -v python3.11)"
-uvx --from "$wheel" aiwb-tools context check --version 0.5.0
+uvx --from "$wheel" aiwb-tools context check --version 1.0.0
 
 # 或持久安装 CLI
 uv tool install "$wheel"
 aiwb-tools context install --python "$(command -v python3.11)"
-aiwb-tools context check --version 0.5.0
+aiwb-tools context check --version 1.0.0
 ```
 
 在上面的测试终端中，移走本次专用的 uv 缓存、wheel 副本和 CLI。保留独立 Python、固定入口和 `~/.local/share/setup-aiwb-tools/releases/`。需要验证工具回滚时，请在另一个保留 CLI 的隔离环境中进行。
@@ -267,6 +304,40 @@ done
 ```
 
 断网后进入临时 Git 工作树，按[离线使用固定入口](#离线使用固定入口)准备示例声明并验证预览、应用和检查。重复应用后应无变化。请勿移动日常环境中的 uv 目录。
+
+### 用候选包迁移和回滚 Skill
+
+在[隔离的 Bash 终端](#用本地-wheel-验证离线启动)中保留 `wheel`。将 `wheel050` 设为已下载的[正式 0.5.0 wheel](https://pypi.org/project/aiwb-tools/0.5.0/#files) 绝对路径。以下示例新建临时项目，最后用原版撤销安装。
+
+```bash
+(
+  set -eu
+  test "$(shasum -a 256 "$wheel050" | cut -d ' ' -f 1)" = 2956bf37de6ed689d078226fa2948cb16e700938a47fbb41bc395c7c106161f6
+  cd "$(mktemp -d "$trial/project.XXXXXXXX")"
+  git init -q
+  old=(uvx --from "$wheel050" aiwb-tools)
+  new=(uvx --from "$wheel" aiwb-tools)
+  pick=(--only test-design)
+  "${old[@]}" skills apply "${pick[@]}"
+  "${old[@]}" skills check "${pick[@]}"
+  "${new[@]}" skills plan "${pick[@]}"
+  "${new[@]}" skills update "${pick[@]}" --dry-run
+  "${new[@]}" skills update "${pick[@]}"
+  "${new[@]}" skills check "${pick[@]}"
+  "${new[@]}" skills rollback "${pick[@]}" --dry-run
+  "${new[@]}" skills rollback "${pick[@]}"
+  "${old[@]}" skills check "${pick[@]}"
+  "${old[@]}" skills remove "${pick[@]}"
+)
+```
+
+演练其他版本时，先用对应的正式 wheel 在隔离 HOME 和临时工作树中安装。升级、回滚和旧版检查须沿用这组目录。候选与将来的正式 wheel 可能具有不同的来源提交和清单摘要，请保留原候选直至回滚完成，日常项目继续使用原版。
+
+对 0.2.0 至 0.5.0 的安装，用候选 `skills plan` 查看 `roots` 和迁移提示。普通 `apply` 不会接管旧登记。迁移时用 `--only` 列全显式选择。例如原来显式选了 `deliver-spec` 和 `test-design`，就用 `pick=(--only deliver-spec --only test-design)`。若原来只选了前者，只传 `--only deliver-spec`。遗漏或额外选择会列出 `missing` 和 `extra`，退出 1。`install_with` 自动展开，`depends_on` 只校验[已固定的依赖](#准备只读依赖)。
+
+先核对 `--dry-run` 中的来源、目标、范围和 `backup=` 路径。四个版本的 Skill 内容和依赖相同，升级只切换登记，保留项目文件与链接的身份。重复更新不新增备份。遇到冲突或中断按[检查和恢复](#检查和恢复)处理。需要回滚时保持原选择，先用同一个候选执行整组 `rollback`，再用旧 CLI 核验。此前从 0.1.0 升过级的项目，仍可用中间版本继续回滚到 0.1.0。不要用 `remove` 代替回滚。
+
+**退回持久 CLI** 时，根据实际改动先分别恢复上表中的资源。仅切换过 CLI 可直接运行 `uv tool install --force aiwb-tools==0.5.0`，离线时改用 `uv tool install --force "$wheel050"`。用 `aiwb-tools --version` 核对。若要继续退回 0.4.0，见[旧版回退说明](#回退-cli-与恢复机器配置)。
 
 ## 用外部 Profile 维护既有机器
 

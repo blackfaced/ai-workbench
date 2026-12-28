@@ -1,12 +1,12 @@
 """Validate the pinned distribution graph independently of the project state."""
 import hashlib
+import json
 import re
 
 ENVIRONMENT_FILES = ("env.py", "external_profile.py")
 
 
-# Only this published release can be migrated. A matching directory is not
-# sufficient: the old per-project receipt must also prove file identities.
+# The first release had one receipt, without a selection or a catalog.
 LEGACY = {
     "version": "0.1.0", "name": "test-design", "source": "repo:skills/test-design",
     "revision": "70719c11d8dce4ed6da4565d1ab2b1da501174b3",
@@ -17,6 +17,21 @@ LEGACY = {
     },
 }
 
+# (source revision, SHA-256 of canonical source.json) from the official wheels.
+# These releases share the exact same Skill bytes, dependency pins and mappings.
+# The release harness checks this against each wheel, including the candidate.
+SKILL_RELEASES = {
+    "0.2.0": ("4395572d5dc6726ee0a3eaf32b202902a1a41090",
+              "f4c1b0092a76f321f6f4f47ce8cfc61143d5e3ded44f93928116ea9ffa609403"),
+    "0.3.0": ("3003eb073c6ecb6e2d8c350864f90a7c8f66b649",
+              "cc07d8388fd221959f26f832627cd221f9cb8f90a4bf5d453b1195641643d4d3"),
+    "0.4.0": ("046f8ae15fdc2efa7f3e4537866355d85adaefba",
+              "d22f62f301ae2af5cce024f6a4efee6324d19185a572dd22b26f4679e37bdf62"),
+    "0.5.0": ("624ff0c1e9b81299c2518133701e3f92525f3808",
+              "2184e2676863fe21546b632209cba66d8f57dcfeacf90c38f7db0982dbbe110f"),
+}
+SHARED_SKILLS = "c3166bdb782207658675703abc67362a95446457c96e1915cabfa2b50f6b59df"
+
 
 def require(ok, message):
     if not ok:
@@ -25,6 +40,18 @@ def require(ok, message):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def previous_packages(catalog, version):
+    """Reconstruct only proven, byte-identical packages, never trust a receipt as a manifest."""
+    require(version in SKILL_RELEASES, "unsupported Skill release; check with the original CLI")
+    packages = {name: {k: v for k, v in pkg.items() if k not in ("version", "revision")}
+                for name, pkg in catalog["packages"].items()}
+    shared = dict(packages=packages, references=catalog["references"])
+    require(digest((json.dumps(shared, sort_keys=True) + "\n").encode()) == SHARED_SKILLS,
+            "Skill files or dependencies differ; cannot migrate receipts in place")
+    return {name: dict(pkg, version=version, revision=SKILL_RELEASES[version][0])
+            for name, pkg in packages.items()}
 
 
 def closure(packages, names):
