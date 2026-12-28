@@ -7,11 +7,11 @@
 
 ## Skill installation scope
 
-无需克隆 AIWB。用 `uvx aiwb-tools@0.4.0 skills list` 查看可用的 Skill，或用 `uv tool install aiwb-tools==0.4.0` 从 [PyPI](https://pypi.org/project/aiwb-tools/0.4.0/) 持久安装 CLI。[aiwb-tools 使用指南](aiwb-tools.md)介绍多 Skill 安装、检查、撤销和版本回滚。该 CLI 与用户级 `setup-aiwb` 分开发行。
+无需克隆 AIWB。用 `uvx aiwb-tools@0.5.0 skills list` 查看可用的 Skill，或用 `uv tool install aiwb-tools==0.5.0` 从 [PyPI](https://pypi.org/project/aiwb-tools/0.5.0/) 持久安装 CLI。[aiwb-tools 使用指南](aiwb-tools.md)介绍多 Skill 安装、检查、撤销和版本回滚。该 CLI 与用户级 `setup-aiwb` 分开发行。
 
 要按项目声明配置 Codex 和 Trae，请单独[安装项目上下文固定入口](aiwb-tools.md#项目上下文)。安装后，即使清除 uv 缓存，也能通过 `~/.local/bin/setup-aiwb-context` 离线预览、应用、检查和恢复项目配置。
 
-单独维护既有机器上的配置块或检查工具路径，可用 [0.5.0 本地候选的外部 Profile](aiwb-tools.md#用外部-profile-维护既有机器)。该入口要求显式传入文件和组件，支持下方源码 Profile 的声明式子集。PyPI 0.4.0 仍使用上面的项目级命令。
+用 `uvx aiwb-tools@0.5.0 env --help` 查看[外部 Profile 维护与恢复](aiwb-tools.md#用外部-profile-维护既有机器)命令。无需 Git 仓库或固定入口。用 `--profile-file` 指定本机 JSON 的绝对路径，用 `--only` 选择配置块或要检查的工具。此入口支持下方源码 Profile 的声明式子集。自定义过 `PYTHONPATH` 时，先核对[模块搜索路径](aiwb-tools.md#选择运行方式)。
 
 Before asking for credentials or identifiers, use the opt-in
 [managed configuration preflight](managed-preflight.md) in the actual task environment.
@@ -32,7 +32,7 @@ For client loading and worktree verification, use the [Kimi and MiniMax validati
 
 ## 按需读取项目知识
 
-用 `uvx aiwb-tools@0.4.0 knowledge --help` 查看命令，或在持久安装后运行 `aiwb-tools knowledge --help`。按[项目知识指南](project-knowledge.md#用-aiwb-tools-管理绑定)绑定、读取、核验、停用和恢复知识，无需安装固定入口。绑定默认只读，写入私人草稿需单独授权。已有 AIWB 源码时，也可用 [project_knowledge.py](project-knowledge.md#使用源码直接查询) 直接查询指定目录。
+用 `uvx aiwb-tools@0.5.0 knowledge --help` 查看命令，或在持久安装后运行 `aiwb-tools knowledge --help`。按[项目知识指南](project-knowledge.md#用-aiwb-tools-管理绑定)绑定、读取、核验、停用和恢复知识，无需安装固定入口。绑定默认只读，写入私人草稿需单独授权。已有 AIWB 源码时，也可用 [project_knowledge.py](project-knowledge.md#使用源码直接查询) 直接查询指定目录。
 
 ## cc-dispatch 固定版本入口
 
