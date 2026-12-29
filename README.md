@@ -6,33 +6,33 @@ Manage project Skills, context and knowledge with [aiwb-tools from PyPI](#run-wi
 
 ### Run without cloning AI Workbench
 
-On macOS or Linux, use uv and Python 3.9+ to run [aiwb-tools 0.5.0](https://pypi.org/project/aiwb-tools/0.5.0/). Project operations also require Git.
+On macOS or Linux, use uv and Python 3.9+ to run [aiwb-tools 1.0.0](https://pypi.org/project/aiwb-tools/1.0.0/). Project operations also require Git.
 
 If `PYTHONPATH` includes the current directory, a local `aiwb_tools.py` can load before the installed package. Prefix a command with `env -u PYTHONPATH` to [clear the variable for that invocation](tools/environment/aiwb-tools.md#选择运行方式).
 
 Try the CLI with `uvx` to see what's available without applying a profile or changing a project.
 
 ```sh
-uvx aiwb-tools@0.5.0 --version
-uvx aiwb-tools@0.5.0 skills list
-uvx aiwb-tools@0.5.0 env --help
+uvx aiwb-tools@1.0.0 --version
+uvx aiwb-tools@1.0.0 skills list
+uvx aiwb-tools@1.0.0 env --help
 ```
 
-For a persistent installation, put uv's tool bin directory on `PATH` and run the following commands.
+For a persistent installation, put uv's tool bin directory on `PATH`. Install the CLI and check that it reports `aiwb-tools 1.0.0`. If you already have an older CLI, see the [upgrade instructions](tools/environment/aiwb-tools.md#选择运行方式).
 
 ```sh
-uv tool install aiwb-tools==0.5.0
+uv tool install aiwb-tools==1.0.0
 aiwb-tools --version
 aiwb-tools env --help
 ```
 
 - To [maintain an existing machine](tools/environment/aiwb-tools.md#用外部-profile-维护既有机器), preview changes with `aiwb-tools env plan`. Use `--profile-file` for the absolute path to a trusted local JSON file and `--only` to select components. Restore managed configuration blocks by backup ID. Tool checks report availability without installing software.
 - For a Git project, [install and remove Skills](tools/environment/aiwb-tools.md#安装和撤销), [set up the offline context launcher](tools/environment/aiwb-tools.md#项目上下文) or [bind project knowledge](tools/environment/project-knowledge.md#用-aiwb-tools-管理绑定).
-- For [local wheel tests](tools/environment/aiwb-tools.md#维护者本地演练) or [CLI rollback and configuration recovery](tools/environment/aiwb-tools.md#回退-cli-与恢复机器配置), follow the version-specific instructions in the guide.
+- See [local wheel tests](tools/environment/aiwb-tools.md#维护者本地演练) and [PyPI verification](tools/environment/aiwb-tools.md#正式发布和复验) for the release checks.
 
-**Testing 1.0.0 locally.** Use the [candidate wheel and migration example](tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill) in an isolated home. The current PyPI version remains 0.5.0. The candidate supports `test-design` from 0.1.0, complete Skill selections from 0.2.0–0.5.0, context installations from 0.3.0, knowledge bindings from 0.4.0 and configuration backups from 0.5.0.
+**Upgrading from 0.x?** Switching the CLI leaves managed data in place. [Migrate and roll back Skills](tools/environment/aiwb-tools.md#迁移和回滚已有-skill) in the original worktree. Version 1.0.0 supports `test-design` from 0.1.0 and complete Skill selections from 0.2.0–0.5.0. You can reuse context installations from 0.3.0, knowledge bindings from 0.4.0 and configuration backups from 0.5.0.
 
-Changing the CLI leaves managed data in place. Resolve conflicts without overwriting user edits. After an interruption, retry the original operation with the same version and selection. To go back, restore each changed resource separately before switching the CLI. The [1.x contract](tools/environment/aiwb-tools.md#1x-cli-兼容约定) covers flags, defaults, exit codes and output fields. Deprecated commands keep working throughout 1.x and get a documented replacement before removal in a later major version.
+Keep user edits intact when resolving conflicts. After an interruption, retry the original operation with the same version and selection. To go back, [restore each changed resource](tools/environment/aiwb-tools.md#1x-cli-兼容约定) before [switching the CLI back](tools/environment/aiwb-tools.md#回退-cli-与恢复机器配置). The 1.x contract preserves flags, defaults, exit codes and output fields. Deprecated commands keep working throughout 1.x and get a documented replacement before removal in a later major version.
 
 ### Run a repository profile
 

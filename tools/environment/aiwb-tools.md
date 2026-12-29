@@ -1,43 +1,41 @@
 # aiwb-tools 项目级 Skill、上下文、知识与环境维护
 
-在 macOS 或 Linux 上准备 uv 和 Python 3.9 及以上版本，即可从 [PyPI](https://pypi.org/project/aiwb-tools/0.5.0/) 使用 `aiwb-tools 0.5.0`。无需克隆 AIWB 或安装 `setup-aiwb`。项目操作还需要 Git。
+在 macOS 或 Linux 上准备 uv 和 Python 3.9 及以上版本，即可从 [PyPI](https://pypi.org/project/aiwb-tools/1.0.0/) 使用 `aiwb-tools 1.0.0`。无需克隆 AIWB 或安装 `setup-aiwb`。项目操作还需要 Git。
 
 要用[外部 Profile 维护既有机器](#用外部-profile-维护既有机器)，通过 `env` 选择配置块或检查工具路径。无需 Git 工作树或固定入口。安装 CLI 不会自动应用 Profile。
 
 要绑定、读取或核验[项目知识](project-knowledge.md#用-aiwb-tools-管理绑定)，直接使用 `knowledge` 命令。绑定默认只读，采集发现和反馈反例需要显式授权仓外私人草稿目录。要按项目声明配置 Codex 和 Trae，请单独[安装项目上下文固定入口](#项目上下文)。
 
-安装 CLI 不会自动绑定知识、安装固定入口或迁移已有 Skill。在正式版 0.5.0 下，0.2.0、0.3.0 和 0.4.0 的 Skill 仍由原版本管理，例如 `uvx aiwb-tools@0.4.0 skills check --only test-design`。撤销时使用相同版本的 `skills remove`。
-
-**1.0.0 目前仅供本地演练。** 使用[隔离环境中的候选 wheel](#用本地-wheel-验证离线启动)验证[整组迁移和回滚](#用候选包迁移和回滚-skill)。以下 PyPI 示例继续使用已发布的版本。
+安装 CLI 不会自动绑定知识、安装固定入口或迁移已有 Skill。已有 0.x 安装时，先按[版本对照表](#1x-cli-兼容约定)选择操作。迁移前仍可用原版检查或撤销 Skill。要试跑升级，可直接用 [PyPI 正式包迁移和回滚](#迁移和回滚已有-skill)，也可用[本地候选 wheel 离线演练](#用候选包迁移和回滚-skill)。
 
 ## 选择运行方式
 
 默认情况下，临时和持久入口都不会导入当前目录里的同名脚本。如果 **`PYTHONPATH` 包含当前目录或其他不可信目录**，其中的 `aiwb_tools.py` 可能先于已安装的包加载。`env` 子进程会忽略 `PYTHONPATH`，这项隔离无法保护更早的 CLI 导入步骤。
 
-想只为本次调用清除该变量，可运行 `env -u PYTHONPATH uvx aiwb-tools@0.5.0 env --help`。已持久安装时用 `env -u PYTHONPATH aiwb-tools env --help`。后续命令也可加同一前缀。
+想只为本次调用清除该变量，可运行 `env -u PYTHONPATH uvx aiwb-tools@1.0.0 env --help`。已持久安装时用 `env -u PYTHONPATH aiwb-tools env --help`。后续命令也可加同一前缀。
 
 用 `uvx` **临时运行**，在任意目录查看版本、可用的 Skill 和命令帮助。
 
 ```sh
-uvx aiwb-tools@0.5.0 --version
-uvx aiwb-tools@0.5.0 skills list
-uvx aiwb-tools@0.5.0 knowledge --help
-uvx aiwb-tools@0.5.0 env --help
+uvx aiwb-tools@1.0.0 --version
+uvx aiwb-tools@1.0.0 skills list
+uvx aiwb-tools@1.0.0 knowledge --help
+uvx aiwb-tools@1.0.0 env --help
 ```
 
-如需**持久安装**，确保 uv 的工具目录在 `PATH` 中，再安装固定版本。
+如需**持久安装**，确保 uv 的工具目录在 `PATH` 中。首次安装用下面的命令。若已用 uv 安装旧版，将第一行换成 `uv tool install --force aiwb-tools==1.0.0`。
 
 ```sh
-uv tool install aiwb-tools==0.5.0
+uv tool install aiwb-tools==1.0.0
 aiwb-tools --version
 aiwb-tools knowledge --help
 aiwb-tools env --help
 ```
 
-确认 `--version` 输出 `aiwb-tools 0.5.0`。安装、替换或卸载 CLI 都不改动项目。下文使用持久入口。临时运行时，将命令开头的 `aiwb-tools` 换成 `uvx aiwb-tools@0.5.0`。在目标 Git 工作树根目录运行以下命令可预览 Skill 安装计划。
+确认 `--version` 输出 `aiwb-tools 1.0.0`。安装、替换或卸载 CLI 都不改动项目。下文使用持久入口。临时运行时，将命令开头的 `aiwb-tools` 换成 `uvx aiwb-tools@1.0.0`。在目标 Git 工作树根目录运行以下命令可预览 Skill 安装计划。
 
 ```sh
-uvx aiwb-tools@0.5.0 skills plan --only test-design
+uvx aiwb-tools@1.0.0 skills plan --only test-design
 ```
 
 从其他目录运行 `skills` 时，可在命令末尾加 `--project <项目根目录>`。每个工作树独立登记，不接受子目录或用户主目录。`knowledge` 使用 `--cwd` 定位工作树，允许从子目录调用。
@@ -113,16 +111,77 @@ uvx aiwb-tools@0.1.0 skills check --only test-design
 
 升级前会校验旧版来源、文件身份、摘要和入口，备份原文件与登记信息。备份的 `restore` 字段按参数列出恢复命令。回滚时原样指定升级时全部 `--only` 参数。若升级后又安装了依赖它的组合，先预览并撤销新增选择。保留升级组直至完成回滚，`remove` 会放弃该组的回滚入口。回滚恢复旧版资源和归属，CLI 仍为原来使用的版本。可再次升级，也可用 `uvx aiwb-tools@0.1.0 skills remove --only test-design` 撤销。
 
+## 迁移和回滚已有 Skill
+
+0.1.0 的单项安装按[上一节](#从正式-010-升级和回滚)操作。0.2.0 至 0.5.0 可从原工作树直接迁入 1.0.0。安装新版 CLI 后，旧登记仍由原版管理。`skills apply` 不会接管旧登记。
+
+以下用 Bash 和 PyPI 正式包演示 `0.5.0 → 1.0.0 → 0.5.0`。在同一个终端中完成后续步骤。
+
+- **迁移已有安装**时，进入原工作树根目录，沿用原 HOME，跳过临时项目的初始化，直接核对选择。
+- **试跑临时项目**时，新开 Bash 终端，先执行下面的命令。完成回滚和撤销后关闭该终端。
+
+```bash
+trial="$(mktemp -d)" || exit 1
+trial="$(cd "$trial" && pwd -P)" || exit 1
+mkdir "$trial/home" "$trial/project" || exit 1
+unset PYTHONPATH
+export HOME="$trial/home" UV_CACHE_DIR="$trial/cache" UV_NO_CONFIG=1
+export UV_TOOL_DIR="$trial/tools" UV_TOOL_BIN_DIR="$trial/bin"
+cd "$trial/project" || exit 1
+git init -q || exit 1
+uvx aiwb-tools@0.5.0 skills apply --only test-design
+```
+
+**核对选择。** 将 `old` 里的版本换成原安装版本，`pick` 填原先显式选择的 Skill。查看 `plan` 给出的起始版本和 `roots`。
+
+```bash
+old=(uvx aiwb-tools@0.5.0)
+new=(uvx aiwb-tools@1.0.0)
+pick=(--only test-design)
+"${new[@]}" skills plan "${pick[@]}"
+```
+
+迁移时用 `--only` 列全 `roots` 中的显式选择。漏选或多选会在写入前列出 `missing` 和 `extra`，退出 1。`install_with` 自动展开，`depends_on` 只校验[已固定的依赖](#准备只读依赖)。
+
+- 原来显式选择了 `deliver-spec` 和 `test-design`，用 `pick=(--only deliver-spec --only test-design)`。
+- 原来只选了 `deliver-spec`，用 `pick=(--only deliver-spec)`。即使自动安装了 `test-design`，也无需额外指定。
+
+**预览再迁移。** 原版检查通过后，核对预览中的来源、目标、范围和 `backup=` 路径。
+
+```bash
+"${old[@]}" skills check "${pick[@]}"
+"${new[@]}" skills update "${pick[@]}" --dry-run
+```
+
+确认后执行。上述四个旧版与 1.0.0 的 Skill 内容和依赖一致。更新会备份并切换登记，保留项目文件和链接。再次更新不新增备份。
+
+```bash
+"${new[@]}" skills update "${pick[@]}"
+"${new[@]}" skills check "${pick[@]}"
+```
+
+**需要回滚时**，用 1.0.0 和原选择恢复整组登记。确认第一行的预览后再执行后两行。原版检查通过后，可继续用原版管理。遇到冲突或中断时，按[检查和恢复](#检查和恢复)处理。
+
+```bash
+"${new[@]}" skills rollback "${pick[@]}" --dry-run
+"${new[@]}" skills rollback "${pick[@]}"
+"${old[@]}" skills check "${pick[@]}"
+```
+
+临时项目回滚后，可用 `"${old[@]}" skills remove "${pick[@]}"` 撤销测试安装。
+
+若此前从 0.1.0 经 0.5.0 升级，退回 0.5.0 后还可用 0.5.0 的 `skills rollback` 恢复更早的备份，再由 0.1.0 检查。需要同时切换持久 CLI 时，见[回退步骤](#回退-cli-与恢复机器配置)。
+
 ## 1.x CLI 兼容约定
 
 `aiwb-tools` 支持 macOS、Linux 和 Python 3.9+。项目操作需要 Git。1.x 保留下列命令、参数、默认行为、写入范围、退出码和输出字段的名称、类型及含义。小版本可增加兼容的命令、可选参数和字段，补丁版本只修复问题。弃用时提供替代命令和迁移示例，在下一主版本前保留旧调用。帮助排版、诊断原文和内部 Python API 可以变化。
 
 每次只操作指定范围。包版本、受管资源和备份分别校验。后续 1.x 须识别此前 1.x 的登记，格式变化时提供显式、可预览、可恢复的迁移。未知格式停止写入。旧 CLI 只管理它能识别的状态。
 
-| 已发布的起点 | 1.0.0 候选支持的操作 | 退回原状态 |
+| 已发布的起点 | 1.0.0 支持的操作 | 退回原状态 |
 | --- | --- | --- |
 | 0.1.0 | 单个 `test-design`，可在升级时加入组合 | [按升级时的整组选择回滚](#从正式-010-升级和回滚)，再用 0.1.0 检查 |
-| 0.2.0、0.3.0、0.4.0、0.5.0 | 原工作树内直接迁移全部显式 Skill 选择 | [原组回滚](#用候选包迁移和回滚-skill)，保留更早的 0.1.0 备份 |
+| 0.2.0、0.3.0、0.4.0、0.5.0 | 原工作树内直接迁移全部显式 Skill 选择 | [原组回滚](#迁移和回滚已有-skill)，保留更早的 0.1.0 备份 |
 | 0.3.0 至 0.5.0 | `context install` 切换固定入口，沿用项目快照 | [工具回滚和快照恢复分别执行](#分别恢复工具和项目)，声明、信任保持原样 |
 | 0.4.0、0.5.0 | 直接读取个人或团队绑定，沿用私人草稿 | 用停用时返回的整数修订[恢复最近一次登记](project-knowledge.md#停用与恢复) |
 | 0.5.0 | 用外部 Profile 检查、更新受管配置块 | 按 `backup=` 返回的 ID 从新到旧[恢复 v2 备份](#回退-cli-与恢复机器配置)，保留块外编辑 |
@@ -154,7 +213,7 @@ uvx aiwb-tools@0.1.0 skills check --only test-design
 - 分别新开 Codex 和 Claude Code 会话检查发现列表，再用 `$test-design`、`/test-design` 或对应的 `deliver-spec` 入口明确要求只读预览。撤销或回滚后新开会话复查。CLI 不启动客户端，也不修改信任设置。
 - 本机 `~/.local/share/aiwb-tools/projects/<项目绝对路径摘要>/` 下保存各包登记、`selection.json` 和 `backups/<SHA-256>.json`。保留这些记录，不将受管目标加入 Git。移动工作树前先在原位置撤销。文件相同也不能替代原有归属记录。
 - 遇到 `BLOCKED` 先保留现场。检查同名全局或项目入口、Git 跟踪状态、用户改动、链接和登记文件。若备份损坏，按报错路径从可信副本恢复相同摘要的备份后重试。无法证明归属时请原管理方处理，避免手改登记或强制覆盖。
-- `plan` 和 `--dry-run` 不写项目、登记或备份。变更中断后，按错误提示用原版本、原动作和原选择重试，例如 `uvx aiwb-tools@0.5.0 skills update --only test-design`。中断期间检查不会通过。若中断发生在 0.1.0 的操作中，先用原版完成该操作。
+- `plan` 和 `--dry-run` 不写项目、登记或备份。变更中断后，按错误提示用原版本、原动作和原选择重试，例如 1.0.0 更新单项时中断，就重试 `uvx aiwb-tools@1.0.0 skills update --only test-design`。中断期间检查不会通过。若中断发生在 0.1.0 的操作中，先用原版完成该操作。
 
 ## 项目上下文
 
@@ -165,19 +224,19 @@ uvx aiwb-tools@0.1.0 skills check --only test-design
 两种方式任选一种。用 **uvx 临时运行 CLI** 时，固定入口会在命令结束后保留。
 
 ```sh
-uvx aiwb-tools@0.5.0 context install --python "$(command -v python3.11)"
-uvx aiwb-tools@0.5.0 context check --version 0.5.0
+uvx aiwb-tools@1.0.0 context install --python "$(command -v python3.11)"
+uvx aiwb-tools@1.0.0 context check --version 1.0.0
 ```
 
-如需**持久安装 CLI**，确保 uv 的工具命令目录在 `PATH` 中。如果已按上文安装 0.5.0，跳过第一行。
+如需**持久安装 CLI**，确保 uv 的工具命令目录在 `PATH` 中。如果已按上文安装 1.0.0，跳过第一行。
 
 ```sh
-uv tool install aiwb-tools==0.5.0
+uv tool install aiwb-tools==1.0.0
 aiwb-tools context install --python "$(command -v python3.11)"
-aiwb-tools context check --version 0.5.0
+aiwb-tools context check --version 1.0.0
 ```
 
-两种方式都将 `setup-aiwb-context` 安装到 `~/.local/bin/`。`context check` 应报告 `version` 为 `0.5.0`、`verified` 为 `true`、`source_dirty` 为 `false`。同时核对实际解释器、来源提交、清单摘要和 `previous`。入口或载荷漂移时保留现场，核对[安装登记和修复边界](project-context-installation.md)。同版本不能覆盖不同内容。
+两种方式都将 `setup-aiwb-context` 安装到 `~/.local/bin/`。`context check` 应报告 `version` 为 `1.0.0`、`verified` 为 `true`、`source_dirty` 为 `false`。同时核对实际解释器、来源提交、清单摘要和 `previous`。入口或载荷漂移时保留现场，核对[安装登记和修复边界](project-context-installation.md)。同版本不能覆盖不同内容。
 
 ### 离线使用固定入口
 
@@ -203,14 +262,14 @@ entry="$HOME/.local/bin/setup-aiwb-context"
 
 ### 分别恢复工具和项目
 
-**回滚固定入口**前，运行 `aiwb-tools context check`，将返回的 `previous` 值赋给同名 shell 变量。例如从 0.4.0 升级到 0.5.0 后，若结果为 `0.4.0`，设置 `previous=0.4.0`。若结果为 `0.3.0`，则设置 `previous=0.3.0`。首次安装返回 `null`，没有可回滚版本。0.2.0 未分发固定入口。以下命令使用持久 CLI，也可把命令开头的 `aiwb-tools` 换成 `uvx aiwb-tools@0.5.0`。
+**回滚固定入口**前，运行 `aiwb-tools context check`，将返回的 `previous` 值赋给同名 shell 变量。例如从 0.5.0 切换到 1.0.0 后，若结果为 `0.5.0`，设置 `previous=0.5.0`。从 0.3.0 或 0.4.0 直接升级时，使用实际返回的旧版号。首次安装返回 `null`，没有可回滚版本。0.2.0 未分发固定入口。以下命令使用持久 CLI，也可把命令开头的 `aiwb-tools` 换成 `uvx aiwb-tools@1.0.0`。
 
 ```sh
 aiwb-tools context rollback --version "$previous"
 aiwb-tools context check --version "$previous"
 ```
 
-回滚只切换固定入口的工具版本，保留 CLI、知识绑定、Skill 和项目配置。要重新激活 0.5.0，重复上面的 `context install` 和 `context check --version 0.5.0`。
+回滚只切换固定入口的工具版本，保留 CLI、知识绑定、Skill 和项目配置。要重新激活 1.0.0，重复上面的 `context install` 和 `context check --version 1.0.0`。
 
 **恢复项目**使用固定入口。把 `backup` 设为本次应用打印的备份目录名，省略路径。先检查预览，再确认执行。
 
@@ -226,7 +285,7 @@ aiwb-tools context check --version "$previous"
 
 从 AIWB 根目录运行，使用 Python 3.11、uv 0.8.4 及已获取的 `origin/main`。`HEAD` 必须已在主线中。本地候选使用工作树的 CLI，按 `HEAD` 固定 Skill 和许可。无标签演练允许清单内的上下文和环境模块使用本地版本，两组资源分别报告 `source_dirty`。正式构建从发布提交读取这些文件。
 
-要复现正式 0.5.0 的摘要，请在 [`aiwb-tools-v0.5.0`](https://github.com/blackfaced/ai-workbench/tree/aiwb-tools-v0.5.0) 对应的干净工作树中运行。即使后续提交只改了文档，wheel 记录的来源提交也会改变，`gate` 会报告同版本摘要冲突。
+要复现正式 1.0.0 的摘要，请在 [`aiwb-tools-v1.0.0`](https://github.com/blackfaced/ai-workbench/tree/aiwb-tools-v1.0.0) 对应的干净工作树中运行。即使后续提交只改了文档，wheel 记录的来源提交也会改变，`gate` 会报告同版本摘要冲突。
 
 记录工作树状态、资源提交和 wheel 的 SHA-256。构建完成后，可在临时 Git 项目中用 `uvx --from "$wheel" aiwb-tools skills plan --only test-design` 预览，或在隔离环境中用 `uv tool install "$wheel"` 持久安装。演练中断时请用同一个 wheel 重试。
 
@@ -331,17 +390,11 @@ done
 )
 ```
 
-演练其他版本时，先用对应的正式 wheel 在隔离 HOME 和临时工作树中安装。升级、回滚和旧版检查须沿用这组目录。候选与将来的正式 wheel 可能具有不同的来源提交和清单摘要，请保留原候选直至回滚完成，日常项目继续使用原版。
-
-对 0.2.0 至 0.5.0 的安装，用候选 `skills plan` 查看 `roots` 和迁移提示。普通 `apply` 不会接管旧登记。迁移时用 `--only` 列全显式选择。例如原来显式选了 `deliver-spec` 和 `test-design`，就用 `pick=(--only deliver-spec --only test-design)`。若原来只选了前者，只传 `--only deliver-spec`。遗漏或额外选择会列出 `missing` 和 `extra`，退出 1。`install_with` 自动展开，`depends_on` 只校验[已固定的依赖](#准备只读依赖)。
-
-先核对 `--dry-run` 中的来源、目标、范围和 `backup=` 路径。四个版本的 Skill 内容和依赖相同，升级只切换登记，保留项目文件与链接的身份。重复更新不新增备份。遇到冲突或中断按[检查和恢复](#检查和恢复)处理。需要回滚时保持原选择，先用同一个候选执行整组 `rollback`，再用旧 CLI 核验。此前从 0.1.0 升过级的项目，仍可用中间版本继续回滚到 0.1.0。不要用 `remove` 代替回滚。
-
-**退回持久 CLI** 时，根据实际改动先分别恢复上表中的资源。仅切换过 CLI 可直接运行 `uv tool install --force aiwb-tools==0.5.0`，离线时改用 `uv tool install --force "$wheel050"`。用 `aiwb-tools --version` 核对。若要继续退回 0.4.0，见[旧版回退说明](#回退-cli-与恢复机器配置)。
+演练其他版本时，在独立 HOME 和临时工作树中用对应的正式 wheel 建立旧版安装。升级、回滚和旧版检查须沿用这组目录。组合迁移按[原有显式选择](#迁移和回滚已有-skill)设置 `pick`，先在临时项目中准备好[只读依赖](#准备只读依赖)。本地候选和同版本的 PyPI wheel 可能有不同的来源提交和清单摘要，请保留原候选直至回滚完成。
 
 ## 用外部 Profile 维护既有机器
 
-已有可信的本机 Profile 时，可以直接预览。假设 `$HOME/demo.json` 中有 `demo-block`，运行 `uvx aiwb-tools@0.5.0 env plan --profile-file "$HOME/demo.json" --only demo-block`。持久安装后将 `uvx aiwb-tools@0.5.0` 换成 `aiwb-tools`。`plan`、`check` 和 `apply` 都需要绝对路径及至少一个 `--only`。先核对选中项和 `install_with` 带入的组件，再决定是否应用。
+已有可信的本机 Profile 时，可以直接预览。假设 `$HOME/demo.json` 中有 `demo-block`，运行 `uvx aiwb-tools@1.0.0 env plan --profile-file "$HOME/demo.json" --only demo-block`。持久安装后将 `uvx aiwb-tools@1.0.0` 换成 `aiwb-tools`。`plan`、`check` 和 `apply` 都需要绝对路径及至少一个 `--only`。先核对选中项和 `install_with` 带入的组件，再决定是否应用。
 
 ### 从 PyPI 运行示例
 
@@ -356,9 +409,9 @@ export HOME="$trial/home" UV_CACHE_DIR="$trial/cache" UV_NO_CONFIG=1
 export UV_TOOL_DIR="$trial/tools" UV_TOOL_BIN_DIR="$trial/bin"
 export PATH="$trial/bin:$PATH"
 
-e=(uvx aiwb-tools@0.5.0 env)
+e=(uvx aiwb-tools@1.0.0 env)
 # 或持久安装到隔离目录
-# uv tool install aiwb-tools==0.5.0 || exit 1
+# uv tool install aiwb-tools==1.0.0 || exit 1
 # e=(aiwb-tools env)
 ```
 
@@ -431,33 +484,47 @@ backup="$(printf '%s\n' "$mixed" | sed -n 's/^backup=//p')"
 
 ### 回退 CLI 与恢复机器配置
 
-安装、切换或卸载 CLI 都不会自动应用或撤销配置。要回退持久安装的 CLI，运行 `uv tool install --force aiwb-tools==0.4.0`，再用 `aiwb-tools --version` 核对版本。离线时可用 `uv tool install --force "$wheel040"`，其中 `wheel040` 是已核对摘要的[正式 0.4.0 wheel](https://pypi.org/project/aiwb-tools/0.4.0/#files) 的绝对路径。
+更换 CLI 不会自动撤销受管资源。**仅换过 CLI** 时可直接回退。若还改过资源，先按[版本对照表](#1x-cli-兼容约定)分别恢复需要撤销的 Skill、固定入口、项目配置、知识绑定或机器配置。
 
-0.4.0 没有 `env`。需要撤销配置时，优先在回退前用 0.5.0 恢复。已回退时，可临时调用 0.5.0，保留现有 CLI。将 `backup` 设为要撤销的那次 `apply` 输出的备份 ID，确认预览后再执行第二行。
+**恢复机器配置。** 把 `backup` 设为要撤销的那次 `apply` 输出的备份 ID。确认预览后执行第二行。若 0.5.0 首次应用、1.0.0 随后更新，先用 1.0.0 的备份恢复旧块，再用 0.5.0 的 v2 备份撤销首次登记和配置块。每次都用对应的 ID 预览。
 
 ```sh
-uvx aiwb-tools@0.5.0 env restore --backup "$backup" --dry-run
-uvx aiwb-tools@0.5.0 env restore --backup "$backup"
+uvx aiwb-tools@1.0.0 env restore --backup "$backup" --dry-run
+uvx aiwb-tools@1.0.0 env restore --backup "$backup"
 ```
 
-离线时可将命令开头换成 `uvx --from "$wheel" aiwb-tools env restore`，其中 `wheel` 指向已核验的 0.5.0 wheel。配置恢复只处理受管块和登记，不降级外部软件或撤销安装器的副作用。
+离线时把 `uvx aiwb-tools@1.0.0` 换成 `uvx --from "$wheel" aiwb-tools`，其中 `wheel` 指向已核验的 1.0.0 wheel。恢复只处理受管块和登记，不降级外部软件或撤销安装器的副作用。
+
+**退回持久 CLI。** 运行 `uv tool install --force aiwb-tools==0.5.0`，再用 `aiwb-tools --version` 核对。离线时改用 `uv tool install --force "$wheel050"`，其中 `wheel050` 指向已核验的[正式 0.5.0 wheel](https://pypi.org/project/aiwb-tools/0.5.0/#files)。
+
+若要继续退回 0.4.0，运行 `uv tool install --force aiwb-tools==0.4.0`，或用 `uv tool install --force "$wheel040"` 安装已核验的[正式 0.4.0 wheel](https://pypi.org/project/aiwb-tools/0.4.0/#files)。0.4.0 没有 `env`。已回退时，仍可用上面的 `uvx` 命令恢复配置。需要用 0.5.0 恢复该版的备份时，将命令开头换成 `uvx aiwb-tools@0.5.0` 或 `uvx --from "$wheel050" aiwb-tools`。
 
 ## 正式发布和复验
 
 沿用独立的 PyPI Trusted Publisher。项目名为 `aiwb-tools`，GitHub 仓库为 `blackfaced/ai-workbench`，工作流为 [publish-aiwb-tools.yml](../../.github/workflows/publish-aiwb-tools.yml)，环境为 `pypi-aiwb-tools`。GitHub 侧将该环境限制到 `aiwb-tools-v*` 标签，限制创建人并禁止改写和删除。保留 `setup-aiwb` 原有绑定与规则。
 
-仅在上述配置完成、主线检查通过且获准发布后，创建指向该主线提交的专用版本标签。标签版本、包版本和 wheel 元数据必须一致。仅上传任务使用 OIDC。上传结果不确定时先查 PyPI。若已发布但验收失败，保留发行物，用工作流手动复验或以下只读命令，传入对应正式版本和原始摘要。以下使用 [PyPI 0.5.0 正式 wheel](https://pypi.org/project/aiwb-tools/0.5.0/#files) 的 SHA-256。
+仅在上述配置完成、主线检查通过且获准发布后，创建指向该主线提交的专用版本标签。标签版本、包版本和 wheel 元数据必须一致。仅上传任务使用 OIDC。上传结果不确定时先查 PyPI。若文件已发布但安装索引尚未更新，核对摘要后仅重试 `verify`。手动运行工作流时输入正式版本和原始 SHA-256，只复验已发布的文件。
+
+### 复验 PyPI 1.0.0
+
+[发布工作流](https://github.com/blackfaced/ai-workbench/actions/runs/52438080198)从 [`aiwb-tools-v1.0.0`](https://github.com/blackfaced/ai-workbench/tree/aiwb-tools-v1.0.0)（提交 [`afcd3df`](https://github.com/blackfaced/ai-workbench/commit/afcd3dfb3ffa802a15f3b267f8e4024dabffabbd)）构建并上传了 [`aiwb_tools-1.0.0-py3-none-any.whl`](https://pypi.org/project/aiwb-tools/1.0.0/#files)（192747 字节）。PyPI 下载文件与通过候选验收的 wheel 逐字节一致。
+
+[GitHub Actions](https://github.com/blackfaced/ai-workbench/actions/runs/52438080198/job/162221562368)、macOS 和禁网 Linux 容器各有 37 条通过记录，结果逐项一致。复验覆盖 `uvx` 与 `uv tool install` 两种入口、CLI 兼容性、五个 0.x 版本的迁移与回滚，以及项目快照、知识绑定和机器配置恢复。
+
+从 AIWB 根目录用 Python 3.11 和 uv 0.8.4 运行以下只读命令。脚本核对 PyPI 文件、来源清单和给定的 SHA-256，再在隔离环境复验。成功时退出 0。保留实际运行链接、提交、摘要和结果。
 
 ```sh
-digest=2956bf37de6ed689d078226fa2948cb16e700938a47fbb41bc395c7c106161f6
-python3.11 -B tools/environment/release_aiwb_tools.py verify --version 0.5.0 --sha256 "$digest"
+digest=85ca69a6720a87e66f577305c9b5097801f7571b2d1a0a5a3f98716b567123df
+python3.11 -B tools/environment/release_aiwb_tools.py verify --version 1.0.0 --sha256 "$digest"
 ```
 
-复验旧版时使用对应版本的摘要。以下命令可核对回退所用的 [PyPI 0.4.0 正式 wheel](https://pypi.org/project/aiwb-tools/0.4.0/#files)。
+### 复验回滚所用的旧版
+
+分别使用 [PyPI 0.5.0](https://pypi.org/project/aiwb-tools/0.5.0/#files) 和 [PyPI 0.4.0](https://pypi.org/project/aiwb-tools/0.4.0/#files) 的正式摘要。
 
 ```sh
+digest050=2956bf37de6ed689d078226fa2948cb16e700938a47fbb41bc395c7c106161f6
+python3.11 -B tools/environment/release_aiwb_tools.py verify --version 0.5.0 --sha256 "$digest050"
 digest040=7ff2fe0b4de874320bf1747e0fd41a782a78647a2d33e9196119ced59959e924
 python3.11 -B tools/environment/release_aiwb_tools.py verify --version 0.4.0 --sha256 "$digest040"
 ```
-
-正式复验校验 PyPI 文件和来源清单，在隔离环境验证两条安装路径、知识绑定与私人草稿、清缓存后运行、工具回滚、项目快照恢复和旧版 Skill 兼容性。若索引暂时查不到已发布的版本，核对文件摘要后仅重试 `verify`。记录实际运行链接、提交、摘要和结果。
