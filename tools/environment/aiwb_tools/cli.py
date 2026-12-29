@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 from . import _io as io, _tree
-from .catalog import LEGACY, closure, digest, require, validate
+from .catalog import LEGACY, SKILL_RELEASES, closure, digest, previous_packages, require, validate
 
 NAME = "aiwb-tools"
 HERE = Path(__file__).resolve().parent
@@ -70,6 +70,10 @@ class Installation:
                 require(not os.path.lexists(path), f"unmanaged entry: {path}")
             return None
         data = json.loads(self.receipt.read_bytes())
+        require(isinstance(data, dict) and set(data) == {
+            "installation", "identity", "created", "resources", "alias_identity", "phase"
+        } and isinstance(data["resources"], dict) and data["resources"].keys() == self.files.keys(),
+                f"invalid receipt format: {self.receipt}")
         require(data["installation"] == self.expected, f"receipt differs from pinned release: {self.receipt}")
         require(isinstance(data["created"], dict) and set(data["created"]) <= set(map(str, PARENTS)),
                 "invalid receipt directories")
@@ -223,17 +227,31 @@ class Project:
         self.release = dict(project=str(root), version=catalog["version"], catalog=digest(encoded(catalog)))
         self.state = (json.loads(self.path.read_bytes()) if self.token else
                       dict(release=self.release, roots=[], backup=None))
-        require(self.state["release"] == self.release, "selection belongs to a different project or release")
+        require(isinstance(self.state, dict) and {"release", "roots", "backup"} <= self.state.keys() and
+                set(self.state) <= {"release", "roots", "created", "backup", "pending", "upgrade_roots", "migration"},
+                "unknown selection format; check with the original CLI")
+        require(self.state["release"]["project"] == str(root), "selection belongs to a different project")
         self.roots = set(self.state["roots"])
+        require(self.state["roots"] == sorted(self.roots), "invalid selection roots")
         self.active = closure(self.packages, self.roots)
         self.pending = self.state.get("pending")
+        if "pending" in self.state:
+            require(isinstance(self.pending, dict) and self.pending.get("action") in
+                    ("apply", "remove", "update", "rollback") and isinstance(self.pending.get("only"), list)
+                    and self.pending["only"], "invalid interrupted operation; check with the original CLI")
+        if "migration" in self.state:
+            require(self.state["backup"] is None and isinstance(self.state["migration"], str)
+                    and re.fullmatch("[0-9a-f]{64}", self.state["migration"])
+                    and self.state.get("upgrade_roots") and set(self.state["upgrade_roots"]) <= self.roots,
+                    "invalid migration record")
         require(isinstance(self.state.get("created", {}), dict)
                 and set(self.state.get("created", {})) <= set(map(str, PARENTS)),
                 "invalid selection directories")
 
     def save(self):
-        io.atomic_write(self.path, encoded(self.state), self.token, mode=0o600)
-        self.token = io.fingerprint(self.path, writable=False)
+        raw = encoded(self.state)
+        io.atomic_write(self.path, raw, self.token, mode=0o600)
+        self.token = digest(raw)
 
     def inspect(self, name):
         unit = Installation(self.root, self.packages[name])
@@ -251,31 +269,161 @@ class Project:
         restore = [NAME, "skills", "rollback", "--project", str(self.root)]
         for name in sorted(names):
             restore.extend(["--only", name])
-        payload = encoded(dict(release=self.release, receipt=data, files=files,
-                               roots=sorted(names), restore=restore))
+        return self.write_backup(dict(release=self.release, receipt=data, files=files,
+                                      roots=sorted(names), restore=restore))
+
+    def write_backup(self, data, *, preview=False):
+        payload = encoded(data)
         key = digest(payload)
         path = self.path.parent / "backups" / (key + ".json")
         token = io.fingerprint(path, writable=False)
         if token is None:
-            io.atomic_write(path, payload, None, mode=0o600)
+            io.guard_write(path)
+            if not preview:
+                io.atomic_write(path, payload, None, mode=0o600)
         else:
             require(token == key, "existing backup damaged")
         return key
 
-    def restore_files(self, key, names):
+    def read_backup(self, key):
         require(key and re.fullmatch("[0-9a-f]{64}", key), "no verified backup for this update")
         path = self.path.parent / "backups" / (key + ".json")
         require(io.fingerprint(path, writable=False) == key, f"backup missing or damaged: {path}")
         raw = path.read_bytes()
         require(digest(raw) == key, f"backup changed: {path}")
-        payload = json.loads(raw)
-        require(payload["release"] == self.release and payload["roots"] == sorted(names)
+        return json.loads(raw)
+
+    def restore_files(self, key, names, release=None):
+        payload = self.read_backup(key)
+        release = release or self.release
+        require(payload["release"] == release and payload["roots"] == sorted(names)
                 and payload["receipt"]["installation"] == Installation(self.root, LEGACY).expected,
                 "rollback requires the original project and complete update selection")
+        require(isinstance(payload["files"], dict), "invalid backup format")
         files = {k: base64.b64decode(v, validate=True) for k, v in payload["files"].items()}
         require({k: digest(v) for k, v in files.items()} == LEGACY["files"], "invalid backup resources")
-        print(f"backup={path} from={LEGACY['version']} to={self.catalog['version']}")
+        if release == self.release:
+            print(f"backup={self.path.parent / 'backups' / (key + '.json')} "
+                  f"from={LEGACY['version']} to={release['version']}")
         return files
+
+    def migration_sources(self, old):
+        release = old["release"]
+        version = release["version"]
+        packages = previous_packages(self.catalog, version)
+        require(release == dict(project=str(self.root), version=version, catalog=SKILL_RELEASES[version][1]),
+                "unknown project or catalog; check with the original CLI")
+        require("pending" not in old, f"finish interrupted operation with aiwb-tools {version} first")
+        require({"roots", "created", "backup", "release"} <= old.keys()
+                and old.keys() <= {"roots", "created", "backup", "release", "upgrade_roots"}
+                and self.roots and old["roots"] == sorted(self.roots)
+                and old["created"] == self.state["created"],
+                "rollback requires the original project and complete selection")
+        # A 0.1.0 -> 0.x update may still have its own rollback. Preserve that
+        # pointer and validate its payload before either transition.
+        if old["backup"] is not None or "upgrade_roots" in old:
+            group = old["upgrade_roots"]
+            require(isinstance(group, list) and group == sorted(set(group))
+                    and LEGACY["name"] in group and set(group) <= self.roots, "invalid previous update group")
+            self.restore_files(old["backup"], group, release)
+        # A damaged selection must not leave other 0.x receipts behind.
+        # The original 0.1.0 singleton can coexist independently.
+        for name in packages.keys() - self.active:
+            path = self.path.parent / (name + ".json")
+            if io.fingerprint(path, writable=False) is not None:
+                require(name == LEGACY["name"] and json.loads(path.read_bytes())["installation"]["source"] == LEGACY,
+                        f"{name}: receipt outside selection; check with the original CLI")
+        return packages
+
+    def migration_receipts(self, packages, backup, rollback):
+        """Preflight the whole group, including writes finished before an interruption."""
+        references(self.root, self.catalog, self.active)
+        receipts, files, writes = {}, {}, []
+        repeated = backup is not None and not rollback and not self.pending
+        for name in sorted(self.active):
+            conflict_check(self.root, name)
+            prior = Installation(self.root, packages[name])
+            current = Installation(self.root, self.packages[name])
+            source, target = (current, prior) if rollback else (prior, current)
+            role = "selected" if name in self.roots else "install-with"
+            print(f"{name} role={role} source={source.expected['source']['revision']} "
+                  f"target={target.expected['source']['revision']}")
+            original = prior.inspect() if backup is None else backup["receipts"][name]
+            require(original and original["phase"] == "active" and original["installation"] == prior.expected,
+                    f"{name}: missing or invalid original receipt")
+            before = dict(original, installation=source.expected)
+            after = dict(original, installation=target.expected)
+            if repeated or (self.pending and io.fingerprint(target.receipt, writable=False) == digest(encoded(after))):
+                require(target.inspect() == after, f"{name}: changed since migration")
+            else:
+                if backup is not None:
+                    require(source.inspect() == before, f"{name}: receipt or resources changed")
+                io.guard_write(source.receipt)
+                writes.append((source, before, after))
+            receipts[name] = original
+            files[name] = {}
+            for path, checksum in prior.files.items():
+                data = (prior.package / path).read_bytes()
+                require(digest(data) == checksum, f"{name}: changed during backup: {path}")
+                files[name][path] = base64.b64encode(data).decode()
+        return receipts, files, writes
+
+    def migrate(self, action, names, preview):
+        """Switch receipts only. All four 0.x catalogs share the verified 1.0 Skill files."""
+        first = self.state["release"] != self.release
+        if first:
+            old = self.state
+            backup = None
+        else:
+            backup = self.read_backup(self.state["migration"])
+            require(backup["release"] == self.release, "migration backup belongs to another release")
+            old = backup["selection"]
+        packages = self.migration_sources(old)
+        version = old["release"]["version"]
+        options = " ".join("--only " + name for name in sorted(self.roots))
+        if first:
+            require(action in ("plan", "update"),
+                    f"installed with aiwb-tools {version}; use that version or skills update {options} --dry-run")
+        if action != "plan":
+            require(names == self.roots, f"complete selection required: missing={sorted(self.roots - names)} "
+                    f"extra={sorted(names - self.roots)}; use --only for each root: {options}")
+        rollback = action == "rollback"
+        print(f"project={self.root}\nselection={self.path}")
+        print(f"transition={action} {version} {'<-' if rollback else '->'} {self.release['version']} "
+              f"roots={sorted(self.roots)}")
+        receipts, files, writes = self.migration_receipts(packages, backup, rollback)
+        payload = dict(release=self.release, selection=old, receipts=receipts, files=files)
+        if backup is not None:
+            require(payload == backup, "migration backup differs from installed resources")
+            if not self.pending and not rollback:
+                return "unchanged"
+        if action == "plan":
+            print(f"upgrade available from {version}; use skills update {options} --dry-run")
+            return "planned"
+        io.guard_write(self.path)
+        key = self.write_backup(payload, preview=preview) if first else self.state["migration"]
+        print(f"backup={self.path.parent / 'backups' / (key + '.json')}")
+        if preview:
+            return "would " + action
+        if not self.pending:
+            self.state = dict(release=self.release, roots=old["roots"], created=old["created"], backup=None,
+                              upgrade_roots=old["roots"], migration=key,
+                              pending=dict(action=action, only=sorted(names), migration=key))
+            self.save()
+        for unit, before, after in writes:
+            require(unit.inspect() == before, f"{unit.name}: changed since preflight")
+            io.atomic_write(unit.receipt, encoded(after), unit.token, mode=0o600)
+        for name in sorted(self.active):
+            unit = Installation(self.root, (packages if rollback else self.packages)[name])
+            require(unit.inspect() == dict(receipts[name], installation=unit.expected),
+                    f"{name}: incomplete migration")
+        require(self.read_backup(key) == payload, "migration backup changed during update")
+        if rollback:
+            self.state = old
+        else:
+            self.state.pop("pending")
+        self.save()
+        return "rolled back" if rollback else "updated"
 
     def preflight(self, selected, action, preview):
         migrating = action in ("update", "rollback")
@@ -340,6 +488,16 @@ class Project:
     def run(self, action, names, preview):
         selected = closure(self.packages, names)
         operation = dict(action=action, only=sorted(names))
+        if self.state["release"] != self.release:
+            return self.migrate(action, names, preview)
+        if "migration" in self.state:
+            if self.pending and "migration" in self.pending:
+                require(action in ("update", "rollback")
+                        and self.pending == dict(operation, migration=self.state["migration"]),
+                        f"interrupted migration; retry skills {self.pending['action']} with the original selection")
+                return self.migrate(action, names, preview)
+            if not self.pending and action in ("rollback", "update"):
+                return self.migrate(action, names, preview)
         if self.pending:
             phase = {"apply": "installing", "remove": "removing", "update": "updating", "rollback": "rolling back"}
             require(self.pending == operation,
@@ -420,6 +578,7 @@ class Project:
         else:
             if not set(self.state.get("upgrade_roots", [])) <= remaining:
                 self.state.pop("upgrade_roots", None)
+                self.state.pop("migration", None)
                 self.state["backup"] = None
             self.save()
         return {"apply": "installed", "remove": "removed", "update": "updated",
