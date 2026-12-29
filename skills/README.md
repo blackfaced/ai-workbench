@@ -104,7 +104,9 @@ Select a clean, pinned AIWB checkout. From its root:
 
 ### Preview and check a fixed project package
 
-Without an AIWB checkout, run `uvx aiwb-tools@0.5.0 skills list` or install the CLI from [PyPI](https://pypi.org/project/aiwb-tools/0.5.0/) with `uv tool install aiwb-tools==0.5.0`. For Skills installed with 0.2.0, 0.3.0 or 0.4.0, use the matching CLI version to check or remove them. The [aiwb-tools guide](../tools/environment/aiwb-tools.md) covers project-local installation of `test-design`, `deliver-spec`, `self-test-report` and `writing-docs`, pinned references, guarded removal and rollback to 0.1.0. The read-only source workflow below covers a wider set of Skills.
+Without an AIWB checkout, run `uvx aiwb-tools@1.0.0 skills list` or install the CLI from [PyPI](https://pypi.org/project/aiwb-tools/1.0.0/) with `uv tool install aiwb-tools==1.0.0`. The [installation guide](../tools/environment/aiwb-tools.md#安装和撤销) covers `test-design`, `deliver-spec`, `self-test-report` and `writing-docs`, including pinned references and guarded removal.
+
+For a 0.x installation, use the original CLI to check or remove Skills until you migrate them. Follow the [0.1.0 upgrade](../tools/environment/aiwb-tools.md#从正式-010-升级和回滚) or [migrate the full 0.2.0–0.5.0 selection](../tools/environment/aiwb-tools.md#迁移和回滚已有-skill). Use 1.0.0 for the rollback and the original CLI to check the restored installation. The read-only source workflow below covers a wider set of Skills.
 
 Use the environment tool from a Git checkout of AIWB. Choose a full commit SHA from that checkout and the exact target project's Git root. The example uses the `home-mac` Profile as the source of shared file mappings for `setup-aiwb`, `deliver-spec` and its companions. The Profile name here selects mappings on any host.
 
