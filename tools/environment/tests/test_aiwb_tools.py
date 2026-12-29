@@ -19,7 +19,7 @@ import release_aiwb_tools as release
 from release_setup_aiwb import published, sha, snapshot
 from test_project_knowledge import AUTH, DECL, ENTRY, IDENTITY, SOURCE
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 NAME = "aiwb-tools"
 SKILL = "test-design"
 WORKFLOW = release.ROOT / ".github/workflows/publish-aiwb-tools.yml"
@@ -808,14 +808,19 @@ class Projects(unittest.TestCase):
                 self.cli.closure(packages, ["deliver-spec"])
         self.assertFalse(self.package.exists())
 
-    def previous_selection(self, *roots):
-        # 0.2.0 has no context/environment payload. Reconstruct its actual
-        # source.json from the common files and pins, not a hand-edited receipt.
-        number = "0.2.0"
+    def previous_catalog(self, number):
+        # Reconstruct the official source.json. Only 1.0.0 includes both
+        # current payloads, while 0.2.0 has just the Skill catalog.
         revision, checksum = self.cli.SKILL_RELEASES[number]
         old = dict(version=number, revision=revision, references=self.catalog["references"],
                    packages=self.cli.previous_packages(self.catalog, number))
+        if number == "1.0.0":
+            old.update(context=self.catalog["context"], environment=self.catalog["environment"])
         self.assertEqual(sha(self.cli.encoded(old)), checksum)
+        return old
+
+    def previous_selection(self, *roots, number="0.2.0"):
+        old = self.previous_catalog(number)
         if set(roots) != {SKILL}:
             pin = old["references"]["writing-for-agents"]
             ref = self.root / self.cli.SLOT / "writing-for-agents"
@@ -826,6 +831,43 @@ class Projects(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.cli.Project(self.root, old).run("apply", set(roots), False)
         return old
+
+    def test_patch_upgrade_preserves_previous_migration(self):
+        original = self.previous_selection(SKILL)
+        stable = self.previous_catalog("1.0.0")
+        path = self.receipt.parent / "selection.json"
+        before = path.read_bytes()
+        with redirect_stdout(io.StringIO()):
+            self.cli.Project(self.root, stable).run("update", {SKILL}, False)
+        migrated = path.read_bytes()
+        key = json.loads(migrated)["migration"]
+        backup = self.receipt.parent / "backups" / (key + ".json")
+        data = backup.read_bytes()
+        backup.write_bytes(b"damaged")
+        self.blocked("plan", "update")
+        backup.write_bytes(data)
+        self.assertIn("upgrade available from 1.0.0", self.invoke("plan"))
+        self.invoke("update")
+        self.invoke("check")
+        backup.unlink()
+        self.blocked("rollback")
+        backup.write_bytes(data)
+        self.invoke("rollback")
+        self.assertEqual(path.read_bytes(), migrated)
+        with redirect_stdout(io.StringIO()):
+            self.cli.Project(self.root, stable).run("rollback", {SKILL}, False)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(self.cli.Project(self.root, original).run("check", {SKILL}, False), "verified")
+
+    def test_patch_upgrade_from_fresh_stable_install(self):
+        old = self.previous_selection("deliver-spec", SKILL, number="1.0.0")
+        extra = ("--only", "deliver-spec")
+        self.blocked("update")
+        self.invoke("update", *extra)
+        self.invoke("check", *extra)
+        self.invoke("rollback", *extra)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(self.cli.Project(self.root, old).run("check", {SKILL, "deliver-spec"}, False), "verified")
 
     def test_complete_migration_keeps_original_files_and_ownership(self):
         old = self.previous_selection("deliver-spec", SKILL)
@@ -1126,7 +1168,7 @@ class Release(unittest.TestCase):
         tag = NAME + "-v" + VERSION
         for spec, prefix in [(workflow, NAME), (old, "setup-aiwb")]:
             pattern = spec.split("tags: ['")[1].split("']")[0]
-            for ref in ("main", "v0.2.0", "setup-aiwb-v0.2.1", tag):
+            for ref in ("main", "v0.2.0", "setup-aiwb-v0.2.2", tag):
                 self.assertEqual(fnmatch.fnmatchcase(ref, pattern), ref.startswith(prefix + "-v"))
         self.assertEqual(workflow.count("id-token: write"), 1)
         publish = workflow.split("\n  publish:\n")[1].split("\n  verify:\n")[0]

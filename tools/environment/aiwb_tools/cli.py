@@ -315,18 +315,31 @@ class Project:
                 "unknown project or catalog; check with the original CLI")
         require("pending" not in old, f"finish interrupted operation with aiwb-tools {version} first")
         require({"roots", "created", "backup", "release"} <= old.keys()
-                and old.keys() <= {"roots", "created", "backup", "release", "upgrade_roots"}
+                and old.keys() <= {"roots", "created", "backup", "release", "upgrade_roots", "migration"}
                 and self.roots and old["roots"] == sorted(self.roots)
                 and old["created"] == self.state["created"],
                 "rollback requires the original project and complete selection")
-        # A 0.1.0 -> 0.x update may still have its own rollback. Preserve that
-        # pointer and validate its payload before either transition.
-        if old["backup"] is not None or "upgrade_roots" in old:
+        # 1.0.0 may itself be a receipt-only migration from 0.x. Preserve
+        # that selection intact so its own CLI can perform the next rollback.
+        if "migration" in old:
+            require(version == "1.0.0" and old["backup"] is None, "invalid previous migration")
+            payload = self.read_backup(old["migration"])
+            original = payload["selection"]
+            group = old["upgrade_roots"]
+            prior = original["release"]["version"]
+            require(payload["release"] == release and original["roots"] == group
+                    and group and group == sorted(set(group)) and set(group) <= self.roots
+                    and prior in SKILL_RELEASES and prior.startswith("0.")
+                    and original["release"] == dict(project=str(self.root), version=prior,
+                                                   catalog=SKILL_RELEASES[prior][1]),
+                    "invalid previous migration backup")
+        elif old["backup"] is not None or "upgrade_roots" in old:
+            # A direct update from 0.1.0 also retains a copy of the old files.
             group = old["upgrade_roots"]
             require(isinstance(group, list) and group == sorted(set(group))
                     and LEGACY["name"] in group and set(group) <= self.roots, "invalid previous update group")
             self.restore_files(old["backup"], group, release)
-        # A damaged selection must not leave other 0.x receipts behind.
+        # A damaged selection must not leave other receipts behind.
         # The original 0.1.0 singleton can coexist independently.
         for name in packages.keys() - self.active:
             path = self.path.parent / (name + ".json")
@@ -369,7 +382,7 @@ class Project:
         return receipts, files, writes
 
     def migrate(self, action, names, preview):
-        """Switch receipts only. All four 0.x catalogs share the verified 1.0 Skill files."""
+        """Switch receipts only for catalogs sharing the verified Skill files."""
         first = self.state["release"] != self.release
         if first:
             old = self.state

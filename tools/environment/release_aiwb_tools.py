@@ -29,6 +29,7 @@ SKILLS_SHA = "ce2c30090dd68d9d843e8e75e1f5d31374f3c38953e4019215858223847d6a87"
 CONTEXT_SHA = "680dd543fe7499d42c567af929db29d50280fb94c12621ce745a5be10f9165a9"
 KNOWLEDGE_SHA = "7ff2fe0b4de874320bf1747e0fd41a782a78647a2d33e9196119ced59959e924"
 ENVIRONMENT_SHA = "2956bf37de6ed689d078226fa2948cb16e700938a47fbb41bc395c7c106161f6"
+STABLE_SHA = "85ca69a6720a87e66f577305c9b5097801f7571b2d1a0a5a3f98716b567123df"
 ROOTS = [SKILL, "deliver-spec"]
 VERIFIER = "skills/setup-aiwb/scripts/verify_matt_baseline.py"
 CODE = {"__init__.py": "aiwb_tools/cli.py", "_io.py": "context_io.py", "catalog.py": "aiwb_catalog.py"}
@@ -181,7 +182,10 @@ def smoke(number, source, wheel=None):
         if version_tuple(number) >= (1, 0, 0):
             history = {}
             for prior, digest in (("0.2.0", SKILLS_SHA), ("0.3.0", CONTEXT_SHA),
-                                  ("0.4.0", KNOWLEDGE_SHA), ("0.5.0", ENVIRONMENT_SHA)):
+                                  ("0.4.0", KNOWLEDGE_SHA), ("0.5.0", ENVIRONMENT_SHA),
+                                  ("1.0.0", STABLE_SHA)):
+                if version_tuple(prior) >= version_tuple(number):
+                    continue  # Re-verifying an older release must not migrate it to itself.
                 old = baseline(fixtures, prior, digest)
                 manifest_sha = sha((json.dumps(old, sort_keys=True) + "\n").encode())
                 require((old["revision"], manifest_sha) == SKILL_RELEASES[prior]
@@ -189,8 +193,9 @@ def smoke(number, source, wheel=None):
                         and old["references"] == source["references"], f"{prior}: unsupported migration graph")
                 history[prior] = old
             exercise(number, source, fixtures, wheel, fresh_context=True)
-            for prior in ("0.3.0", "0.4.0", "0.5.0"):
-                exercise(number, source, fixtures, wheel, previous_context=history[prior], history=history)
+            for old in history.values():
+                if "context" in old:
+                    exercise(number, source, fixtures, wheel, previous_context=old, history=history)
             return
         if "context" in source:
             baseline(fixtures, "0.2.0", SKILLS_SHA)
@@ -228,7 +233,7 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_c
 
             prior = previous_context["version"] if history else None
             seed = prior_cli(fixtures, prior) if prior else None
-            machine = "environment" in source and not fresh_context and prior in (None, "0.5.0")
+            machine = "environment" in source and not fresh_context and (not history or "environment" in previous_context)
             if not machine:
                 run(["git", "init", "-q"])
             (project / "README.md").write_text("unrelated\n")
@@ -244,12 +249,12 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_c
 
             require(snapshot(project) == initial, "CLI installation modified project")
             if machine:
-                environment_smoke(run, command, home, cache, seed)
+                environment_smoke(run, command, home, cache, seed, prior)
                 require(snapshot(project) == initial, "machine maintenance changed working directory")
                 run(["git", "init", "-q"])
                 initial = snapshot(project)
                 if seed:
-                    contract_smoke(run, seed, command, home)
+                    contract_smoke(run, seed, command, home, prior)
             if fresh_context:
                 fresh_install(run, command, project, home, source, local, env)
                 continue
@@ -263,9 +268,11 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_c
                 knowledge_smoke(run, command, project, home, cache, seed)
                 initial = snapshot(project)
                 if persistent and "environment" in source and not history:
-                    cli_cycle(run, command, project, home, fixtures, local, number)
-            if history and not machine:
-                recovery(run, command, project, home, source, fixtures, previous_context)
+                    cli_cycle(run, command, project, home, fixtures, local, number, previous_context["version"])
+            # Run the all-version Skill matrix once, with the latest predecessor.
+            if history and prior != next(reversed(history)):
+                recovery(run, command, project, home, source, fixtures, previous_context,
+                         cycle=persistent and machine, local=local)
                 continue
 
             def skill(action, *args, expected=0):
@@ -342,8 +349,8 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_c
                          cycle=bool(persistent and history), local=local)
 
 
-def contract_smoke(run, old, command, home):
-    """Compare the public 0.5.0 outcomes, not diagnostics or help formatting."""
+def contract_smoke(run, old, command, home, prior):
+    """Compare public outcomes across CLI versions."""
     project = home.parent / "unmanaged"
     project.mkdir()
     run(["git", "init", "-q"], cwd=project)
@@ -368,7 +375,7 @@ def contract_smoke(run, old, command, home):
             require("BLOCKED:" in run([*cli, "skills", verb, "--only", SKILL], 1, cwd=project),
                     "unmanaged Skill was not blocked")
         require([snapshot(path) for path in managed] == initial, "check or refusal changed managed data")
-    report(f"PASS {Path(command[0]).name} 0.5.0 / candidate help, usage, absent state and ownership conflict")
+    report(f"PASS {Path(command[0]).name} {prior} / candidate help, usage, absent state and ownership conflict")
 
 
 def migration_smoke(run, command, project, home, fixtures, history):
@@ -402,18 +409,21 @@ def migration_smoke(run, command, project, home, fixtures, history):
             run([*old, "remove", *pick])
             require(snapshot(project) == prepared, "old CLI did not restore initial project")
         report(f"PASS {Path(command[0]).name} {prior} single and multi-Skill update, rollback, old check/remove")
-    original = prior_cli(fixtures, LEGACY["version"])
-    bridge = prior_cli(fixtures, "0.5.0")
-    run([*original, "skills", "apply", *single])
-    for cli, verb in ((bridge, "update"), (command, "update"), (command, "rollback"), (bridge, "rollback")):
-        run([*cli, "skills", verb, *single])
-    run([*original, "skills", "check", *single])
-    run([*original, "skills", "remove", *single])
-    require(snapshot(project) == prepared, "nested rollback lost original installation")
-    report(f"PASS {Path(command[0]).name} 0.1.0 -> 0.5.0 -> candidate and both rollbacks")
+    for start, middle in ((LEGACY["version"], "0.5.0"), ("0.5.0", "1.0.0")):
+        if middle not in history:
+            continue
+        original = prior_cli(fixtures, start)
+        bridge = prior_cli(fixtures, middle)
+        run([*original, "skills", "apply", *single])
+        for cli, verb in ((bridge, "update"), (command, "update"), (command, "rollback"), (bridge, "rollback")):
+            run([*cli, "skills", verb, *single])
+        run([*original, "skills", "check", *single])
+        run([*original, "skills", "remove", *single])
+        require(snapshot(project) == prepared, "nested rollback lost original installation")
+        report(f"PASS {Path(command[0]).name} {start} -> {middle} -> candidate and both rollbacks")
 
 
-def environment_smoke(run, command, home, cache, seed=None):
+def environment_smoke(run, command, home, cache, seed, prior):
     """No checkout, launcher, personal profile or access to a real user's configuration."""
     target = home / ".config/aiwb-demo/settings.conf"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -478,7 +488,7 @@ def environment_smoke(run, command, home, cache, seed=None):
     require(snapshot(home) == edited, "restore preview modified home")
     run(undo, cwd=home)
     if seed:
-        report("PASS 0.5.0 environment check, candidate update, reverse restore of both v2 backups")
+        report(f"PASS {prior} environment check, candidate update, reverse restore of both v2 backups")
     require(target.read_text() == "theme=dark\nfont=mono\n" and
             not json.loads((state / "state.json").read_text())["components"], "first reversal failed")
     require("change [demo-block]" in op("plan", block["id"]), "missing change after restore")
@@ -509,14 +519,13 @@ def environment_smoke(run, command, home, cache, seed=None):
            "mixed result, cache eviction, user edits and first/update restore")
 
 
-def cli_cycle(run, command, project, home, fixtures, local, number):
+def cli_cycle(run, command, project, home, fixtures, local, number, previous):
     """Changing the installed CLI must leave all separately managed data alone."""
-    previous = "0.5.0" if version_tuple(number) >= (1, 0, 0) else "0.4.0"
     old = fixtures / filename(previous, NAME)
     target = local or f"{NAME}=={number}"
     paths = (project, home / ".local/state/setup-aiwb/knowledge", home / ".ai-workbench/environment",
              home / ".config/aiwb-demo", home.parent / "drafts")
-    if previous == "0.5.0":
+    if version_tuple(previous) >= (0, 5, 0):
         paths += (home / ".local/share/aiwb-tools", home / ".local/share/setup-aiwb-tools", home / ".local/bin")
 
     def managed():
@@ -748,7 +757,7 @@ def recovery(run, command, project, home, source, fixtures, previous_context, *,
     if cross_version:
         # Restore a real pre-upgrade project snapshot with the new launcher.
         if cycle:
-            cli_cycle(run, command, project, home, fixtures, local, source["version"])
+            cli_cycle(run, command, project, home, fixtures, local, source["version"], previous)
         status, installed = activate()
         run([*render, "--check"])
     rollback = ["--version", status["previous"]]

@@ -13,7 +13,14 @@ uvx aiwb-tools@1.0.0 context check --version 1.0.0
 
 For a persistent CLI, run `uv tool install aiwb-tools==1.0.0` and replace `uvx aiwb-tools@1.0.0` above with `aiwb-tools`. Switching the CLI alone leaves the fixed launcher unchanged. To upgrade a launcher from 0.3.0, 0.4.0 or 0.5.0, run both commands above and confirm that `context check` returns `true` for `verified` and `"1.0.0"` for `version`. Keep the returned `previous` value for rollback.
 
-See [project context](aiwb-tools.md#项目上下文) for offline use and [local rehearsal](aiwb-tools.md#维护者本地演练) for an isolated wheel test. The package and source installers share the same fixed entry and release ledger.
+To rehearse the **1.0.1 candidate**, set `wheel` to the [local build](aiwb-tools.md#维护者本地演练) in an [isolated shell](aiwb-tools.md#用本地-wheel-验证离线启动). For an upgrade test, install the official 1.0.0 launcher in that same home first using its downloaded wheel. Keep both wheels outside the uv cache.
+
+```sh
+uvx --from "$wheel" aiwb-tools context install --python "$(command -v python3.11)"
+uvx --from "$wheel" aiwb-tools context check --version 1.0.1
+```
+
+If `previous` is `"1.0.0"`, test rollback with `uvx --from "$wheel" aiwb-tools context rollback --version 1.0.0` and verify it with `uvx --from "$wheel" aiwb-tools context check --version 1.0.0`. See [project context](aiwb-tools.md#项目上下文) for offline use. The package and source installers share the same fixed entry and release ledger.
 
 For a reviewed AIWB source revision, run these commands from the repository root.
 

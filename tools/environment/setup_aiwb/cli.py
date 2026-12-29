@@ -14,7 +14,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 SKILL = HERE / "skill"
 NAME = "setup-aiwb"
-PREVIOUS = "0.2.0"
+PREVIOUS = "0.2.1"
 
 
 def digest(path):

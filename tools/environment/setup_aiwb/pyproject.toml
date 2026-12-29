@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "setup-aiwb"
-version = "0.2.1"
+version = "0.2.2"
 description = "Install and verify the AI Workbench setup Skills for Codex and Claude Code"
 readme = "README.md"
 requires-python = ">=3.9"
