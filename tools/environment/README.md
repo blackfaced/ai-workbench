@@ -28,7 +28,7 @@ For client loading and worktree verification, use the [Kimi and MiniMax validati
 
 **全局维护**继续使用现有 Profile。未过滤的 `bootstrap.sh --apply` 会安装 Profile 的 Skill。只维护指定工具或配置时，用 `env.py plan/apply/check --only ID` 选择组件。已有安装记录和受保护备份继续由 `restore` 处理。
 
-维护者可分别查看 [aiwb-tools 本地演练](aiwb-tools.md#维护者本地演练)、[1.0.0 正式包复验](aiwb-tools.md#正式发布和复验)和 [setup-aiwb 发布与复验](setup-aiwb-release.md)。
+维护者可在临时 HOME 中演练 [aiwb-tools 1.0.1](aiwb-tools.md#维护者本地演练) 和 [setup-aiwb 0.2.2](setup-aiwb-release.md#本地演练不上传)。使用本地 wheel 分别验证[从 1.0.0 迁移 Skill](aiwb-tools.md#用候选包迁移和回滚-skill)和[从 0.2.1 升级全局入口](../../skills/README.md#test-an-upgrade-and-rollback-with-the-local-022-wheel)。如需复验正式包，见 [aiwb-tools 1.0.0](aiwb-tools.md#正式发布和复验) 和 [setup-aiwb 0.2.1](setup-aiwb-release.md#只复验正式版本)。
 
 ## 按需读取项目知识
 

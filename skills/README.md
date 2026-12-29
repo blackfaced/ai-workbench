@@ -56,32 +56,44 @@ uvx setup-aiwb@0.2.1 rollback --global
 uvx setup-aiwb@0.2.0 check --global
 ```
 
-#### Test an upgrade and rollback with the local 0.2.1 wheel
+#### Test an upgrade and rollback with the local 0.2.2 wheel
 
-Start with a working 0.2.0 installation in a disposable home. For a 0.1.0 installation, first upgrade to 0.2.0 as described above. Build the candidate from the AIWB root, or set `wheel` to the absolute path of an existing local wheel. Only the build needs an AIWB checkout.
+Start with a working 0.2.1 installation in a disposable home. For earlier releases, [upgrade through 0.2.1](#upgrade-from-020-or-roll-back) first. Build the candidate from the AIWB root, or set `wheel` to the absolute path of an existing local wheel. Only the build needs an AIWB checkout.
 
 ```sh
-out_dir="$(mktemp -d)"
-python3.11 -B tools/environment/build_setup_aiwb.py --revision "$(git rev-parse HEAD)" --out-dir "$out_dir"
-wheel="$out_dir/setup_aiwb-0.2.1-py3-none-any.whl"
+out_dir="$(mktemp -d)" || exit 1
+python3.11 -B tools/environment/build_setup_aiwb.py --revision "$(git rev-parse HEAD)" --out-dir "$out_dir" || exit 1
+wheel="$out_dir/setup_aiwb-0.2.2-py3-none-any.whl"
 ```
 
-Run the following from the root of a disposable Git project in that test environment. Review each preview before applying it.
+For a fresh test in a new shell, set `wheel` to the absolute path above and prepare the baseline. Keep this temporary home for the entire test. Skip this block if you already have a disposable 0.2.1 installation.
 
 ```sh
-uvx setup-aiwb@0.2.0 check --global
+trial="$(mktemp -d)" || exit 1
+trial="$(cd "$trial" && pwd -P)" || exit 1
+mkdir "$trial/home" "$trial/project" || exit 1
+unset PYTHONPATH CODEX_HOME
+export HOME="$trial/home" UV_CACHE_DIR="$trial/cache" UV_NO_CONFIG=1
+cd "$trial/project" && git init -q || exit 1
+uvx setup-aiwb@0.2.1 install --global || exit 1
+```
+
+At the test project's root, review each preview before applying it. Keep the local wheel for rollback.
+
+```sh
+uvx setup-aiwb@0.2.1 check --global
 uvx --from "$wheel" setup-aiwb update --global --dry-run
 uvx --from "$wheel" setup-aiwb update --global
 uvx --from "$wheel" setup-aiwb check --global
 uvx --from "$wheel" setup-aiwb check --project "$PWD"
 uvx --from "$wheel" setup-aiwb rollback --global --dry-run
 uvx --from "$wheel" setup-aiwb rollback --global
-uvx setup-aiwb@0.2.0 check --global
+uvx setup-aiwb@0.2.1 check --global
 ```
 
-The upgrade requires a shared `setup-aiwb` link owned by 0.2.0. It checks the recorded links, file hashes and pinned Matt package, then copies the entire managed 0.2.0 directory to `~/.local/share/setup-aiwb/0.2.1/backup/0.2.0/`. Keep both directories and any earlier directory that still provides the pinned Matt package. Both clients follow a single atomic switch of `~/.agents/skills/setup-aiwb`.
+The upgrade requires a shared `setup-aiwb` link owned by 0.2.1. It checks the recorded links, file hashes and pinned Matt package, then copies the entire managed 0.2.1 directory to `~/.local/share/setup-aiwb/0.2.2/backup/0.2.1/`. Keep both directories and any earlier directory that still provides the pinned Matt package. Both clients follow a single atomic switch of `~/.agents/skills/setup-aiwb`.
 
-Rollback verifies both versions and compares the original with the backup before switching the link back to 0.2.0. The inactive version and backup remain available for a retry. After an interruption, check the active version and retry the intended operation if the switch is still pending. If a check reports a changed file or another owner's link, save your edits separately and resolve the conflict with its owner before retrying. Neither operation overwrites a conflict.
+Rollback verifies both versions and compares the original with the backup before switching the link back to 0.2.1. The inactive version and backup remain available for a retry. After an interruption, check the active version and retry the intended operation if the switch is still pending. If a check reports a changed file or another owner's link, save your edits separately and resolve the conflict with its owner before retrying. Neither operation overwrites a conflict.
 
 #### Rebuild and test the 0.1.0 wheel
 
@@ -106,7 +118,7 @@ Select a clean, pinned AIWB checkout. From its root:
 
 Without an AIWB checkout, run `uvx aiwb-tools@1.0.0 skills list` or install the CLI from [PyPI](https://pypi.org/project/aiwb-tools/1.0.0/) with `uv tool install aiwb-tools==1.0.0`. The [installation guide](../tools/environment/aiwb-tools.md#安装和撤销) covers `test-design`, `deliver-spec`, `self-test-report` and `writing-docs`, including pinned references and guarded removal.
 
-For a 0.x installation, use the original CLI to check or remove Skills until you migrate them. Follow the [0.1.0 upgrade](../tools/environment/aiwb-tools.md#从正式-010-升级和回滚) or [migrate the full 0.2.0–0.5.0 selection](../tools/environment/aiwb-tools.md#迁移和回滚已有-skill). Use 1.0.0 for the rollback and the original CLI to check the restored installation. The read-only source workflow below covers a wider set of Skills.
+For a 0.x installation, use the original CLI to check or remove Skills until you migrate them. Follow the [0.1.0 upgrade](../tools/environment/aiwb-tools.md#从正式-010-升级和回滚) or [migrate the full 0.2.0–0.5.0 selection](../tools/environment/aiwb-tools.md#迁移和回滚已有-skill). Use the CLI that performed the update for rollback and the original CLI to check the restored installation. To test the 1.0.1 candidate, [migrate a disposable 1.0.0 installation](../tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill). The read-only source workflow below covers a wider set of Skills.
 
 Use the environment tool from a Git checkout of AIWB. Choose a full commit SHA from that checkout and the exact target project's Git root. The example uses the `home-mac` Profile as the source of shared file mappings for `setup-aiwb`, `deliver-spec` and its companions. The Profile name here selects mappings on any host.
 

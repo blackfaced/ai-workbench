@@ -381,7 +381,7 @@ def standalone_setup(root):
         (metadata / "METADATA").write_text(f"Name: setup-aiwb\nVersion: {number}\n")
         return str((stage / "src").resolve())
 
-    old_version, new_version = "0.2.0", "0.2.1"
+    old_version, new_version = "0.2.1", "0.2.2"
     original = wheel(old_version, revision)
     with (source / "skills/setup-aiwb/SKILL.md").open("a") as skill:
         skill.write("\nUpdated fixture.\n")

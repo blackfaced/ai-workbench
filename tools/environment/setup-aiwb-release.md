@@ -4,7 +4,9 @@
 
 ## 本地演练，不上传
 
-在仓库根目录使用 Python 3.11、Git 和 uv 0.8.4。需要访问 PyPI 和 GitHub 上的固定依赖。先更新本地 `origin/main`，选取已合入主线的提交。构建使用该提交的 Skill 资源和工作树中的安装器，请保持安装器源文件与提交一致。
+在仓库根目录使用 Python 3.11、Git 和 uv 0.8.4。需要访问 PyPI 和 GitHub 上的固定依赖。先更新本地 `origin/main`，选取已合入主线的提交。构建使用该提交的 Skill 资源和工作树中的安装器、版本及 README。准备补丁时可演练未提交的安装器改动，请记录工作树差异。正式发布前须在合入后的干净提交上重新构建并验收。
+
+本地 0.2.2 候选会分别验证全新安装，以及从 0.2.1 升级、备份和回滚。手动步骤见[本地 wheel 演练](../../skills/README.md#test-an-upgrade-and-rollback-with-the-local-022-wheel)。
 
 ```sh
 script=tools/environment/release_setup_aiwb.py
@@ -31,11 +33,11 @@ python3.11 -B "$script" gate --version "$version" --sha256 "$digest"
 在 Actions 中从主线手动运行，填入版本号和已验收 wheel 的 SHA-256。也可在本地执行以下已发布样例。
 
 ```sh
-python3.11 -B tools/environment/release_setup_aiwb.py verify --version 0.2.0 \
-  --sha256 9902d88622323f594169ce48498cb4e8b50eb1bb36a9b94c85d8482312602ab3
+python3.11 -B tools/environment/release_setup_aiwb.py verify --version 0.2.1 \
+  --sha256 9b232677e80dafd558cba977e0f8f7c07949119ad4e07326d424484b66ce12db
 ```
 
-脚本限次等待 PyPI 可见并核对下载文件。它从目标 wheel 读取 `PREVIOUS`，在两个独立的临时 HOME、空 uv 缓存和空 Git 项目中分别测试首次安装与升级回滚。预期输出 `PASS fresh installation` 和 `PASS upgrade, backup and rollback`。例如 0.2.0 应从 0.1.0 升级，检查两个全局入口、备份及受管文件，回滚后用 0.1.0 检查。目标项目应保持不变。
+脚本限次等待 PyPI 可见并核对下载文件。它从目标 wheel 读取 `PREVIOUS`，在两个独立的临时 HOME、空 uv 缓存和空 Git 项目中分别测试首次安装与升级回滚。预期输出 `PASS fresh installation` 和 `PASS upgrade, backup and rollback`。例如复验 0.2.1 时，从 0.2.0 升级，检查两个全局入口、备份及受管文件，回滚后用 0.2.0 检查。目标项目应保持不变。
 
 ## 首次启用自动发布
 

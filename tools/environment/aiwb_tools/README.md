@@ -9,16 +9,16 @@ On macOS or Linux, use [uv](https://docs.astral.sh/uv/getting-started/installati
 Run these commands at the **root of your Git project**. The `test-design` Skill helps turn a feature description into test cases. It has no extra Skill dependencies.
 
 ```sh
-uvx aiwb-tools@1.0.0 --version
-uvx aiwb-tools@1.0.0 skills list
-uvx aiwb-tools@1.0.0 skills plan --only test-design
+uvx aiwb-tools@1.0.1 --version
+uvx aiwb-tools@1.0.1 skills list
+uvx aiwb-tools@1.0.1 skills plan --only test-design
 ```
 
-Expect `aiwb-tools 1.0.0` and a `PREVIEW` with `state=missing` on first use. Review the targets, then install and check.
+Expect `aiwb-tools 1.0.1` and a `PREVIEW` with `state=missing` on first use. Review the targets, then install and check.
 
 ```sh
-uvx aiwb-tools@1.0.0 skills apply --only test-design
-uvx aiwb-tools@1.0.0 skills check --only test-design
+uvx aiwb-tools@1.0.1 skills apply --only test-design
+uvx aiwb-tools@1.0.1 skills check --only test-design
 ```
 
 `PASS test-design scope=project verified` means the files and client entries matched the installation record. Keep the managed directory `.agents/skills/test-design/` and its link `.claude/skills/test-design` out of Git. To check discovery, start a new session in this worktree, look for the Skill and send one of these requests.
@@ -31,26 +31,52 @@ uvx aiwb-tools@1.0.0 skills check --only test-design
 Preview removal from the same worktree. If you see `BLOCKED`, preserve your edits and resolve the reported ownership or content conflict first.
 
 ```sh
-uvx aiwb-tools@1.0.0 skills remove --only test-design --dry-run
+uvx aiwb-tools@1.0.1 skills remove --only test-design --dry-run
 ```
 
 After reviewing the preview, run the command below. Expect `PASS test-design scope=project removed`.
 
 ```sh
-uvx aiwb-tools@1.0.0 skills remove --only test-design
+uvx aiwb-tools@1.0.1 skills remove --only test-design
 ```
 
 ## Install the CLI for repeated use
 
 ```sh
-uv tool install aiwb-tools==1.0.0
+uv tool install aiwb-tools==1.0.1
 export PATH="$(uv tool dir --bin):$PATH"
 aiwb-tools --version
 ```
 
-The `export` covers this shell. For `command not found` in new terminals, run `uv tool update-shell` and reopen your terminal. Replace `uvx aiwb-tools@1.0.0` with `aiwb-tools` in the examples.
+The `export` covers this shell. For `command not found` in new terminals, run `uv tool update-shell` and reopen your terminal. Replace `uvx aiwb-tools@1.0.1` with `aiwb-tools` in the examples.
 
-To upgrade a CLI installed with uv, use `uv tool install --force aiwb-tools==1.0.0`. To uninstall it, use `uv tool uninstall aiwb-tools`. Switching or removing the CLI leaves managed resources and backups intact. [Migrate or roll back a complete Skill selection](https://github.com/blackfaced/ai-workbench/blob/main/tools/environment/aiwb-tools.md#迁移和回滚已有-skill) in the original worktree.
+To upgrade a CLI installed with uv, use `uv tool install --force aiwb-tools==1.0.1`. To uninstall it, use `uv tool uninstall aiwb-tools`. Switching or removing the CLI leaves managed resources and backups intact.
+
+## Upgrade a project from 1.0.0
+
+Changing the CLI leaves existing Skill records with their original version. In the original worktree, use the same account and specify **every explicitly selected Skill** on each command. For a project that selected only `test-design`, start with the following preview.
+
+```sh
+uvx aiwb-tools@1.0.0 skills check --only test-design
+uvx aiwb-tools@1.0.1 skills update --only test-design --dry-run
+```
+
+Review the selection and backup path before proceeding.
+
+```sh
+uvx aiwb-tools@1.0.1 skills update --only test-design
+uvx aiwb-tools@1.0.1 skills check --only test-design
+```
+
+To undo this update, review the rollback preview first. Verify the restored selection with the original CLI.
+
+```sh
+uvx aiwb-tools@1.0.1 skills rollback --only test-design --dry-run
+uvx aiwb-tools@1.0.1 skills rollback --only test-design
+uvx aiwb-tools@1.0.0 skills check --only test-design
+```
+
+Keep previous backups if you migrated from 0.x. See [multi-Skill selection and earlier versions](https://github.com/blackfaced/ai-workbench/blob/main/tools/environment/aiwb-tools.md#迁移和回滚已有-skill).
 
 ## Next steps
 

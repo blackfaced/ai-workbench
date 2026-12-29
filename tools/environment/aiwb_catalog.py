@@ -29,6 +29,8 @@ SKILL_RELEASES = {
               "d22f62f301ae2af5cce024f6a4efee6324d19185a572dd22b26f4679e37bdf62"),
     "0.5.0": ("624ff0c1e9b81299c2518133701e3f92525f3808",
               "2184e2676863fe21546b632209cba66d8f57dcfeacf90c38f7db0982dbbe110f"),
+    "1.0.0": ("afcd3dfb3ffa802a15f3b267f8e4024dabffabbd",
+              "2cd298ac2d791c4d41ec238c746613145039a53daaf74e2c0a8463f18bcc6a89"),
 }
 SHARED_SKILLS = "c3166bdb782207658675703abc67362a95446457c96e1915cabfa2b50f6b59df"
 

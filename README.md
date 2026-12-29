@@ -105,6 +105,22 @@ Expect `aiwb-tools 1.0.0`. You can now replace `uvx aiwb-tools@1.0.0` with `aiwb
 
 Keep user edits intact when resolving conflicts. After an interruption, retry the original operation with the same version and selection. To go back, [restore each changed resource](tools/environment/aiwb-tools.md#1x-cli-兼容约定) before [switching the CLI back](tools/environment/aiwb-tools.md#回退-cli-与恢复机器配置). The 1.x contract preserves flags, defaults, exit codes and output fields. Deprecated commands keep working throughout 1.x and get a documented replacement before removal in a later major version.
 
+### Try the patch candidates locally
+
+The quick starts above use the published releases. For **aiwb-tools 1.0.1** and **setup-aiwb 0.2.2**, use the [local aiwb-tools build](tools/environment/aiwb-tools.md#维护者本地演练) and [local setup-aiwb build](tools/environment/setup-aiwb-release.md#本地演练不上传). In a disposable Git worktree with an isolated home, set `tools_dir` and `setup_dir` to the absolute build output directories. Preview either package independently.
+
+```sh
+uvx --from "$tools_dir/aiwb_tools-1.0.1-py3-none-any.whl" aiwb-tools skills plan --only test-design
+uvx --from "$setup_dir/setup_aiwb-0.2.2-py3-none-any.whl" setup-aiwb install --global --dry-run
+```
+
+Use the PyPI commands below **only after the corresponding release is available**. Each upgrade guide also shows how to roll back and check with the previous CLI.
+
+| Package guide | PyPI preview after release | Test an existing installation locally |
+| --- | --- | --- |
+| [aiwb-tools 1.0.1](tools/environment/aiwb_tools/README.md) | `uvx aiwb-tools@1.0.1 skills plan --only test-design` | [Migrate from 1.0.0](tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill) |
+| [setup-aiwb 0.2.2](tools/environment/setup_aiwb/README.md) | `uvx setup-aiwb@0.2.2 install --global --dry-run` | [Upgrade from 0.2.1](skills/README.md#test-an-upgrade-and-rollback-with-the-local-022-wheel) |
+
 ### Run a repository profile
 
 For named profiles and their installation channels, run the commands below from the repository root with Git, Python 3.9 or newer and a POSIX shell.
