@@ -1,0 +1,59 @@
+# aiwb-tools
+
+Install a Skill in one Git worktree, configure project context, connect a knowledge source or maintain selected settings on an existing machine. You can use this CLI without cloning AI Workbench. For a user-level project onboarding guide, see the separate [setup-aiwb package](https://pypi.org/project/setup-aiwb/).
+
+## Try one project Skill
+
+On macOS or Linux, use [uv](https://docs.astral.sh/uv/getting-started/installation/), [Python 3.9+](https://www.python.org/downloads/) and [Git](https://git-scm.com/install/). The first run needs access to PyPI. If `PYTHONPATH` contains the working directory or another untrusted directory, prefix commands with `env -u PYTHONPATH` to prevent local modules from shadowing the CLI.
+
+Run these commands at the **root of your Git project**. The `test-design` Skill helps turn a feature description into test cases. It has no extra Skill dependencies.
+
+```sh
+uvx aiwb-tools@1.0.0 --version
+uvx aiwb-tools@1.0.0 skills list
+uvx aiwb-tools@1.0.0 skills plan --only test-design
+```
+
+Expect `aiwb-tools 1.0.0` and a `PREVIEW` with `state=missing` on first use. Review the targets, then install and check.
+
+```sh
+uvx aiwb-tools@1.0.0 skills apply --only test-design
+uvx aiwb-tools@1.0.0 skills check --only test-design
+```
+
+`PASS test-design scope=project verified` means the files and client entries matched the installation record. Keep the managed directory `.agents/skills/test-design/` and its link `.claude/skills/test-design` out of Git. To check discovery, start a new session in this worktree, look for the Skill and send one of these requests.
+
+- Codex — `$test-design Suggest three tests for rejecting an expired invite. Read only. Do not edit files.`
+- Claude Code — `/test-design Suggest three tests for rejecting an expired invite. Read only. Do not edit files.`
+
+## Remove the example
+
+Preview removal from the same worktree. If you see `BLOCKED`, preserve your edits and resolve the reported ownership or content conflict first.
+
+```sh
+uvx aiwb-tools@1.0.0 skills remove --only test-design --dry-run
+```
+
+After reviewing the preview, run the command below. Expect `PASS test-design scope=project removed`.
+
+```sh
+uvx aiwb-tools@1.0.0 skills remove --only test-design
+```
+
+## Install the CLI for repeated use
+
+```sh
+uv tool install aiwb-tools==1.0.0
+export PATH="$(uv tool dir --bin):$PATH"
+aiwb-tools --version
+```
+
+The `export` covers this shell. For `command not found` in new terminals, run `uv tool update-shell` and reopen your terminal. Replace `uvx aiwb-tools@1.0.0` with `aiwb-tools` in the examples.
+
+To upgrade a CLI installed with uv, use `uv tool install --force aiwb-tools==1.0.0`. To uninstall it, use `uv tool uninstall aiwb-tools`. Switching or removing the CLI leaves managed resources and backups intact. [Migrate or roll back a complete Skill selection](https://github.com/blackfaced/ai-workbench/blob/main/tools/environment/aiwb-tools.md#迁移和回滚已有-skill) in the original worktree.
+
+## Next steps
+
+- [Prepare the pinned writing-for-agents dependency](https://github.com/blackfaced/ai-workbench/blob/main/tools/environment/aiwb-tools.md#准备只读依赖) before selecting `deliver-spec`, `self-test-report` or `writing-docs`. The CLI only verifies that dependency.
+- [Install the offline context launcher](https://github.com/blackfaced/ai-workbench/blob/main/tools/environment/aiwb-tools.md#项目上下文) or [bind a project knowledge source](https://github.com/blackfaced/ai-workbench/blob/main/tools/environment/project-knowledge.md#用-aiwb-tools-管理绑定).
+- [Use an external Profile](https://github.com/blackfaced/ai-workbench/blob/main/tools/environment/aiwb-tools.md#用外部-profile-维护既有机器) to check tool paths and restore managed configuration blocks. Software installation is separate.

@@ -66,6 +66,15 @@ def check_ref(tag, revision, version, *, prefix=TAG):
     subprocess.run(["git", "merge-base", "--is-ancestor", revision, "origin/main"], cwd=ROOT, check=True)
 
 
+def check_description(metadata, readme):
+    """Check new candidates only. Earlier PyPI wheels had no long description."""
+    kind = metadata.get("Description-Content-Type", "").split(";")[0].strip().lower()
+    require(kind == "text/markdown", "expected a Markdown wheel description")
+    body = metadata.get_payload(decode=True)
+    require(body and body.strip() and body.strip() == readme.read_bytes().strip(),
+            "missing wheel description or different from package README")
+
+
 def inspect_wheel(wheel, version, revision=None):
     require(wheel.name == filename(version), "unexpected wheel filename")
     with tempfile.TemporaryDirectory() as tmp:
@@ -82,6 +91,7 @@ def inspect_wheel(wheel, version, revision=None):
         cli = z.read("setup_aiwb/__init__.py")
         require(license_data.strip() and re.fullmatch("[0-9a-f]{40}", source["revision"]), "missing provenance")
         if revision:
+            check_description(metadata, HERE / "setup_aiwb/README.md")
             require(source["revision"] == revision and license_data == (ROOT / "LICENSE").read_bytes()
                     and cli == (HERE / "setup_aiwb/cli.py").read_bytes(), "wheel differs from checkout")
         files = {path[len("setup_aiwb/skill/"):]: sha(z.read(path)) for path in z.namelist()

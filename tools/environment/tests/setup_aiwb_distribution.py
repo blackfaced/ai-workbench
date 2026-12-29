@@ -388,6 +388,10 @@ def standalone_setup(root):
     candidate = wheel(new_version, commit_fixture(source, env))
     metadata = (Path(candidate).parent / "pyproject.toml").read_text().splitlines()
     require(f'version = "{new_version}"' in metadata, "candidate version matches distribution metadata")
+    readme = (Path(candidate).parent / "README.md").read_bytes()
+    require('readme = "README.md"' in metadata and readme == (Path(ENV_DIR) / "setup_aiwb/README.md").read_bytes()
+            and f"uvx setup-aiwb@{new_version} install --global".encode() in readme,
+            "staged setup README describes this distribution")
     env["PYTHONPATH"] = original
     source.rename(source.with_name("checkout-hidden"))
 

@@ -1,5 +1,6 @@
 """Offline release checks. No real tags, package uploads or network access."""
 import base64
+from email.parser import BytesParser
 import hashlib
 import io
 import json
@@ -101,6 +102,19 @@ class FailureSummary(unittest.TestCase):
 
 
 class Release(unittest.TestCase):
+    def test_candidate_description_matches_markdown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            readme = Path(tmp) / "README.md"
+            readme.write_bytes(b"# Quick start\n")
+            for kind, body in (("text/markdown", b""), ("text/plain", readme.read_bytes()),
+                               ("text/markdown", b"Other package")):
+                meta = BytesParser().parsebytes(f"Description-Content-Type: {kind}\n\n".encode() + body)
+                with self.assertRaises(ValueError):
+                    release.check_description(meta, readme)
+            meta = BytesParser().parsebytes(b"Description-Content-Type: text/markdown; charset=UTF-8\n\n"
+                                             + readme.read_bytes())
+            release.check_description(meta, readme)
+
     def test_tag_and_version(self):
         for tag in ("main", "v0.2.0", "setup-aiwb-v0.2.1", "setup-aiwb-v0.2.0-rc1"):
             with self.subTest(tag=tag), self.assertRaises(ValueError):

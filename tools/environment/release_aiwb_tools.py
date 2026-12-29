@@ -18,7 +18,7 @@ from install_project_context import FILES as CONTEXT_FILES
 from aiwb_catalog import ENVIRONMENT_FILES, LEGACY, SKILL_RELEASES, previous_packages, validate
 from setup_aiwb.cli import fetch_baseline
 from project_skill_packages import PinnedSource, active_package, dependency_pin, validate_references
-from release_setup_aiwb import (HERE, ROOT, check_ref, filename, output, published, report,
+from release_setup_aiwb import (HERE, ROOT, check_description, check_ref, filename, output, published, report,
                                 require, sha, snapshot, version_tuple)
 
 NAME = "aiwb-tools"
@@ -98,12 +98,14 @@ def stage(root, revision, dest, *, local=False):
         target = dest / "src" / MODULE / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
-    (dest / "LICENSE").write_bytes(PinnedSource(root, revision).read("LICENSE"))
-    metadata = (HERE / MODULE / "pyproject.toml").read_bytes()
-    if not local:
-        require(metadata == PinnedSource(root, revision).read("tools/environment/aiwb_tools/pyproject.toml"),
-                "metadata differs from revision")
-    (dest / "pyproject.toml").write_bytes(metadata)
+    source = PinnedSource(root, revision)
+    (dest / "LICENSE").write_bytes(source.read("LICENSE"))
+    for name in ("pyproject.toml", "README.md"):
+        data = (HERE / MODULE / name).read_bytes()
+        if not local:
+            require(data == source.read(f"tools/environment/{MODULE}/{name}"),
+                    f"{name} differs from revision")
+        (dest / name).write_bytes(data)
 
 
 def inspect_wheel(wheel, number, revision=None, *, local=False):
@@ -141,6 +143,7 @@ def inspect_wheel(wheel, number, revision=None, *, local=False):
                 {f.filename for f in z.infolist() if not f.is_dir()} == expected, "unexpected wheel contents")
         require(z.read(info + "licenses/LICENSE").strip(), "missing license")
         if revision:
+            check_description(meta, HERE / MODULE / "README.md")
             require(source["revision"] == revision and all(z.read(MODULE + "/" + n) == data
                     for n, data in pinned_files(ROOT, revision, local=local).items())
                     and z.read(info + "licenses/LICENSE") == PinnedSource(ROOT, revision).read("LICENSE"),
