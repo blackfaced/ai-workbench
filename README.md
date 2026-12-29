@@ -1,33 +1,104 @@
 # AI Workbench
 
-Manage project Skills, context and knowledge with [aiwb-tools from PyPI](#run-without-cloning-ai-workbench). You can also check tools and restore selected configuration on an existing machine, or [run a repository profile](#run-a-repository-profile) from a checkout.
+AI Workbench gives coding assistants reusable instructions called Skills. Choose one of the two independent packages below. You can also use `aiwb-tools` to [manage project context, knowledge and settings on an existing machine](#more-ways-to-use-ai-workbench).
+
+| Goal | Start here | What changes |
+| --- | --- | --- |
+| Design tests for a feature in this project | [aiwb-tools](#try-a-skill-in-five-minutes) | Installs a Skill in the selected Git worktree |
+| Help Codex or Claude Code understand a new project | [setup-aiwb](#set-up-project-onboarding) | Adds user-level onboarding Skills available across projects |
 
 ## Use
 
 ### Run without cloning AI Workbench
 
-On macOS or Linux, use uv and Python 3.9+ to run [aiwb-tools 1.0.0](https://pypi.org/project/aiwb-tools/1.0.0/). Project operations also require Git.
-
-If `PYTHONPATH` includes the current directory, a local `aiwb_tools.py` can load before the installed package. Prefix a command with `env -u PYTHONPATH` to [clear the variable for that invocation](tools/environment/aiwb-tools.md#选择运行方式).
-
-Try the CLI with `uvx` to see what's available without applying a profile or changing a project.
+On macOS or Linux, install [uv](https://docs.astral.sh/uv/getting-started/installation/) (includes `uvx`), [Python 3.9+](https://www.python.org/downloads/) and [Git](https://git-scm.com/install/). The first run downloads the chosen package from PyPI. Use a terminal in the **root of your own Git project**. The last command should print that directory.
 
 ```sh
-uvx aiwb-tools@1.0.0 --version
-uvx aiwb-tools@1.0.0 skills list
-uvx aiwb-tools@1.0.0 env --help
+uv --version
+python3 --version
+git --version
+git rev-parse --show-toplevel
 ```
 
-For a persistent installation, put uv's tool bin directory on `PATH`. Install the CLI and check that it reports `aiwb-tools 1.0.0`. If you already have an older CLI, see the [upgrade instructions](tools/environment/aiwb-tools.md#选择运行方式).
+If `PYTHONPATH` includes the current directory or another untrusted location, a local module can shadow the installed CLI. [Clear it for that command](tools/environment/aiwb-tools.md#选择运行方式) with `env -u PYTHONPATH` before `uvx` or `aiwb-tools`.
+
+### Try a Skill in five minutes
+
+[aiwb-tools 1.0.0](https://pypi.org/project/aiwb-tools/1.0.0/) can run directly with `uvx`. Preview `test-design`, a self-contained Skill that helps you turn a proposed change into test cases.
+
+```sh
+uvx aiwb-tools@1.0.0 skills plan --only test-design
+```
+
+Expect `state=missing` on a fresh project and `PREVIEW`. Check the paths before you install. If you see `BLOCKED`, resolve the reported conflict with the owner of the existing files.
+
+```sh
+uvx aiwb-tools@1.0.0 skills apply --only test-design
+uvx aiwb-tools@1.0.0 skills check --only test-design
+```
+
+Look for `PASS test-design scope=project verified`. Codex reads `.agents/skills/test-design/` and Claude Code uses a link at `.claude/skills/test-design`. Keep both entries out of Git.
+
+**Try it in a fresh session** at the same project root. Check the client's Skills list, then send one of these prompts in the client.
+
+- Codex — `$test-design Suggest three tests for rejecting an expired invite. Read only. Do not edit files.`
+- Claude Code — `/test-design Suggest three tests for rejecting an expired invite. Read only. Do not edit files.`
+
+**To undo the example**, preview removal first.
+
+```sh
+uvx aiwb-tools@1.0.0 skills remove --only test-design --dry-run
+```
+
+If the preview lists only the intended changes, run the following command. Expect `PASS test-design scope=project removed`. Reopen the client to confirm the project entry is gone.
+
+```sh
+uvx aiwb-tools@1.0.0 skills remove --only test-design
+```
+
+### Set up project onboarding
+
+Choose [setup-aiwb 0.2.1](https://pypi.org/project/setup-aiwb/0.2.1/) to review a project's issue tracker, documentation and assistant configuration. Preview the **user-level** changes first.
+
+```sh
+uvx setup-aiwb@0.2.1 install --global --dry-run
+```
+
+On a fresh account, review the `Missing:` paths and `PREVIEW`. Installation creates missing links under `~/.agents/skills/` and `~/.claude/skills/`. It needs GitHub access to fetch the pinned `setup-matt-pocock-skills` dependency if absent. Run the last check at the target Git root.
+
+```sh
+uvx setup-aiwb@0.2.1 install --global
+uvx setup-aiwb@0.2.1 check --global
+uvx setup-aiwb@0.2.1 check --project "$PWD"
+```
+
+If `git fetch` times out, check GitHub connectivity and repeat the preview before retrying the install. On success, look for `PASS`. The project check reports the source of each Skill separately. A project entry (`scope=project`) takes precedence. A missing entry falls back to `scope=global`.
+
+Start a fresh session in that project and send one of these requests.
+
+- Codex — `$setup-aiwb Preview project onboarding. List proposed changes without writing files.`
+- Claude Code — `/setup-aiwb Preview project onboarding. List proposed changes without writing files.`
+
+[Upgrade or roll back](skills/README.md#upgrade-from-020-or-roll-back) a managed installation. A first install has no previous version. For manual cleanup, [check which links the installer created](tools/environment/setup_aiwb/README.md#recover-or-clean-up) before removing anything.
+
+### Keep aiwb-tools on your PATH
+
+For frequent use, install the CLI once. The `export` makes it available in **this shell**. If you already installed an older version of aiwb-tools with uv, replace the first command with `uv tool install --force aiwb-tools==1.0.0`.
 
 ```sh
 uv tool install aiwb-tools==1.0.0
+export PATH="$(uv tool dir --bin):$PATH"
 aiwb-tools --version
-aiwb-tools env --help
+aiwb-tools skills list
 ```
 
+Expect `aiwb-tools 1.0.0`. You can now replace `uvx aiwb-tools@1.0.0` with `aiwb-tools` in the example. If a new terminal reports `command not found`, run `uv tool update-shell` to update your shell configuration and reopen the terminal. Use `uv tool uninstall aiwb-tools` to remove the CLI. Installed Skills, project settings and backups remain in place.
+
+### More ways to use AI Workbench
+
+- To [combine Skills](tools/environment/aiwb-tools.md#安装和撤销), [prepare the pinned read-only dependency](tools/environment/aiwb-tools.md#准备只读依赖) before selecting `deliver-spec`, `self-test-report` or `writing-docs`.
 - To [maintain an existing machine](tools/environment/aiwb-tools.md#用外部-profile-维护既有机器), preview changes with `aiwb-tools env plan`. Use `--profile-file` for the absolute path to a trusted local JSON file and `--only` to select components. Restore managed configuration blocks by backup ID. Tool checks report availability without installing software.
-- For a Git project, [install and remove Skills](tools/environment/aiwb-tools.md#安装和撤销), [set up the offline context launcher](tools/environment/aiwb-tools.md#项目上下文) or [bind project knowledge](tools/environment/project-knowledge.md#用-aiwb-tools-管理绑定).
+- For a Git project, [set up the offline context launcher](tools/environment/aiwb-tools.md#项目上下文) or [bind project knowledge](tools/environment/project-knowledge.md#用-aiwb-tools-管理绑定).
 - See [local wheel tests](tools/environment/aiwb-tools.md#维护者本地演练) and [PyPI verification](tools/environment/aiwb-tools.md#正式发布和复验) for the release checks.
 
 **Upgrading from 0.x?** Switching the CLI leaves managed data in place. [Migrate and roll back Skills](tools/environment/aiwb-tools.md#迁移和回滚已有-skill) in the original worktree. Version 1.0.0 supports `test-design` from 0.1.0 and complete Skill selections from 0.2.0–0.5.0. You can reuse context installations from 0.3.0, knowledge bindings from 0.4.0 and configuration backups from 0.5.0.

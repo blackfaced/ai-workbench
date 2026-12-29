@@ -48,7 +48,8 @@ def stage(root, revision, dest):
     (package / "source.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
     (dest / "LICENSE").write_bytes(source.read("LICENSE"))
     shutil.copyfile(HERE / "setup_aiwb/cli.py", package / "__init__.py")
-    shutil.copyfile(HERE / "setup_aiwb/pyproject.toml", dest / "pyproject.toml")
+    for name in ("pyproject.toml", "README.md"):
+        shutil.copyfile(HERE / "setup_aiwb" / name, dest / name)
 
 
 def finalize_wheel(wheel, destination):

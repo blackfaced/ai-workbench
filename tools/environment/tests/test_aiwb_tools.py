@@ -43,7 +43,7 @@ class Projects(unittest.TestCase):
         names.extend("tools/environment/" + name for name in release.CONTEXT_FILES)
         names.extend("tools/environment/" + name for name in release.ENVIRONMENT_FILES)
         names.extend("tools/environment/" + name for name in release.CODE.values())
-        names.append("tools/environment/aiwb_tools/pyproject.toml")
+        names.extend(("tools/environment/aiwb_tools/pyproject.toml", "tools/environment/aiwb_tools/README.md"))
         for component in release.selected_components(json.loads((release.ROOT / profile).read_text()), release.ROOTS):
             names.append(component["body"])
             names.extend(component["clients"]["shared"]["files"].values())
@@ -60,6 +60,7 @@ class Projects(unittest.TestCase):
         (source / "tools/environment/aiwb_tools/cli.py").write_text("dirty cli")
         with patch.object(release, "package_version", return_value=VERSION):
             release.stage(source, cls.revision, root)
+        cls.stage = root
         source.rename(root / "hidden")
         metadata = root / "src" / f"aiwb_tools-{VERSION}.dist-info"
         metadata.mkdir()
@@ -68,6 +69,12 @@ class Projects(unittest.TestCase):
         cls.addClassCleanup(sys.path.pop, 0)
         import aiwb_tools
         cls.cli = aiwb_tools
+
+    def test_package_readme_is_staged(self):
+        self.assertIn('readme = "README.md"', (self.stage / "pyproject.toml").read_text())
+        readme = (self.stage / "README.md").read_bytes()
+        self.assertEqual(readme, (release.HERE / "aiwb_tools/README.md").read_bytes())
+        self.assertIn(f"uvx {NAME}@{VERSION} skills plan".encode(), readme)
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

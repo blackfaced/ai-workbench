@@ -6,6 +6,7 @@ build-backend = "uv_build"
 name = "aiwb-tools"
 version = "1.0.0"
 description = "Manage AI Workbench project Skills, context, knowledge and selected machine configuration"
+readme = "README.md"
 requires-python = ">=3.9"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
