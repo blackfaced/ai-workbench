@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 from . import _io as io, _tree
-from .catalog import LEGACY, SKILL_RELEASES, closure, digest, previous_packages, require, validate
+from .catalog import LEGACY, RELEASES, closure, digest, previous_packages, require, validate, version_key
 
 NAME = "aiwb-tools"
 HERE = Path(__file__).resolve().parent
@@ -307,49 +307,55 @@ class Project:
                   f"from={LEGACY['version']} to={release['version']}")
         return files
 
-    def migration_sources(self, old):
+    def migration_sources(self, old, roots, target):
+        """Prove one step from an older, published selection to its successor."""
         release = old["release"]
         version = release["version"]
         packages = previous_packages(self.catalog, version)
-        require(release == dict(project=str(self.root), version=version, catalog=SKILL_RELEASES[version][1]),
-                "unknown project or catalog; check with the original CLI")
+        require(version_key(version) < version_key(target) and
+                release == dict(project=str(self.root), version=version, catalog=RELEASES[version].manifest_sha),
+                "unknown project, catalog or migration order; check with the original CLI")
         require("pending" not in old, f"finish interrupted operation with aiwb-tools {version} first")
         require({"roots", "created", "backup", "release"} <= old.keys()
                 and old.keys() <= {"roots", "created", "backup", "release", "upgrade_roots", "migration"}
-                and self.roots and old["roots"] == sorted(self.roots)
-                and old["created"] == self.state["created"],
+                and roots and old["roots"] == sorted(roots) and old["created"] == self.state["created"],
                 "rollback requires the original project and complete selection")
-        # 1.0.0 may itself be a receipt-only migration from 0.x. Preserve
-        # that selection intact so its own CLI can perform the next rollback.
-        if "migration" in old:
-            require(version == "1.0.0" and old["backup"] is None, "invalid previous migration")
-            payload = self.read_backup(old["migration"])
-            original = payload["selection"]
+        return packages
+
+    def verify_history(self, old, receipts, files):
+        """Walk strictly older backups. The selected group may have grown between updates."""
+        while "migration" in old:
+            release = old["release"]
             group = old["upgrade_roots"]
-            prior = original["release"]["version"]
-            require(payload["release"] == release and original["roots"] == group
-                    and group and group == sorted(set(group)) and set(group) <= self.roots
-                    and prior in SKILL_RELEASES and prior.startswith("0.")
-                    and original["release"] == dict(project=str(self.root), version=prior,
-                                                   catalog=SKILL_RELEASES[prior][1]),
+            require(version_key(release["version"]) >= (1, 0, 0) and old["backup"] is None
+                    and group and group == sorted(set(group)) and set(group) <= set(old["roots"]),
+                    "invalid previous migration")
+            payload = self.read_backup(old["migration"])
+            earlier = payload["selection"]
+            packages = self.migration_sources(earlier, group, release["version"])
+            # Receipt-only updates preserve files and identities. Reconstruct the
+            # exact earlier group from inspected resources, never from its backup.
+            names = closure(packages, group)
+            expected = {name: dict(receipts[name], installation=Installation(self.root, packages[name]).expected)
+                        for name in names}
+            require(payload == dict(release=release, selection=earlier, receipts=expected,
+                                    files={name: files[name] for name in names}),
                     "invalid previous migration backup")
-        elif old["backup"] is not None or "upgrade_roots" in old:
-            # A direct update from 0.1.0 also retains a copy of the old files.
+            old = earlier
+        if old["backup"] is not None or "upgrade_roots" in old:
             group = old["upgrade_roots"]
             require(isinstance(group, list) and group == sorted(set(group))
-                    and LEGACY["name"] in group and set(group) <= self.roots, "invalid previous update group")
-            self.restore_files(old["backup"], group, release)
-        # A damaged selection must not leave other receipts behind.
+                    and LEGACY["name"] in group and set(group) <= set(old["roots"]), "invalid previous update group")
+            self.restore_files(old["backup"], group, old["release"])
+
+    def migration_receipts(self, packages, backup, rollback):
+        """Preflight the whole group, including writes finished before an interruption."""
         # The original 0.1.0 singleton can coexist independently.
         for name in packages.keys() - self.active:
             path = self.path.parent / (name + ".json")
             if io.fingerprint(path, writable=False) is not None:
                 require(name == LEGACY["name"] and json.loads(path.read_bytes())["installation"]["source"] == LEGACY,
                         f"{name}: receipt outside selection; check with the original CLI")
-        return packages
-
-    def migration_receipts(self, packages, backup, rollback):
-        """Preflight the whole group, including writes finished before an interruption."""
         references(self.root, self.catalog, self.active)
         receipts, files, writes = {}, {}, []
         repeated = backup is not None and not rollback and not self.pending
@@ -391,7 +397,8 @@ class Project:
             backup = self.read_backup(self.state["migration"])
             require(backup["release"] == self.release, "migration backup belongs to another release")
             old = backup["selection"]
-        packages = self.migration_sources(old)
+            require(self.state["upgrade_roots"] == old["roots"], "migration selection differs from backup")
+        packages = self.migration_sources(old, self.roots, self.release["version"])
         version = old["release"]["version"]
         options = " ".join("--only " + name for name in sorted(self.roots))
         if first:
@@ -405,6 +412,7 @@ class Project:
         print(f"transition={action} {version} {'<-' if rollback else '->'} {self.release['version']} "
               f"roots={sorted(self.roots)}")
         receipts, files, writes = self.migration_receipts(packages, backup, rollback)
+        self.verify_history(old, receipts, files)
         payload = dict(release=self.release, selection=old, receipts=receipts, files=files)
         if backup is not None:
             require(payload == backup, "migration backup differs from installed resources")

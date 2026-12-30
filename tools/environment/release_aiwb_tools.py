@@ -15,7 +15,7 @@ from zipfile import ZipFile
 from build_setup_aiwb import build_wheel, finalize_wheel
 from env import parse_frontmatter_text, render_skill, selected_components
 from install_project_context import FILES as CONTEXT_FILES
-from aiwb_catalog import ENVIRONMENT_FILES, LEGACY, SKILL_RELEASES, previous_packages, validate
+from aiwb_catalog import ENVIRONMENT_FILES, LEGACY, RELEASES, previous_packages, validate
 from aiwb_pypi import NAME, PyPIVerification
 from setup_aiwb.cli import fetch_baseline
 from project_skill_packages import PinnedSource, active_package, dependency_pin, validate_references
@@ -24,12 +24,7 @@ from release_setup_aiwb import (HERE, ROOT, check_description, check_ref, filena
 
 MODULE = "aiwb_tools"
 SKILL = "test-design"
-PREVIOUS_SHA = "9b7f7e23157f0fac66f73b083b668d4f5976a309148ad3adba07e9090ab561d2"
-SKILLS_SHA = "ce2c30090dd68d9d843e8e75e1f5d31374f3c38953e4019215858223847d6a87"
-CONTEXT_SHA = "680dd543fe7499d42c567af929db29d50280fb94c12621ce745a5be10f9165a9"
-KNOWLEDGE_SHA = "7ff2fe0b4de874320bf1747e0fd41a782a78647a2d33e9196119ced59959e924"
-ENVIRONMENT_SHA = "2956bf37de6ed689d078226fa2948cb16e700938a47fbb41bc395c7c106161f6"
-STABLE_SHA = "85ca69a6720a87e66f577305c9b5097801f7571b2d1a0a5a3f98716b567123df"
+
 ROOTS = [SKILL, "deliver-spec"]
 VERIFIER = "skills/setup-aiwb/scripts/verify_matt_baseline.py"
 CODE = {"__init__.py": "aiwb_tools/cli.py", "_io.py": "context_io.py", "catalog.py": "aiwb_catalog.py"}
@@ -109,6 +104,23 @@ def stage(root, revision, dest, *, local=False):
         (dest / name).write_bytes(data)
 
 
+def history_before(number):
+    """Never use the target or a later release as a migration source."""
+    target = version_tuple(number)
+    major, minor, patch = target
+    if patch:
+        previous = f"{major}.{minor}.{patch - 1}"
+        require(previous in RELEASES, f"missing previous release: {previous}")
+    return [pin for pin in RELEASES.values() if version_tuple(pin.version) < target]
+
+
+def verify_pin(pin, source, wheel_sha):
+    manifest_sha = sha((json.dumps(source, sort_keys=True) + "\n").encode())
+    require(source["version"] == pin.version and source["revision"] == pin.revision
+            and manifest_sha == pin.manifest_sha and wheel_sha == pin.wheel_sha,
+            f"{pin.version}: unexpected wheel, revision or source manifest")
+
+
 def inspect_wheel(wheel, number, revision=None, *, local=False):
     require(wheel.name == filename(number, NAME), "unexpected wheel filename")
     with tempfile.TemporaryDirectory() as tmp:
@@ -122,15 +134,15 @@ def inspect_wheel(wheel, number, revision=None, *, local=False):
         require(meta["Name"] == NAME and meta["Version"] == number and not meta.get_all("Requires-Dist"),
                 "wrong distribution metadata")
         source = json.loads(z.read(MODULE + "/source.json"))
+        if number in RELEASES:
+            verify_pin(RELEASES[number], source, sha(wheel.read_bytes()))
         if number == LEGACY["version"]:
-            require(sha(wheel.read_bytes()) == PREVIOUS_SHA and source == LEGACY, "unknown legacy wheel")
+            require(source == LEGACY, "unknown legacy wheel")
             expected.update(MODULE + "/" + n for n in ("__init__.py", "_io.py", "source.json"))
             expected.update(MODULE + "/skill/" + n for n in source["files"])
         else:
             validate(source, number, lambda path: z.read(MODULE + "/" + path))
-            if number == "0.2.0":
-                require(sha(wheel.read_bytes()) == SKILLS_SHA, "unknown 0.2.0 wheel")
-            else:
+            if number != "0.2.0":
                 require(local or not source["context"]["dirty"], "dirty context in release wheel")
                 require(set(source["context"]["files"]) == set(CONTEXT_FILES), "incomplete context payload")
                 expected.update(MODULE + "/context/" + n for n in CONTEXT_FILES)
@@ -152,9 +164,9 @@ def inspect_wheel(wheel, number, revision=None, *, local=False):
         return source
 
 
-def baseline(fixtures, number, digest):
+def baseline(fixtures, number):
     previous = fixtures / filename(number, NAME)
-    payload = published(number, digest, name=NAME)
+    payload = published(number, RELEASES[number].wheel_sha, name=NAME)
     require(payload is not None, f"{number} unavailable on PyPI")
     previous.write_bytes(payload)
     return inspect_wheel(previous, number)
@@ -169,8 +181,9 @@ def smoke(number, source, wheel=None, *, verification=None):
     with tempfile.TemporaryDirectory() as temp:
         fixtures = Path(temp)
         scenario = partial(exercise, number, source, fixtures, wheel, verification=verification)
+        pins = history_before(number)
         if number != LEGACY["version"]:
-            baseline(fixtures, LEGACY["version"], PREVIOUS_SHA)
+            baseline(fixtures, LEGACY["version"])
             # Only the release harness prepares the passive dependency. The CLI
             # never fetches it, nor is the upstream package included in the wheel.
             name, = source["references"]
@@ -183,15 +196,12 @@ def smoke(number, source, wheel=None, *, verification=None):
         previous_context = None
         if version_tuple(number) >= (1, 0, 0):
             history = {}
-            for prior, digest in (("0.2.0", SKILLS_SHA), ("0.3.0", CONTEXT_SHA),
-                                  ("0.4.0", KNOWLEDGE_SHA), ("0.5.0", ENVIRONMENT_SHA),
-                                  ("1.0.0", STABLE_SHA)):
-                if version_tuple(prior) >= version_tuple(number):
-                    continue  # Re-verifying an older release must not migrate it to itself.
-                old = baseline(fixtures, prior, digest)
-                manifest_sha = sha((json.dumps(old, sort_keys=True) + "\n").encode())
-                require((old["revision"], manifest_sha) == SKILL_RELEASES[prior]
-                        and old["packages"] == previous_packages(source, prior)
+            for pin in pins:
+                prior = pin.version
+                if prior == LEGACY["version"]:
+                    continue  # The singleton uses a file backup instead of a selection.
+                old = baseline(fixtures, prior)
+                require(old["packages"] == previous_packages(source, prior)
                         and old["references"] == source["references"], f"{prior}: unsupported migration graph")
                 history[prior] = old
             scenario(fresh_context=True)
@@ -200,11 +210,11 @@ def smoke(number, source, wheel=None, *, verification=None):
                     scenario(previous_context=old, history=history)
             return
         if "context" in source:
-            baseline(fixtures, "0.2.0", SKILLS_SHA)
+            baseline(fixtures, "0.2.0")
             if version_tuple(number) >= (0, 5, 0):
-                previous_context = baseline(fixtures, "0.4.0", KNOWLEDGE_SHA)
+                previous_context = baseline(fixtures, "0.4.0")
             elif version_tuple(number) >= (0, 4, 0):
-                previous_context = baseline(fixtures, "0.3.0", CONTEXT_SHA)
+                previous_context = baseline(fixtures, "0.3.0")
             scenario(fresh_context=True)
         scenario(previous_context=previous_context)
 
@@ -341,9 +351,10 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_c
             selection = ["--only", SKILL]
             run([*old, "apply", *selection])
             for action in ("update", "rollback"):
-                before = snapshot(project)
+                records = home / ".local/share/aiwb-tools"
+                before = snapshot(project), snapshot(records)
                 skill(action, "--dry-run")
-                require(snapshot(project) == before, f"{action} preview changed files")
+                require((snapshot(project), snapshot(records)) == before, f"{action} preview changed files")
                 skill(action)
                 if action == "update":
                     skill("check")
@@ -424,18 +435,26 @@ def migration_smoke(run, command, project, home, fixtures, history):
             run([*old, "remove", *pick])
             require(snapshot(project) == prepared, "old CLI did not restore initial project")
         report(f"PASS {Path(command[0]).name} {prior} single and multi-Skill update, rollback, old check/remove")
-    for start, middle in ((LEGACY["version"], "0.5.0"), ("0.5.0", "1.0.0")):
-        if middle not in history:
-            continue
-        original = prior_cli(fixtures, start)
-        bridge = prior_cli(fixtures, middle)
-        run([*original, "skills", "apply", *single])
-        for cli, verb in ((bridge, "update"), (command, "update"), (command, "rollback"), (bridge, "rollback")):
-            run([*cli, "skills", verb, *single])
-        run([*original, "skills", "check", *single])
-        run([*original, "skills", "remove", *single])
+    # Exercise both the singleton file backup and the entire 1.x receipt chain.
+    last_zero = next(v for v in reversed(history) if version_tuple(v)[0] == 0)
+    stable = [v for v in history if version_tuple(v)[0] == 1]
+    chains = [[LEGACY["version"], last_zero]]
+    if stable:
+        chains.append([last_zero, *stable])
+    for chain in chains:
+        clis = [prior_cli(fixtures, v) for v in chain] + [command]
+        run([*clis[0], "skills", "apply", *single])
+        run([*clis[0], "skills", "check", *single])
+        for cli in clis[1:]:
+            run([*cli, "skills", "update", *single])
+            run([*cli, "skills", "check", *single])
+        for cli, restored in zip(reversed(clis[1:]), reversed(clis[:-1])):
+            run([*cli, "skills", "rollback", *single])
+            run([*restored, "skills", "check", *single])
+        run([*clis[0], "skills", "remove", *single])
         require(snapshot(project) == prepared, "nested rollback lost original installation")
-        report(f"PASS {Path(command[0]).name} {start} -> {middle} -> candidate and both rollbacks")
+        report(f"PASS {Path(command[0]).name} {' -> '.join(chain)} -> candidate, "
+               "stepwise rollback, check at each version and original remove")
 
 
 def environment_smoke(run, command, home, cache, seed, prior):
