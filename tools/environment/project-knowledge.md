@@ -2,24 +2,24 @@
 
 ## 用 aiwb-tools 管理绑定
 
-准备 Git、uv 和 Python 3.9+，即可用 [PyPI 上的 aiwb-tools 1.0.1](https://pypi.org/project/aiwb-tools/1.0.1/) 管理项目知识。无需克隆 AIWB 或安装 `setup-aiwb-context`。以下示例使用 Bash，两种入口任选一种，在同一终端继续操作。
+准备 Git、uv 和 Python 3.9+，即可用 [PyPI 上的 aiwb-tools 1.0.2](https://pypi.org/project/aiwb-tools/1.0.2/) 管理项目知识。无需克隆 AIWB 或安装 `setup-aiwb-context`。以下示例使用 Bash，两种入口任选一种，在同一终端继续操作。
 
 **临时运行**时，用 `uvx` 获取指定版本。清除 uv 缓存后再次运行需要重新获取该版本。
 
 ```bash
-k=(uvx aiwb-tools@1.0.1 knowledge)
+k=(uvx aiwb-tools@1.0.2 knowledge)
 "${k[@]}" --help
 ```
 
-**持久安装**后，清除 uv 缓存仍可直接运行。按[运行方式](aiwb-tools.md#选择运行方式)设置 `PATH`。已安装 1.0.1 可跳过第一行。若已用 uv 安装旧版，改用 `uv tool install --force aiwb-tools==1.0.1`。
+**持久安装**后，清除 uv 缓存仍可直接运行。按[运行方式](aiwb-tools.md#选择运行方式)设置 `PATH`。已安装 1.0.2 可跳过第一行。若已用 uv 安装旧版，改用 `uv tool install --force aiwb-tools==1.0.2`。
 
 ```bash
-uv tool install aiwb-tools==1.0.1
+uv tool install aiwb-tools==1.0.2
 k=(aiwb-tools knowledge)
 "${k[@]}" --help
 ```
 
-已有 0.4.0、0.5.0 或 1.0.0 的个人或团队绑定时，将 `repo` 设为原工作树的绝对路径。进入该工作树运行 `"${k[@]}" resolve`，核对原有绑定后直接从下文的 `discover` 继续。无需重新登记，已有私人草稿保留。
+已有 0.4.0、0.5.0、1.0.0 或 1.0.1 的个人或团队绑定时，将 `repo` 设为原工作树的绝对路径。运行 `"${k[@]}" resolve --cwd "$repo"`，确认 `status=ok`，核对项目、来源和绑定修订，再从下文的 `discover` 继续。无需重新登记，已有私人草稿保留。
 
 CLI 卸载、固定入口版本切换和项目配置恢复都不会停用知识。使用本地文件时，改按[本地 wheel 演练](#本地-wheel-演练)设置入口。
 

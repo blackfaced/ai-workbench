@@ -159,9 +159,11 @@ Select a clean, pinned AIWB checkout. From its root:
 
 ### Preview and check a fixed project package
 
-Without an AIWB checkout, run `uvx aiwb-tools@1.0.1 skills list` or install the CLI from [PyPI](https://pypi.org/project/aiwb-tools/1.0.1/) with `uv tool install aiwb-tools==1.0.1`. The [installation guide](../tools/environment/aiwb-tools.md#安装和撤销) covers `test-design`, `deliver-spec`, `self-test-report` and `writing-docs`, including pinned references and guarded removal.
+Without an AIWB checkout, run `uvx aiwb-tools@1.0.2 skills list` or install the CLI from [PyPI](https://pypi.org/project/aiwb-tools/1.0.2/) with `uv tool install aiwb-tools==1.0.2`. The [installation guide](../tools/environment/aiwb-tools.md#安装和撤销) covers `test-design`, `deliver-spec`, `self-test-report` and `writing-docs`, including pinned references and guarded removal.
 
-For a 0.x or 1.0.0 installation, use the original CLI to check or remove Skills until you migrate them. Follow the [0.1.0 upgrade](../tools/environment/aiwb-tools.md#从正式-010-升级和回滚) or [migrate the full selection from 0.2.0–0.5.0 or 1.0.0](../tools/environment/aiwb-tools.md#迁移和回滚已有-skill). Use the CLI that performed the update for rollback and the original CLI to check the restored installation. For a local wheel, [rehearse with a disposable 1.0.0 installation](../tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill). The read-only source workflow below covers a wider set of Skills.
+Use the original CLI to check or remove Skills until you migrate them. Follow the [0.1.0 upgrade](../tools/environment/aiwb-tools.md#从正式-010-升级和回滚) or [migrate the full selection from 0.2.0–0.5.0, 1.0.0 or 1.0.1](../tools/environment/aiwb-tools.md#迁移和回滚已有-skill). For [each rollback](../tools/environment/aiwb-tools.md#连续升级和逐级回滚), use the CLI that performed that update, then check with the restored version. To test a local wheel, [rehearse with a disposable 1.0.1 installation](../tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill).
+
+The read-only source workflow below covers a wider set of Skills.
 
 Use the environment tool from a Git checkout of AIWB. Choose a full commit SHA from that checkout and the exact target project's Git root. The example uses the `home-mac` Profile as the source of shared file mappings for `setup-aiwb`, `deliver-spec` and its companions. The Profile name here selects mappings on any host.
 
