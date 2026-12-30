@@ -7,11 +7,13 @@
 
 ## Skill installation scope
 
-无需克隆 AIWB。用 `uvx aiwb-tools@1.0.0 skills list` 查看可用的 Skill，或用 `uv tool install aiwb-tools==1.0.0` 从 [PyPI](https://pypi.org/project/aiwb-tools/1.0.0/) 持久安装 CLI。首次使用请看[安装和撤销](aiwb-tools.md#安装和撤销)。已有 0.x 安装时，先按[版本对照表](aiwb-tools.md#1x-cli-兼容约定)选择迁移和回滚步骤。切换 CLI 不会自动迁移资源。该 CLI 与用户级 `setup-aiwb` 分开发行。
+无需克隆 AIWB。用 `uvx aiwb-tools@1.0.1 skills list` 查看可用的 Skill，或用 `uv tool install aiwb-tools==1.0.1` 从 [PyPI](https://pypi.org/project/aiwb-tools/1.0.1/) 持久安装 CLI。首次使用请看[安装和撤销](aiwb-tools.md#安装和撤销)。已有 0.x 或 1.0.0 安装时，先按[版本对照表](aiwb-tools.md#1x-cli-兼容约定)选择迁移和回滚步骤。切换 CLI 不会自动迁移资源。
+
+用户级引导入口由 [setup-aiwb 0.2.2](https://pypi.org/project/setup-aiwb/0.2.2/) 单独提供。按[全局安装说明](../../skills/README.md#global-setup-for-new-projects)预览和检查，已有 0.2.1 时按[升级和回滚说明](../../skills/README.md#upgrade-from-021-or-roll-back)操作。
 
 要按项目声明配置 Codex 和 Trae，请单独[安装项目上下文固定入口](aiwb-tools.md#项目上下文)。安装后，即使清除 uv 缓存，也能通过 `~/.local/bin/setup-aiwb-context` 离线预览、应用、检查和恢复项目配置。
 
-用 `uvx aiwb-tools@1.0.0 env --help` 查看[外部 Profile 维护与恢复](aiwb-tools.md#用外部-profile-维护既有机器)命令。无需 Git 仓库或固定入口。用 `--profile-file` 指定本机 JSON 的绝对路径，用 `--only` 选择配置块或要检查的工具。此入口支持下方源码 Profile 的声明式子集。自定义过 `PYTHONPATH` 时，先核对[模块搜索路径](aiwb-tools.md#选择运行方式)。
+用 `uvx aiwb-tools@1.0.1 env --help` 查看[外部 Profile 维护与恢复](aiwb-tools.md#用外部-profile-维护既有机器)命令。无需 Git 仓库或固定入口。用 `--profile-file` 指定本机 JSON 的绝对路径，用 `--only` 选择配置块或要检查的工具。此入口支持下方源码 Profile 的声明式子集。自定义过 `PYTHONPATH` 时，先核对[模块搜索路径](aiwb-tools.md#选择运行方式)。
 
 Before asking for credentials or identifiers, use the opt-in
 [managed configuration preflight](managed-preflight.md) in the actual task environment.
@@ -28,11 +30,13 @@ For client loading and worktree verification, use the [Kimi and MiniMax validati
 
 **全局维护**继续使用现有 Profile。未过滤的 `bootstrap.sh --apply` 会安装 Profile 的 Skill。只维护指定工具或配置时，用 `env.py plan/apply/check --only ID` 选择组件。已有安装记录和受保护备份继续由 `restore` 处理。
 
-维护者可在临时 HOME 中演练 [aiwb-tools 1.0.1](aiwb-tools.md#维护者本地演练) 和 [setup-aiwb 0.2.2](setup-aiwb-release.md#本地演练不上传)。使用本地 wheel 分别验证[从 1.0.0 迁移 Skill](aiwb-tools.md#用候选包迁移和回滚-skill)和[从 0.2.1 升级全局入口](../../skills/README.md#test-an-upgrade-and-rollback-with-the-local-022-wheel)。如需复验正式包，见 [aiwb-tools 1.0.0](aiwb-tools.md#正式发布和复验) 和 [setup-aiwb 0.2.1](setup-aiwb-release.md#只复验正式版本)。
+维护者可按正式 wheel 的摘要复验 [aiwb-tools 1.0.1](aiwb-tools.md#复验-pypi-101) 和 [setup-aiwb 0.2.2](setup-aiwb-release.md#只复验正式版本)。
+
+在临时 HOME 中可单独演练本地构建的 [aiwb-tools 1.0.1](aiwb-tools.md#维护者本地演练) 和 [setup-aiwb 0.2.2](setup-aiwb-release.md#本地演练不上传)。使用本地 wheel 分别验证[从 1.0.0 迁移 Skill](aiwb-tools.md#用候选包迁移和回滚-skill)和[从 0.2.1 升级全局入口](../../skills/README.md#test-an-upgrade-and-rollback-with-the-local-022-wheel)。
 
 ## 按需读取项目知识
 
-用 `uvx aiwb-tools@1.0.0 knowledge --help` 查看命令，或在持久安装后运行 `aiwb-tools knowledge --help`。按[项目知识指南](project-knowledge.md#用-aiwb-tools-管理绑定)绑定、读取、核验、停用和恢复知识，无需安装固定入口。绑定默认只读，写入私人草稿需单独授权。已有 AIWB 源码时，也可用 [project_knowledge.py](project-knowledge.md#使用源码直接查询) 直接查询指定目录。
+用 `uvx aiwb-tools@1.0.1 knowledge --help` 查看命令，或在持久安装后运行 `aiwb-tools knowledge --help`。按[项目知识指南](project-knowledge.md#用-aiwb-tools-管理绑定)绑定、读取、核验、停用和恢复知识，无需安装固定入口。绑定默认只读，写入私人草稿需单独授权。已有 AIWB 源码时，也可用 [project_knowledge.py](project-knowledge.md#使用源码直接查询) 直接查询指定目录。
 
 ## cc-dispatch 固定版本入口
 

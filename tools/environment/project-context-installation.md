@@ -4,16 +4,18 @@ The project context installer implements [ADR 0013](../../decisions/0013-project
 
 ## Install only the tool
 
-Use [aiwb-tools 1.0.0 from PyPI](https://pypi.org/project/aiwb-tools/1.0.0/) without cloning AIWB. Prepare Git, uv and a durable Python 3.11+ interpreter outside the CLI installation and uv cache. The following commands install and check the fixed launcher. [Project knowledge](project-knowledge.md#用-aiwb-tools-管理绑定) and [machine configuration](aiwb-tools.md#用外部-profile-维护既有机器) work directly through the CLI without this launcher.
+Use [aiwb-tools 1.0.1 from PyPI](https://pypi.org/project/aiwb-tools/1.0.1/) without cloning AIWB. Prepare Git, uv and a durable Python 3.11+ interpreter outside the CLI installation and uv cache. The following commands install and check the fixed launcher. [Project knowledge](project-knowledge.md#用-aiwb-tools-管理绑定) and [machine configuration](aiwb-tools.md#用外部-profile-维护既有机器) work directly through the CLI without this launcher.
 
 ```sh
-uvx aiwb-tools@1.0.0 context install --python "$(command -v python3.11)"
-uvx aiwb-tools@1.0.0 context check --version 1.0.0
+uvx aiwb-tools@1.0.1 context install --python "$(command -v python3.11)"
+uvx aiwb-tools@1.0.1 context check --version 1.0.1
 ```
 
-For a persistent CLI, run `uv tool install aiwb-tools==1.0.0` and replace `uvx aiwb-tools@1.0.0` above with `aiwb-tools`. Switching the CLI alone leaves the fixed launcher unchanged. To upgrade a launcher from 0.3.0, 0.4.0 or 0.5.0, run both commands above and confirm that `context check` returns `true` for `verified` and `"1.0.0"` for `version`. Keep the returned `previous` value for rollback.
+For a [persistent CLI](aiwb-tools.md#选择运行方式), run `uv tool install aiwb-tools==1.0.1` and replace `uvx aiwb-tools@1.0.1` above with `aiwb-tools`. Use `uv tool install --force aiwb-tools==1.0.1` to replace an older uv installation.
 
-To rehearse the **1.0.1 candidate**, set `wheel` to the [local build](aiwb-tools.md#维护者本地演练) in an [isolated shell](aiwb-tools.md#用本地-wheel-验证离线启动). For an upgrade test, install the official 1.0.0 launcher in that same home first using its downloaded wheel. Keep both wheels outside the uv cache.
+Switching the CLI alone leaves the fixed launcher unchanged. To upgrade a launcher from 0.3.0, 0.4.0, 0.5.0 or 1.0.0, run both commands above and confirm that `context check` returns `true` for `verified` and `"1.0.1"` for `version`. Keep the returned `previous` value for rollback.
+
+To test a **local wheel** separately, set `wheel` to the absolute path of the [1.0.1 build](aiwb-tools.md#维护者本地演练) in an [isolated shell](aiwb-tools.md#用本地-wheel-验证离线启动). For an upgrade test, install the official 1.0.0 launcher in that same home first using its downloaded wheel. Keep both wheels outside the uv cache.
 
 ```sh
 uvx --from "$wheel" aiwb-tools context install --python "$(command -v python3.11)"
@@ -33,11 +35,11 @@ The fixed entry is `~/.local/bin/setup-aiwb-context`. Releases and the installat
 
 `check` verifies the executable entry and reports the active `version`, manifest `release_sha256`, available `startup_modes` and registered `previous` rollback candidate, if any. Add `--version <expected-version>` to make a different active version fail the check. The source commit, dirty flag and payload hashes identify each release.
 
-Use a new immutable version for an upgrade. Repeating an install of the active version with the same payload keeps the previous rollback candidate. Set the shell variable `previous` to the value of the `previous` field from `context check`, for example `previous=0.5.0` after upgrading from that release. A first install reports `null` and has no rollback target.
+Use a new immutable version for an upgrade. Repeating an install of the active version with the same payload keeps the previous rollback candidate. Set the shell variable `previous` to the value of the `previous` field from `context check`, for example `previous=1.0.0` after upgrading from that release. A first install reports `null` and has no rollback target.
 
 ```sh
-uvx aiwb-tools@1.0.0 context rollback --version "$previous"
-uvx aiwb-tools@1.0.0 context check --version "$previous"
+uvx aiwb-tools@1.0.1 context rollback --version "$previous"
+uvx aiwb-tools@1.0.1 context check --version "$previous"
 ```
 
 From a source checkout, use the same retained version with the source installer.
