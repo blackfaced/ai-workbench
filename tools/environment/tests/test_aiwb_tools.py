@@ -1,10 +1,11 @@
 """Offline project installation and release checks. No registries, clients or remote Git."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import fnmatch
 import io
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -12,9 +13,10 @@ import tempfile
 import textwrap
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import aiwb_pypi as pypi
 import release_aiwb_tools as release
 from release_setup_aiwb import published, sha, snapshot
 from test_project_knowledge import AUTH, DECL, ENTRY, IDENTITY, SOURCE
@@ -1161,7 +1163,283 @@ class Projects(unittest.TestCase):
         self.assertEqual(before, snapshot(self.root))
 
 
+class Verification(unittest.TestCase):
+    wheel = release.filename(VERSION, NAME)
+    payload = b"fixture"
+    digest = sha(payload)
+    url = "https://files.pythonhosted.org/packages/" + wheel
+    metadata = f"https://pypi.org/pypi/{NAME}/{VERSION}/json"
+    uvx = ["uvx", f"{NAME}@{VERSION}", "--version"]
+    install = ["uv", "tool", "install", f"{NAME}=={VERSION}"]
+    reinstall = ["uv", "tool", "install", "--force", f"{NAME}=={VERSION}"]
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.summary = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "summary"
+        self.now = 0
+        self.delays = []
+        self.args = ["release", "verify", "--version", VERSION, "--sha256", self.digest]
+        self.log = io.StringIO()
+        stack.enter_context(patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(self.summary)))
+        stack.enter_context(patch.object(sys, "argv", self.args))
+        stack.enter_context(redirect_stdout(self.log))
+        fake = stack.enter_context(patch.object(pypi, "time"))
+        fake.monotonic.side_effect = lambda: self.now
+        fake.sleep.side_effect = self.sleep
+        self.http = stack.enter_context(patch.object(pypi, "urlopen"))
+        self.verify = pypi.PyPIVerification(VERSION, self.digest)
+
+    def sleep(self, seconds):
+        self.assertGreater(seconds, 0)
+        self.assertLessEqual(seconds, 60)
+        self.delays.append(seconds)
+        self.now += seconds
+
+    def record(self, **changes):
+        item = dict(filename=self.wheel, url=self.url, digests={"sha256": self.digest}, yanked=False)
+        item.update(changes)
+        return io.BytesIO(json.dumps(dict(info=dict(name=NAME, version=VERSION), urls=[item])).encode())
+
+    def index(self, **changes):
+        item = dict(filename=self.wheel, url=self.url, hashes={"sha256": self.digest})
+        item.update(changes)
+        return io.BytesIO(json.dumps(dict(name=NAME, files=[item])).encode())
+
+    def html(self, version=VERSION, attrs=""):
+        url = self.url.replace(VERSION, version)
+        return io.BytesIO(f'<a href="{url}#sha256={self.digest}" {attrs}>{url.split("/")[-1]}</a>'.encode())
+
+    def missing(self, cmd):
+        kind = "tool dependencies" if cmd[0] == "uvx" else "dependencies"
+        return (f"  × No solution found when resolving {kind}:\n"
+                f"  ╰─▶ Because there is no version of aiwb-tools=={VERSION} and you require\n"
+                f"      aiwb-tools=={VERSION}, we can conclude that your requirements are\n"
+                "      unsatisfiable.\n")
+
+    def test_ready_or_delayed_reaches_both_clean_entries_once(self):
+        for delayed in (False, True):
+            with self.subTest(delayed=delayed):
+                self.http.reset_mock()
+                responses = [self.record(), io.BytesIO(self.payload), self.index(), self.html()]
+                if delayed:
+                    old = self.wheel.replace(VERSION, "1.0.0")
+                    responses = [HTTPError(self.metadata, 404, "absent", {}, None), responses[0],
+                                 HTTPError(self.url, 429, "busy", {}, None), responses[1],
+                                 self.index(filename=old, url=self.url.replace(self.wheel, old)), responses[2],
+                                 self.html("1.0.0"), responses[3]]
+                self.http.side_effect = responses
+                homes, actions, misses = set(), [], []
+
+                def inspect(wheel, number):
+                    self.assertEqual((wheel.name, wheel.read_bytes(), number), (self.wheel, self.payload, VERSION))
+                    self.assertEqual(self.http.call_args[0][0].full_url, self.url)
+                    return {"revision": "1" * 40}
+
+                def process(cmd, *, env, **kwargs):
+                    if cmd in (self.uvx, self.install):
+                        home, cache = Path(env["HOME"]), Path(env["UV_CACHE_DIR"])
+                        self.assertFalse(any(home.iterdir()))
+                        self.assertFalse(cache.exists())
+                        self.assertEqual(env["UV_DEFAULT_INDEX"], "https://pypi.org/simple")
+                        self.assertNotIn("UV_OFFLINE", env)
+                        homes.add(home)
+                        if delayed:
+                            misses.append(cmd)
+                            return subprocess.CompletedProcess(cmd, 1, "", self.missing(cmd))
+                    if "--refresh-package" in cmd:
+                        pos = cmd.index("--refresh-package")
+                        self.assertEqual(cmd[pos + 1], NAME)
+                        self.assertEqual(cmd[:pos] + cmd[pos + 2:], misses[-1])
+                    if cmd[0] == "uvx":
+                        Path(env["UV_CACHE_DIR"]).mkdir(exist_ok=True)
+                    if cmd[-1] == "apply":
+                        actions.append(cmd[0])
+                    return subprocess.CompletedProcess(cmd, 0, f"{NAME} {VERSION}\n", "")
+
+                def smoke(number, source, *, verification):
+                    self.assertEqual(self.http.call_args[0][0].get_header("Accept"), "text/html")
+                    release.exercise(number, source, None, None, fresh_context=True, verification=verification)
+
+                with patch.object(release, "inspect_wheel", side_effect=inspect), \
+                        patch.object(release, "smoke", side_effect=smoke) as scenarios, \
+                        patch.object(subprocess, "run", side_effect=process), \
+                        patch.object(release, "fresh_install",
+                                     side_effect=lambda run, cli, *_: run([*cli, "skills", "apply"])):
+                    release.main()
+                scenarios.assert_called_once()
+                self.assertEqual(len(homes), 2)
+                self.assertEqual(len(actions), 2)
+                self.assertEqual(misses, [self.uvx, self.install] if delayed else [])
+                self.assertEqual(self.delays, [10, 20, 40, 60, 60, 60] if delayed else [])
+                stats = "retries=6 waited=250.0s elapsed=250.0s" if delayed else "retries=0 waited=0.0s"
+                self.assertIn(stats, self.summary.read_text())
+
+    def test_eviction_and_force_switch_retry_only_the_new_resolver(self):
+        attempts = []
+
+        def process(cmd, *, env, **kwargs):
+            attempts.append(cmd)
+            if cmd == self.reinstall or (cmd == self.uvx and attempts.count(cmd) == 2):
+                return subprocess.CompletedProcess(cmd, 1, "", self.missing(cmd))
+            if cmd[0] == "uvx":
+                Path(env["UV_CACHE_DIR"]).mkdir(exist_ok=True)
+            return subprocess.CompletedProcess(cmd, 0, f"{NAME} {VERSION}\n", "")
+
+        def exercise(run, cli, project, home, source, local, env):
+            run([*cli, "skills", "apply"])
+            if cli[0] == "uvx":
+                shutil.rmtree(env["UV_CACHE_DIR"])
+                run([*cli, "skills", "check"])
+            else:
+                run(["uv", "tool", "install", "--force", "old.whl"])
+                run(self.reinstall)
+            run([*cli, "skills", "remove"])
+
+        with patch.object(subprocess, "run", side_effect=process), \
+                patch.object(release, "fresh_install", side_effect=exercise):
+            release.exercise(VERSION, {}, None, None, fresh_context=True, verification=self.verify)
+        self.assertEqual(self.delays, [10, 20])
+        self.assertEqual([cmd for cmd in attempts if "--refresh-package" in cmd],
+                         [["uvx", "--refresh-package", NAME, *self.uvx[1:]],
+                          ["uv", "tool", "install", "--refresh-package", NAME, *self.reinstall[3:]]])
+        self.assertEqual([cmd[-1] for cmd in attempts if cmd[-1] in ("apply", "check", "old.whl", "remove")],
+                         ["apply", "check", "remove", "apply", "old.whl", "remove"])
+
+    def test_project_errors_are_never_replayed_even_with_resolver_text(self):
+        for args in (["skills", "update"], ["context", "rollback"], ["env", "restore"]):
+            with self.subTest(args=args):
+                operations = []
+
+                def process(cmd, *, env, **kwargs):
+                    if cmd[2:] == args:
+                        operations.append(cmd)
+                        return subprocess.CompletedProcess(cmd, 1, "", self.missing(self.uvx))
+                    if cmd == self.uvx:
+                        Path(env["UV_CACHE_DIR"]).mkdir()
+                    return subprocess.CompletedProcess(cmd, 0, f"{NAME} {VERSION}\n", "")
+
+                with patch.object(subprocess, "run", side_effect=process), \
+                        patch.object(release, "fresh_install", side_effect=lambda run, cli, *_: run(cli + args)), \
+                        self.assertRaisesRegex(ValueError, "No solution found"):
+                    release.exercise(VERSION, {}, None, None, fresh_context=True, verification=self.verify)
+                self.assertEqual(operations, [self.uvx[:2] + args])
+                self.assertFalse(self.delays)
+
+    def test_shared_deadline_includes_requests_and_reinstall(self):
+        self.http.side_effect = [TimeoutError("timeout"), self.record(), io.BytesIO(self.payload)]
+        self.verify.download()
+        self.now += 885
+
+        def late(cmd, *, timeout, **kwargs):
+            self.assertEqual(timeout, 5)
+            self.now += 3
+            return subprocess.CompletedProcess(cmd, 1, "", self.missing(cmd))
+
+        with patch.object(subprocess, "run", side_effect=late) as process, \
+                self.assertRaisesRegex(TimeoutError, "uv-tool-reinstall.*attempts=1.*no version"):
+            self.verify.resolve(self.reinstall, cwd=None, env={})
+        process.assert_called_once()
+        self.assertEqual(self.now, 900)
+        self.assertEqual(self.delays, [10, 2])
+
+    def test_resolver_timeout_at_shared_deadline_and_shorter_timeout(self):
+        def timeout(cmd, *, timeout, **kwargs):
+            self.now += timeout
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+        with patch.object(subprocess, "run", side_effect=timeout):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.verify.resolve(self.install, cwd=None, env={})
+            self.now = 899
+            with self.assertRaisesRegex(TimeoutError, "uv-tool-install.*timed out.*rerun only"):
+                self.verify.resolve(self.install, cwd=None, env={})
+        self.assertEqual(self.now, 900)
+        self.assertFalse(self.delays)
+
+    def test_persistent_absence_exits_nonzero_with_actionable_summary(self):
+        def absent(request, timeout):
+            self.assertLessEqual(timeout, 900 - self.now)
+            self.now += min(4, timeout)
+            raise HTTPError(request.full_url, 404, "missing", {}, None)
+
+        self.http.side_effect = absent
+        with self.assertRaises(SystemExit) as stopped:
+            runpy.run_path(str(release.HERE / "release_aiwb_tools.py"), run_name="__main__")
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertEqual(self.now, 900)
+        for output in (self.log.getvalue(), self.summary.read_text()):
+            self.assertNotIn("PASS", output)
+            self.assertNotIn("upload", output)
+            for value in ("FAILED", VERSION, "stage=version", f"attempts={self.http.call_count}",
+                          "elapsed=900.0s", f"waited={sum(self.delays):.1f}s", "404", "rerun only"):
+                self.assertIn(value, output)
+
+    def test_network_error_classes_and_immediate_conflicts(self):
+        self.http.side_effect = [URLError("temporary"), HTTPError(self.metadata, 503, "busy", {}, None),
+                                 self.record(), io.BytesIO(self.payload)]
+        self.assertEqual(self.verify.download(), self.payload)
+        self.assertEqual(self.delays, [10, 20])
+        for reply in ([self.record(filename="other.whl")], [self.record(yanked=True)],
+                      [self.record(digests={"sha256": "0" * 64})], [self.record(), io.BytesIO(b"wrong")],
+                      [HTTPError(self.metadata, 403, "denied", {}, None)]):
+            self.http.side_effect = reply
+            with self.assertRaises((ValueError, HTTPError)):
+                self.verify.download()
+        for reply in (self.index(hashes={"sha256": "0" * 64}), self.index(yanked="reason"),
+                      self.index(filename="other.whl"), self.index(url="https://example.invalid/other")):
+            self.http.side_effect = [reply]
+            with self.assertRaisesRegex(ValueError, "Simple"):
+                self.verify.check_index()
+        for html in (self.html(attrs="data-yanked"), io.BytesIO(self.html().getvalue().replace(b"sha256=", b"")),
+                     io.BytesIO(self.html().getvalue().replace(b">aiwb_tools-", b">other-"))):
+            self.http.side_effect = [self.index(), html]
+            with self.assertRaisesRegex(ValueError, "Simple"):
+                self.verify.check_index()
+        self.assertEqual(self.delays, [10, 20])
+
+    def test_bad_manifest_stops_before_simple_or_smoke(self):
+        self.http.side_effect = [self.record(), io.BytesIO(self.payload)]
+        with patch.object(release, "inspect_wheel", side_effect=ValueError("bad manifest")), \
+                patch.object(release, "smoke") as smoke, self.assertRaisesRegex(ValueError, "bad manifest"):
+            release.main()
+        smoke.assert_not_called()
+        self.assertEqual(self.http.call_count, 2)
+        self.assertFalse(self.delays)
+
+    def test_ambiguous_or_incompatible_installs_are_not_retried(self):
+        missing = self.missing(self.uvx)
+        for code, out, err in [(1, "", "requires Python >=3.12"), (1, "", "dependency conflicts"),
+                               (1, "", missing.replace(VERSION, "1.0.0")), (1, "started", missing),
+                               (1, "", missing + "permission denied"), (2, "", missing),
+                               (0, NAME + " 1.0.10", "")]:
+            with self.subTest(err=err), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                    self.uvx, code, out, err)) as process, self.assertRaises(ValueError):
+                self.verify.resolve(self.uvx, cwd=None, env={})
+            process.assert_called_once()
+        for cmd in (self.uvx[:2] + ["skills", "update"], self.uvx[:2] + ["env", "restore"],
+                    ["uvx", "--from", "wheel", NAME], self.install[:-1] + [NAME + "==1.0.0"]):
+            with patch.object(subprocess, "run") as process, self.assertRaises(ValueError):
+                self.verify.resolve(cmd, cwd=None, env={})
+            process.assert_not_called()
+        self.assertFalse(self.delays)
+
+
 class Release(unittest.TestCase):
+    def test_manual_verification_never_builds_or_publishes(self):
+        workflow = WORKFLOW.read_text()
+        build, rest = workflow.split("\n  candidate:\n")[1].split("\n  publish:\n")
+        publish, verify = rest.split("\n  verify:\n")
+        for job in (build, publish):
+            guard = job.split("runs-on:")[0]
+            self.assertIn("github.event_name == 'push' && github.ref_type == 'tag'", guard)
+            self.assertNotIn("workflow_dispatch", guard)
+        for item in ("github.event_name == 'workflow_dispatch'", "timeout-minutes: 20",
+                     "inputs.version ||", "inputs.sha256 ||", 'verify --version "$VERSION" --sha256 "$DIGEST"'):
+            self.assertIn(item, verify)
+        for item in ("id-token: write", "pypi-publish", "release_aiwb_tools.py candidate"):
+            self.assertNotIn(item, verify)
+
     def test_tag_isolation_and_publish_permissions(self):
         workflow = WORKFLOW.read_text()
         old = (WORKFLOW.parent / "publish-setup-aiwb.yml").read_text()

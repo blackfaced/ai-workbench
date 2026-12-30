@@ -510,7 +510,15 @@ uvx aiwb-tools@1.0.0 env restore --backup "$backup"
 
 沿用独立的 PyPI Trusted Publisher。项目名为 `aiwb-tools`，GitHub 仓库为 `blackfaced/ai-workbench`，工作流为 [publish-aiwb-tools.yml](../../.github/workflows/publish-aiwb-tools.yml)，环境为 `pypi-aiwb-tools`。GitHub 侧将该环境限制到 `aiwb-tools-v*` 标签，限制创建人并禁止改写和删除。保留 `setup-aiwb` 原有绑定与规则。
 
-仅在上述配置完成、主线检查通过且获准发布后，创建指向该主线提交的专用版本标签。标签版本、包版本和 wheel 元数据必须一致。仅上传任务使用 OIDC。上传结果不确定时先查 PyPI。若文件已发布但安装索引尚未更新，核对摘要后仅重试 `verify`。手动运行工作流时输入正式版本和原始 SHA-256，只复验已发布的文件。
+仅在上述配置完成、主线检查通过且获准发布后，创建指向该主线提交的专用版本标签。标签版本、包版本和 wheel 元数据必须一致。仅上传任务使用 OIDC。上传结果不确定时先查 PyPI。同版本同摘要跳过上传，摘要冲突则停止。
+
+### 等待索引与处理失败
+
+`verify` 立即查询指定版本，校验 wheel 文件名、撤回状态、SHA-256 和来源清单，再核对 [PyPI Simple 索引](https://pypi.org/simple/aiwb-tools/) 的 JSON 和 HTML 文件链接及摘要。两个入口各用独立的临时 HOME 和空缓存，从正式索引运行 `uvx aiwb-tools@<版本>` 和 `uv tool install aiwb-tools==<版本>`，核对实际版本。手动运行工作流时输入原始 `version` 和 `sha256`，只运行复验，不构建或上传。
+
+- **索引未同步。** 首次可用时直接继续。版本或文件暂时不可见、下载遇到可重试的网络错误，或 uv 明确报告指定版本不存在时，当前作业依次等待 10、20、40 秒，之后每次最多 60 秒。版本查询、下载、索引检查与各场景安装共用 15 分钟，从首次查询起计时，包含请求耗时。作业总超时仍为 20 分钟。
+- **安装时找不到版本。** 只有 uv 明确报告目标版本不存在，且尚未执行 CLI 操作时，脚本才用 `--refresh-package aiwb-tools` 刷新隔离缓存，重试只读版本探测或目标版本安装（含切换时的重装）。文件或摘要冲突、撤回、权限拒绝、解释器或依赖不兼容及其他未知错误均直接报错。已执行的项目操作不会重放。
+- **等待超时。** 日志和 Actions 摘要记录版本、失败阶段（`stage`）、尝试次数（`attempts`）、累计等待（`waited`）、总耗时（`elapsed`）和末次原因（`last`）。核对 PyPI 文件及原始摘要后，仅重跑失败的 `verify`，或按下方示例在本地复验。不要重新打标签、重跑整条发布工作流或再次上传。
 
 ### 复验 PyPI 1.0.0
 
