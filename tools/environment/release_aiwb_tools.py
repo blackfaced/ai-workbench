@@ -16,12 +16,12 @@ from build_setup_aiwb import build_wheel, finalize_wheel
 from env import parse_frontmatter_text, render_skill, selected_components
 from install_project_context import FILES as CONTEXT_FILES
 from aiwb_catalog import ENVIRONMENT_FILES, LEGACY, SKILL_RELEASES, previous_packages, validate
+from aiwb_pypi import NAME, PyPIVerification
 from setup_aiwb.cli import fetch_baseline
 from project_skill_packages import PinnedSource, active_package, dependency_pin, validate_references
 from release_setup_aiwb import (HERE, ROOT, check_description, check_ref, filename, output, published, report,
                                 require, sha, snapshot, version_tuple)
 
-NAME = "aiwb-tools"
 MODULE = "aiwb_tools"
 SKILL = "test-design"
 PREVIOUS_SHA = "9b7f7e23157f0fac66f73b083b668d4f5976a309148ad3adba07e9090ab561d2"
@@ -164,9 +164,11 @@ def prior_cli(fixtures, number):
     return ["uvx", "--from", str(fixtures / filename(number, NAME)), NAME]
 
 
-def smoke(number, source, wheel=None):
+def smoke(number, source, wheel=None, *, verification=None):
+    require((wheel is None) == (verification is not None), "choose local wheel or PyPI verification")
     with tempfile.TemporaryDirectory() as temp:
         fixtures = Path(temp)
+        scenario = partial(exercise, number, source, fixtures, wheel, verification=verification)
         if number != LEGACY["version"]:
             baseline(fixtures, LEGACY["version"], PREVIOUS_SHA)
             # Only the release harness prepares the passive dependency. The CLI
@@ -192,10 +194,10 @@ def smoke(number, source, wheel=None):
                         and old["packages"] == previous_packages(source, prior)
                         and old["references"] == source["references"], f"{prior}: unsupported migration graph")
                 history[prior] = old
-            exercise(number, source, fixtures, wheel, fresh_context=True)
+            scenario(fresh_context=True)
             for old in history.values():
                 if "context" in old:
-                    exercise(number, source, fixtures, wheel, previous_context=old, history=history)
+                    scenario(previous_context=old, history=history)
             return
         if "context" in source:
             baseline(fixtures, "0.2.0", SKILLS_SHA)
@@ -203,11 +205,12 @@ def smoke(number, source, wheel=None):
                 previous_context = baseline(fixtures, "0.4.0", KNOWLEDGE_SHA)
             elif version_tuple(number) >= (0, 4, 0):
                 previous_context = baseline(fixtures, "0.3.0", CONTEXT_SHA)
-            exercise(number, source, fixtures, wheel, fresh_context=True)
-        exercise(number, source, fixtures, wheel, previous_context=previous_context)
+            scenario(fresh_context=True)
+        scenario(previous_context=previous_context)
 
 
-def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_context=None, history=None):
+def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_context=None, history=None,
+             verification=None):
     for persistent in (False, True):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp).resolve()
@@ -223,8 +226,16 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_c
             else:
                 env["UV_DEFAULT_INDEX"] = "https://pypi.org/simple"
 
+            uvx = ["uvx", f"{NAME}@{number}"]
+
             def run(cmd, expected=0, *, stdin=None, cwd=project, extra_path=None):
                 child = env if extra_path is None else dict(env, PATH=str(extra_path) + os.pathsep + env["PATH"])
+                if verification:
+                    if cmd[:3] == ["uv", "tool", "install"] and cmd[-1] == f"{NAME}=={number}":
+                        return verification.resolve(cmd, cwd=cwd, env=child)
+                    if cmd[:2] == uvx and not cache.exists():
+                        # Re-resolve after deliberate cache eviction. Never replay a project operation.
+                        verification.resolve([*uvx, "--version"], cwd=cwd, env=child)
                 result = subprocess.run(cmd, cwd=cwd, env=child, text=True, capture_output=True,
                                         input=stdin, timeout=120)
                 require(result.returncode == expected, f"{cmd[0]} {cmd[-1]} exit {result.returncode}: "
@@ -244,8 +255,12 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_c
             if persistent:
                 run(["uv", "tool", "install", str(local) if wheel else f"{NAME}=={number}"])
                 command = [str(base / "bin" / NAME)]
+                if verification:
+                    require(run([*command, "--version"]).strip() == f"{NAME} {number}", "wrong installed CLI")
             else:
-                command = ["uvx", "--from", str(local), NAME] if wheel else ["uvx", f"{NAME}@{number}"]
+                command = ["uvx", "--from", str(local), NAME] if wheel else uvx
+                if verification:
+                    verification.resolve([*uvx, "--version"], cwd=project, env=env)
 
             require(snapshot(project) == initial, "CLI installation modified project")
             if machine:
@@ -278,7 +293,7 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_c
             def skill(action, *args, expected=0):
                 return run([*command, "skills", action, "--only", SKILL, *args], expected)
 
-            require(f"{NAME} {number}" in run([*command, "--version"]), "version mismatch")
+            require(f"{NAME} {number}" in run([*command, "--version"]).splitlines(), "version mismatch")
             require(SKILL in run([*command, "skills", "list"]), "missing Skill")
             require(source["revision"] in skill("plan") and "missing" in skill("check", expected=1),
                     "missing installation did not fail check")
@@ -537,7 +552,7 @@ def cli_cycle(run, command, project, home, fixtures, local, number, previous):
     require(not Path(command[0]).exists() and managed() == original, "CLI uninstall modified managed data")
     for spec, expected in ((old, previous), (target, number), (old, previous), (target, number)):
         run(["uv", "tool", "install", "--force", spec])
-        require(f"{NAME} {expected}" in run([*command, "--version"]), "wrong installed CLI")
+        require(run([*command, "--version"]).strip() == f"{NAME} {expected}", "wrong installed CLI")
         require(managed() == original, "CLI switch modified managed data")
     run([*command, "env", "check", "--profile-file", home / "demo.json", "--only", "demo-block"])
     report(f"PASS installed CLI uninstall, {previous} -> {number} -> {previous} -> {number}, managed data stable")
@@ -828,15 +843,18 @@ def main():
             return report("PASS local candidate only (no tag or upload)")
     else:
         number = args.version
-        payload = published(number, args.sha256, attempts=1 if args.mode == "gate" else 8, name=NAME)
         if args.mode == "gate":
+            payload = published(number, args.sha256, name=NAME)
             return output(upload="true" if payload is None else "false")
+        verification = PyPIVerification(number, args.sha256)
         with tempfile.TemporaryDirectory() as tmp:
             wheel = Path(tmp) / filename(number, NAME)
-            wheel.write_bytes(payload)
+            wheel.write_bytes(verification.download())
             source = inspect_wheel(wheel, number)
         report(f"source={source['revision']} SHA-256 {args.sha256}")
-        smoke(number, source)
+        verification.check_index()
+        smoke(number, source, verification=verification)
+        report(f"PyPI verification complete: {verification.stats()}")
     report(f"[PyPI {number}](https://pypi.org/project/{NAME}/{number}/)")
 
 
