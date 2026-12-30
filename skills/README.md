@@ -24,17 +24,60 @@ Use `/setup-aiwb` in Claude Code or `$setup-aiwb` in Codex from the target Git r
 
 #### Install from PyPI
 
-Use Git and uv to install [setup-aiwb 0.2.1](https://pypi.org/project/setup-aiwb/0.2.1/) without an AIWB checkout. For a fresh installation, review the first command's preview before installing.
+On macOS or Linux, prepare Git, uv and Python 3.9+ to install [setup-aiwb 0.2.2](https://pypi.org/project/setup-aiwb/0.2.2/) without an AIWB checkout. If `PYTHONPATH` includes the current directory or an untrusted location, prefix the commands with `env -u PYTHONPATH`.
+
+For a fresh installation, preview the user-level changes first. If you use an older release, follow the [upgrade instructions](#upgrade-from-021-or-roll-back).
 
 ```sh
-uvx setup-aiwb@0.2.1 install --global --dry-run
-uvx setup-aiwb@0.2.1 install --global
+uvx setup-aiwb@0.2.2 install --global --dry-run
+```
+
+Review the `PREVIEW` result and the `Missing:` paths. If they match the intended changes, install and verify both packages.
+
+```sh
+uvx setup-aiwb@0.2.2 install --global
+uvx setup-aiwb@0.2.2 check --global
+```
+
+Expect `PASS setup-aiwb 0.2.2 scope=global`. A missing Matt package requires network access to GitHub. The installer verifies its pinned Git tree, keeps the upstream license alongside it and links the two packages into `~/.agents/skills` and `~/.claude/skills`. New files and the installation record live under `~/.local/share/setup-aiwb/0.2.2/`. Matching packages keep their existing owners. On a conflict, inspect the reported path with its owner.
+
+From the exact target Git root, run `uvx setup-aiwb@0.2.2 check --project "$PWD"`. Expect `PASS` and a separate `scope=global` or `scope=project` for each package. A failed check exits nonzero and leaves existing files intact. In fresh client sessions, request a read-only onboarding preview with `$setup-aiwb` in Codex and `/setup-aiwb` in Claude Code. Verify the proposed tracker and glossary locations before allowing project changes.
+
+A first install has no previous version. Follow the [cleanup instructions](../tools/environment/setup_aiwb/README.md#recover-or-clean-up) to identify links created by this installation.
+
+#### Upgrade from 0.2.1 or roll back
+
+Use the same account that installed 0.2.1. For older installations, [upgrade through 0.2.1](#upgrade-from-020-or-roll-back) first. Check the current installation and review the update preview.
+
+```sh
+uvx setup-aiwb@0.2.1 check --global
+uvx setup-aiwb@0.2.2 update --global --dry-run
+```
+
+The upgrade requires a shared `setup-aiwb` link owned by 0.2.1. It checks the recorded links, file hashes and pinned Matt package, then copies the entire managed 0.2.1 directory to `~/.local/share/setup-aiwb/0.2.2/backup/0.2.1/`. Keep both directories and any earlier directory that still provides the pinned Matt package. Both clients follow a single atomic switch of `~/.agents/skills/setup-aiwb`.
+
+Run the update and check both scopes from the root of your target Git worktree.
+
+```sh
+uvx setup-aiwb@0.2.2 update --global
+uvx setup-aiwb@0.2.2 check --global
+uvx setup-aiwb@0.2.2 check --project "$PWD"
+```
+
+To return to 0.2.1, preview the rollback first.
+
+```sh
+uvx setup-aiwb@0.2.2 rollback --global --dry-run
+```
+
+Confirm the target and backup path, then restore the link and check it with 0.2.1.
+
+```sh
+uvx setup-aiwb@0.2.2 rollback --global
 uvx setup-aiwb@0.2.1 check --global
 ```
 
-A missing Matt package requires network access to GitHub. The installer verifies its pinned Git tree, keeps the upstream license alongside it and links the two packages into `~/.agents/skills` and `~/.claude/skills`. New files and the installation record live under `~/.local/share/setup-aiwb/0.2.1/`. Matching packages keep their existing owners. On a conflict, inspect the reported path with its owner.
-
-From the exact target Git root, run `uvx setup-aiwb@0.2.1 check --project "$PWD"`. Expect `PASS` and a separate `scope=global` or `scope=project` for each package. A failed check exits nonzero and leaves existing files intact. In fresh client sessions, request a read-only onboarding preview with `$setup-aiwb` in Codex and `/setup-aiwb` in Claude Code. Verify the proposed tracker and glossary locations before allowing project changes.
+Rollback verifies both versions and compares the original with the backup before switching the link back to 0.2.1. The inactive version and backup remain available for a retry. After an interruption, check the active version and retry the intended operation if the switch is still pending. If a check reports a changed file or another owner's link, save your edits separately and resolve the conflict with its owner before retrying. Neither operation overwrites a conflict.
 
 #### Upgrade from 0.2.0 or roll back
 
@@ -48,7 +91,7 @@ uvx setup-aiwb@0.2.1 update --global
 uvx setup-aiwb@0.2.1 check --global
 ```
 
-To undo that upgrade, use 0.2.1 to restore the previous entry, then check it with 0.2.0.
+To continue to 0.2.2, [use the verified 0.2.1 installation](#upgrade-from-021-or-roll-back). To return from 0.2.1 to 0.2.0, review the preview, restore the previous entry and check it with 0.2.0.
 
 ```sh
 uvx setup-aiwb@0.2.1 rollback --global --dry-run
@@ -58,7 +101,7 @@ uvx setup-aiwb@0.2.0 check --global
 
 #### Test an upgrade and rollback with the local 0.2.2 wheel
 
-Start with a working 0.2.1 installation in a disposable home. For earlier releases, [upgrade through 0.2.1](#upgrade-from-020-or-roll-back) first. Build the candidate from the AIWB root, or set `wheel` to the absolute path of an existing local wheel. Only the build needs an AIWB checkout.
+To test a local build separately from the PyPI installation, start with a working 0.2.1 installation in a disposable home. For earlier releases, [upgrade through 0.2.1](#upgrade-from-020-or-roll-back) first. Build the candidate from the AIWB root, or set `wheel` to the absolute path of an existing local wheel. Only the build needs an AIWB checkout.
 
 ```sh
 out_dir="$(mktemp -d)" || exit 1
@@ -91,9 +134,9 @@ uvx --from "$wheel" setup-aiwb rollback --global
 uvx setup-aiwb@0.2.1 check --global
 ```
 
-The upgrade requires a shared `setup-aiwb` link owned by 0.2.1. It checks the recorded links, file hashes and pinned Matt package, then copies the entire managed 0.2.1 directory to `~/.local/share/setup-aiwb/0.2.2/backup/0.2.1/`. Keep both directories and any earlier directory that still provides the pinned Matt package. Both clients follow a single atomic switch of `~/.agents/skills/setup-aiwb`.
+The [ownership, backup and recovery checks](#upgrade-from-021-or-roll-back) also apply to local wheels.
 
-Rollback verifies both versions and compares the original with the backup before switching the link back to 0.2.1. The inactive version and backup remain available for a retry. After an interruption, check the active version and retry the intended operation if the switch is still pending. If a check reports a changed file or another owner's link, save your edits separately and resolve the conflict with its owner before retrying. Neither operation overwrites a conflict.
+For the automated no-upload rehearsal and the published wheel checks, see the [release guide](../tools/environment/setup-aiwb-release.md).
 
 #### Rebuild and test the 0.1.0 wheel
 
@@ -116,9 +159,9 @@ Select a clean, pinned AIWB checkout. From its root:
 
 ### Preview and check a fixed project package
 
-Without an AIWB checkout, run `uvx aiwb-tools@1.0.0 skills list` or install the CLI from [PyPI](https://pypi.org/project/aiwb-tools/1.0.0/) with `uv tool install aiwb-tools==1.0.0`. The [installation guide](../tools/environment/aiwb-tools.md#安装和撤销) covers `test-design`, `deliver-spec`, `self-test-report` and `writing-docs`, including pinned references and guarded removal.
+Without an AIWB checkout, run `uvx aiwb-tools@1.0.1 skills list` or install the CLI from [PyPI](https://pypi.org/project/aiwb-tools/1.0.1/) with `uv tool install aiwb-tools==1.0.1`. The [installation guide](../tools/environment/aiwb-tools.md#安装和撤销) covers `test-design`, `deliver-spec`, `self-test-report` and `writing-docs`, including pinned references and guarded removal.
 
-For a 0.x installation, use the original CLI to check or remove Skills until you migrate them. Follow the [0.1.0 upgrade](../tools/environment/aiwb-tools.md#从正式-010-升级和回滚) or [migrate the full 0.2.0–0.5.0 selection](../tools/environment/aiwb-tools.md#迁移和回滚已有-skill). Use the CLI that performed the update for rollback and the original CLI to check the restored installation. To test the 1.0.1 candidate, [migrate a disposable 1.0.0 installation](../tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill). The read-only source workflow below covers a wider set of Skills.
+For a 0.x or 1.0.0 installation, use the original CLI to check or remove Skills until you migrate them. Follow the [0.1.0 upgrade](../tools/environment/aiwb-tools.md#从正式-010-升级和回滚) or [migrate the full selection from 0.2.0–0.5.0 or 1.0.0](../tools/environment/aiwb-tools.md#迁移和回滚已有-skill). Use the CLI that performed the update for rollback and the original CLI to check the restored installation. For a local wheel, [rehearse with a disposable 1.0.0 installation](../tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill). The read-only source workflow below covers a wider set of Skills.
 
 Use the environment tool from a Git checkout of AIWB. Choose a full commit SHA from that checkout and the exact target project's Git root. The example uses the `home-mac` Profile as the source of shared file mappings for `setup-aiwb`, `deliver-spec` and its companions. The Profile name here selects mappings on any host.
 

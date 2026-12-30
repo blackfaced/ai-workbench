@@ -1,12 +1,12 @@
 # setup-aiwb 发布与复验
 
-[发布工作流](../../.github/workflows/publish-setup-aiwb.yml) 只在创建专用版本标签时允许上传。普通 push 和 PR 沿用现有检查。手动运行 **Publish setup-aiwb** 只复验已发布版本。日常安装见 [全局安装说明](../../skills/README.md#global-setup-for-new-projects)。
+[发布工作流](../../.github/workflows/publish-setup-aiwb.yml) 只在创建专用版本标签时允许上传。普通 push 和 PR 沿用现有检查。手动运行 **Publish setup-aiwb** 只复验已发布版本。日常使用 [PyPI 上的 setup-aiwb 0.2.2](https://pypi.org/project/setup-aiwb/0.2.2/)，按[全局安装说明](../../skills/README.md#global-setup-for-new-projects)安装，或[从 0.2.1 升级和回滚](../../skills/README.md#upgrade-from-021-or-roll-back)。
 
 ## 本地演练，不上传
 
 在仓库根目录使用 Python 3.11、Git 和 uv 0.8.4。需要访问 PyPI 和 GitHub 上的固定依赖。先更新本地 `origin/main`，选取已合入主线的提交。构建使用该提交的 Skill 资源和工作树中的安装器、版本及 README。准备补丁时可演练未提交的安装器改动，请记录工作树差异。正式发布前须在合入后的干净提交上重新构建并验收。
 
-本地 0.2.2 候选会分别验证全新安装，以及从 0.2.1 升级、备份和回滚。手动步骤见[本地 wheel 演练](../../skills/README.md#test-an-upgrade-and-rollback-with-the-local-022-wheel)。
+用本地 0.2.2 wheel 验证全新安装，以及从 0.2.1 升级、备份和回滚。手动步骤见[本地 wheel 演练](../../skills/README.md#test-an-upgrade-and-rollback-with-the-local-022-wheel)。
 
 ```sh
 script=tools/environment/release_setup_aiwb.py
@@ -30,14 +30,23 @@ python3.11 -B "$script" gate --version "$version" --sha256 "$digest"
 
 ## 只复验正式版本
 
-在 Actions 中从主线手动运行，填入版本号和已验收 wheel 的 SHA-256。也可在本地执行以下已发布样例。
+在 Actions 中从主线手动运行，填入版本号和已验收 wheel 的 SHA-256。也可在仓库根目录执行以下 `verify` 命令，无需本地构建或上传。
+
+[0.2.2 发布工作流](https://github.com/blackfaced/ai-workbench/actions/runs/52568710129) 从 [`setup-aiwb-v0.2.2`](https://github.com/blackfaced/ai-workbench/tree/setup-aiwb-v0.2.2) 对应的提交 [`d734262`](https://github.com/blackfaced/ai-workbench/commit/d734262cdc6f29cbfd3d2f8bd830160d9483079c) 构建并上传了 [`setup_aiwb-0.2.2-py3-none-any.whl`](https://pypi.org/project/setup-aiwb/0.2.2/#files)。[发布后复验](https://github.com/blackfaced/ai-workbench/actions/runs/52568710129/job/162657002497) 已通过。
+
+```sh
+python3.11 -B tools/environment/release_setup_aiwb.py verify --version 0.2.2 \
+  --sha256 a87c215494a0188a6d07a7cedf922a3a1f886152cd79b4435a532caa01067fa2
+```
+
+脚本限次等待 PyPI 可见并核对下载文件。它从目标 wheel 读取 `PREVIOUS`，在两个独立的临时 HOME、空 uv 缓存和空 Git 项目中分别测试首次安装与升级回滚。预期输出 `PASS fresh installation` 和 `PASS upgrade, backup and rollback`。复验 0.2.2 时，从 0.2.1 升级，检查两个全局入口、备份及受管文件，回滚后用 0.2.1 检查。目标项目应保持不变。
+
+如需核对回滚所用的 [0.2.1 正式包](https://pypi.org/project/setup-aiwb/0.2.1/#files)，使用该版本的摘要。此时复验的路径为 `0.2.0 → 0.2.1 → 0.2.0`。
 
 ```sh
 python3.11 -B tools/environment/release_setup_aiwb.py verify --version 0.2.1 \
   --sha256 9b232677e80dafd558cba977e0f8f7c07949119ad4e07326d424484b66ce12db
 ```
-
-脚本限次等待 PyPI 可见并核对下载文件。它从目标 wheel 读取 `PREVIOUS`，在两个独立的临时 HOME、空 uv 缓存和空 Git 项目中分别测试首次安装与升级回滚。预期输出 `PASS fresh installation` 和 `PASS upgrade, backup and rollback`。例如复验 0.2.1 时，从 0.2.0 升级，检查两个全局入口、备份及受管文件，回滚后用 0.2.0 检查。目标项目应保持不变。
 
 ## 首次启用自动发布
 
