@@ -32,7 +32,7 @@ For client loading and worktree verification, use the [Kimi and MiniMax validati
 
 维护者可按正式 wheel 的摘要复验 [aiwb-tools 1.0.1](aiwb-tools.md#复验-pypi-101) 和 [setup-aiwb 0.2.2](setup-aiwb-release.md#只复验正式版本)。
 
-在临时 HOME 中可单独演练本地构建的 [aiwb-tools 1.0.1](aiwb-tools.md#维护者本地演练) 和 [setup-aiwb 0.2.2](setup-aiwb-release.md#本地演练不上传)。使用本地 wheel 分别验证[从 1.0.0 迁移 Skill](aiwb-tools.md#用候选包迁移和回滚-skill)和[从 0.2.1 升级全局入口](../../skills/README.md#test-an-upgrade-and-rollback-with-the-local-022-wheel)。
+在临时 HOME 中可单独演练本地构建的 [aiwb-tools 1.0.2 候选包](aiwb-tools.md#维护者本地演练) 和 [setup-aiwb 0.2.2](setup-aiwb-release.md#本地演练不上传)。使用本地 wheel 分别验证[从 1.0.1 迁移 Skill](aiwb-tools.md#用候选包迁移和回滚-skill)和[从 0.2.1 升级全局入口](../../skills/README.md#test-an-upgrade-and-rollback-with-the-local-022-wheel)。
 
 ## 按需读取项目知识
 

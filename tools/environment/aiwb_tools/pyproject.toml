@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "aiwb-tools"
-version = "1.0.1"
+version = "1.0.2"
 description = "Manage AI Workbench project Skills, context, knowledge and selected machine configuration"
 readme = "README.md"
 requires-python = ">=3.9"

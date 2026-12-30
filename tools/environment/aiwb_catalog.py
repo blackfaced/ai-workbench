@@ -2,8 +2,10 @@
 import hashlib
 import json
 import re
+from typing import NamedTuple
 
 ENVIRONMENT_FILES = ("env.py", "external_profile.py")
+SHARED_SKILLS = "c3166bdb782207658675703abc67362a95446457c96e1915cabfa2b50f6b59df"
 
 
 # The first release had one receipt, without a selection or a catalog.
@@ -17,23 +19,6 @@ LEGACY = {
     },
 }
 
-# (source revision, SHA-256 of canonical source.json) from the official wheels.
-# These releases share the exact same Skill bytes, dependency pins and mappings.
-# The release harness checks this against each wheel, including the candidate.
-SKILL_RELEASES = {
-    "0.2.0": ("4395572d5dc6726ee0a3eaf32b202902a1a41090",
-              "f4c1b0092a76f321f6f4f47ce8cfc61143d5e3ded44f93928116ea9ffa609403"),
-    "0.3.0": ("3003eb073c6ecb6e2d8c350864f90a7c8f66b649",
-              "cc07d8388fd221959f26f832627cd221f9cb8f90a4bf5d453b1195641643d4d3"),
-    "0.4.0": ("046f8ae15fdc2efa7f3e4537866355d85adaefba",
-              "d22f62f301ae2af5cce024f6a4efee6324d19185a572dd22b26f4679e37bdf62"),
-    "0.5.0": ("624ff0c1e9b81299c2518133701e3f92525f3808",
-              "2184e2676863fe21546b632209cba66d8f57dcfeacf90c38f7db0982dbbe110f"),
-    "1.0.0": ("afcd3dfb3ffa802a15f3b267f8e4024dabffabbd",
-              "2cd298ac2d791c4d41ec238c746613145039a53daaf74e2c0a8463f18bcc6a89"),
-}
-SHARED_SKILLS = "c3166bdb782207658675703abc67362a95446457c96e1915cabfa2b50f6b59df"
-
 
 def require(ok, message):
     if not ok:
@@ -44,15 +29,71 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+class Release(NamedTuple):
+    version: str
+    revision: str
+    manifest_sha: str
+    wheel_sha: str
+
+
+def version_key(number):
+    require(re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", number),
+            "expected a stable X.Y.Z version")
+    return tuple(map(int, number.split(".")))
+
+
+def index_releases(entries):
+    """Reject duplicate or out-of-order pins before building the lookup."""
+    releases = {}
+    previous = ()
+    for pin in entries:
+        key = version_key(pin.version)
+        require(key > previous and re.fullmatch("[0-9a-f]{40}", pin.revision)
+                and all(re.fullmatch("[0-9a-f]{64}", value) for value in (pin.manifest_sha, pin.wheel_sha)),
+                f"invalid or out-of-order release: {pin.version}")
+        releases[pin.version] = pin
+        previous = key
+    return releases
+
+
+# Official wheels in ascending release order. Only 0.1.0 needs file restoration.
+# The release harness checks the canonical source.json and each wheel separately.
+RELEASES = index_releases((
+    Release(LEGACY["version"], LEGACY["revision"],
+            "0105dccd99275b7dd4e77c7fc388d61ae918e6be78dcf18dff90beb888604ed0",
+            "9b7f7e23157f0fac66f73b083b668d4f5976a309148ad3adba07e9090ab561d2"),
+    Release("0.2.0", "4395572d5dc6726ee0a3eaf32b202902a1a41090",
+            "f4c1b0092a76f321f6f4f47ce8cfc61143d5e3ded44f93928116ea9ffa609403",
+            "ce2c30090dd68d9d843e8e75e1f5d31374f3c38953e4019215858223847d6a87"),
+    Release("0.3.0", "3003eb073c6ecb6e2d8c350864f90a7c8f66b649",
+            "cc07d8388fd221959f26f832627cd221f9cb8f90a4bf5d453b1195641643d4d3",
+            "680dd543fe7499d42c567af929db29d50280fb94c12621ce745a5be10f9165a9"),
+    Release("0.4.0", "046f8ae15fdc2efa7f3e4537866355d85adaefba",
+            "d22f62f301ae2af5cce024f6a4efee6324d19185a572dd22b26f4679e37bdf62",
+            "7ff2fe0b4de874320bf1747e0fd41a782a78647a2d33e9196119ced59959e924"),
+    Release("0.5.0", "624ff0c1e9b81299c2518133701e3f92525f3808",
+            "2184e2676863fe21546b632209cba66d8f57dcfeacf90c38f7db0982dbbe110f",
+            "2956bf37de6ed689d078226fa2948cb16e700938a47fbb41bc395c7c106161f6"),
+    Release("1.0.0", "afcd3dfb3ffa802a15f3b267f8e4024dabffabbd",
+            "2cd298ac2d791c4d41ec238c746613145039a53daaf74e2c0a8463f18bcc6a89",
+            "85ca69a6720a87e66f577305c9b5097801f7571b2d1a0a5a3f98716b567123df"),
+    Release("1.0.1", "d734262cdc6f29cbfd3d2f8bd830160d9483079c",
+            "c4a9a6f71cdf4e82b34b319df8b89b7cd1b963abd1f4f85fd7b0b8770216fd98",
+            "01e1c18c26bf9cd9ac49a5a7af2ca7c57c97b4dc72748289a691728f1627908c"),
+))
+
+
 def previous_packages(catalog, version):
     """Reconstruct only proven, byte-identical packages, never trust a receipt as a manifest."""
-    require(version in SKILL_RELEASES, "unsupported Skill release; check with the original CLI")
+    require(version in RELEASES and version != LEGACY["version"]
+            and version_key(version) < version_key(catalog["version"]),
+            "unsupported Skill release; check with the original CLI")
     packages = {name: {k: v for k, v in pkg.items() if k not in ("version", "revision")}
                 for name, pkg in catalog["packages"].items()}
     shared = dict(packages=packages, references=catalog["references"])
     require(digest((json.dumps(shared, sort_keys=True) + "\n").encode()) == SHARED_SKILLS,
             "Skill files or dependencies differ; cannot migrate receipts in place")
-    return {name: dict(pkg, version=version, revision=SKILL_RELEASES[version][0])
+    return {name: dict(pkg, version=version, revision=RELEASES[version].revision)
             for name, pkg in packages.items()}
 
 

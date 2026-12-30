@@ -16,12 +16,13 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import aiwb_catalog as catalog
 import aiwb_pypi as pypi
 import release_aiwb_tools as release
 from release_setup_aiwb import published, sha, snapshot
 from test_project_knowledge import AUTH, DECL, ENTRY, IDENTITY, SOURCE
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 NAME = "aiwb-tools"
 SKILL = "test-design"
 WORKFLOW = release.ROOT / ".github/workflows/publish-aiwb-tools.yml"
@@ -811,14 +812,14 @@ class Projects(unittest.TestCase):
         self.assertFalse(self.package.exists())
 
     def previous_catalog(self, number):
-        # Reconstruct the official source.json. Only 1.0.0 includes both
-        # current payloads, while 0.2.0 has just the Skill catalog.
-        revision, checksum = self.cli.SKILL_RELEASES[number]
-        old = dict(version=number, revision=revision, references=self.catalog["references"],
+        # Only reconstruct releases with identical payloads. The release
+        # harness additionally checks the real wheels, including older 0.x.
+        pin = release.RELEASES[number]
+        old = dict(version=number, revision=pin.revision, references=self.catalog["references"],
                    packages=self.cli.previous_packages(self.catalog, number))
-        if number == "1.0.0":
+        if release.version_tuple(number) >= (0, 5, 0):
             old.update(context=self.catalog["context"], environment=self.catalog["environment"])
-        self.assertEqual(sha(self.cli.encoded(old)), checksum)
+        self.assertEqual(sha(self.cli.encoded(old)), pin.manifest_sha)
         return old
 
     def previous_selection(self, *roots, number="0.2.0"):
@@ -870,6 +871,88 @@ class Projects(unittest.TestCase):
         self.invoke("rollback", *extra)
         with redirect_stdout(io.StringIO()):
             self.assertEqual(self.cli.Project(self.root, old).run("check", {SKILL, "deliver-spec"}, False), "verified")
+
+    def test_latest_patch_keeps_all_earlier_backups(self):
+        roots = {SKILL}
+        original = self.previous_selection(SKILL, number="0.5.0")
+        path = self.receipt.parent / "selection.json"
+        steps = []
+        with redirect_stdout(io.StringIO()):
+            for version in ("1.0.0", "1.0.1"):
+                target = self.previous_catalog(version)
+                steps.append((target, path.read_bytes(), self.receipt.read_bytes()))
+                self.cli.Project(self.root, target).run("update", roots, False)
+        saved = snapshot(self.root)
+        first = json.loads(steps[1][1])["migration"]
+        backup = path.parent / "backups" / (first + ".json")
+        data = backup.read_bytes()
+        backup.unlink()
+        self.blocked("plan", "update")
+        backup.write_bytes(data)
+        self.assertIn("1.0.1", self.invoke("plan"))
+        steps.append((self.catalog, path.read_bytes(), self.receipt.read_bytes()))
+        self.invoke("update")
+        self.invoke("check")
+        backup.write_bytes(b"damaged")
+        self.blocked("update", "rollback")
+        backup.write_bytes(data)
+        with redirect_stdout(io.StringIO()):
+            for target, selection, receipt in reversed(steps):
+                self.cli.Project(self.root, target).run("check", roots, False)
+                self.cli.Project(self.root, target).run("rollback", roots, False)
+                self.assertEqual((path.read_bytes(), self.receipt.read_bytes()), (selection, receipt))
+                self.assertEqual(snapshot(self.root), saved)
+            self.cli.Project(self.root, original).run("check", roots, False)
+            self.cli.Project(self.root, original).run("remove", roots, False)
+        self.assertFalse(self.package.exists())
+
+    def test_nested_migration_requires_original_legacy_files(self):
+        self.legacy()
+        with redirect_stdout(io.StringIO()):
+            for version in ("0.5.0", "1.0.1"):
+                self.cli.Project(self.root, self.previous_catalog(version)).run("update", {SKILL}, False)
+                if version == "0.5.0":
+                    backup, = (self.receipt.parent / "backups").glob("*.json")
+        data = backup.read_bytes()
+        backup.write_bytes(b"damaged")
+        self.blocked("plan", "update")
+        backup.write_bytes(data)
+        self.invoke("update")
+        backup.unlink()
+        self.blocked("rollback")
+        backup.write_bytes(data)
+        self.invoke("rollback")
+
+    def test_reject_inconsistent_but_rehashed_previous_backup(self):
+        self.previous_selection(SKILL, number="1.0.0")
+        target = self.previous_catalog("1.0.1")
+        with redirect_stdout(io.StringIO()):
+            self.cli.Project(self.root, target).run("update", {SKILL}, False)
+        path = self.receipt.parent / "selection.json"
+        current = json.loads(path.read_bytes())
+        folder = path.parent / "backups"
+        saved = (folder / (current["migration"] + ".json")).read_bytes()
+        for change in ("same-version", "project", "roots", "pending", "receipts", "files"):
+            with self.subTest(change=change):
+                payload = json.loads(saved)
+                old = payload["selection"]
+                if change == "same-version":
+                    old["release"] = current["release"]
+                elif change == "project":
+                    old["release"]["project"] = "/elsewhere"
+                elif change == "roots":
+                    old["roots"] = []
+                elif change == "pending":
+                    old["pending"] = dict(action="update", only=[SKILL])
+                elif change == "receipts":
+                    payload["receipts"][SKILL]["identity"] = [0, 0]
+                else:
+                    payload["files"][SKILL]["SKILL.md"] = "invalid"
+                encoded = self.cli.encoded(payload)
+                key = sha(encoded)
+                (folder / (key + ".json")).write_bytes(encoded)
+                path.write_bytes(self.cli.encoded(dict(current, migration=key)))
+                self.blocked("plan", "update")
 
     def test_complete_migration_keeps_original_files_and_ownership(self):
         old = self.previous_selection("deliver-spec", SKILL)
@@ -949,7 +1032,13 @@ class Projects(unittest.TestCase):
         self.assertEqual(before, snapshot(self.base))
 
     def test_migration_retry_partial_receipts_and_final_selection(self):
-        self.previous_selection("deliver-spec", SKILL)
+        self.check_migration_retry("0.2.0")
+
+    def test_patch_retry_partial_receipts_and_final_selection(self):
+        self.check_migration_retry("1.0.1")
+
+    def check_migration_retry(self, number):
+        old = self.previous_selection("deliver-spec", SKILL, number=number)
         extra = ("--only", "deliver-spec")
         writer = self.cli.io.atomic_write
         def interrupt(path, content, *args, **kwargs):
@@ -967,6 +1056,10 @@ class Projects(unittest.TestCase):
                     self.invoke(verb, *extra, rc=1)
                 self.blocked("check", "remove", verb)
                 before = snapshot(self.base)
+                wrong = "update" if verb == "rollback" else "rollback"
+                self.invoke(wrong, *extra, rc=1)
+                with self.assertRaises(ValueError), redirect_stdout(io.StringIO()):
+                    self.cli.Project(self.root, old).run(verb, {SKILL, "deliver-spec"}, False)
                 self.invoke(verb, *extra, "--dry-run")
                 self.assertEqual(before, snapshot(self.base))
             self.invoke(verb, *extra)
@@ -1426,6 +1519,29 @@ class Verification(unittest.TestCase):
 
 
 class Release(unittest.TestCase):
+    def test_release_history_is_strictly_older_and_complete(self):
+        pins = list(release.RELEASES.values())
+        self.assertEqual([p.version for p in pins],
+                         ["0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0", "1.0.0", "1.0.1"])
+        for index, target in enumerate([p.version for p in pins] + [VERSION]):
+            self.assertEqual(list(release.history_before(target)), pins[:index])
+        for invalid in (pins + pins[-1:], list(reversed(pins))):
+            with self.assertRaises(ValueError):
+                catalog.index_releases(invalid)
+        with patch.dict(release.RELEASES):
+            del release.RELEASES["1.0.1"]
+            with self.assertRaisesRegex(ValueError, "1.0.1"):
+                release.history_before(VERSION)
+
+    def test_release_pins_verify_all_three_inputs(self):
+        source = dict(version="1.0.1", revision="a" * 40)
+        pin = catalog.Release(source["version"], source["revision"],
+                              sha((json.dumps(source, sort_keys=True) + "\n").encode()), sha(b"wheel"))
+        release.verify_pin(pin, source, sha(b"wheel"))
+        for field, size in (("revision", 40), ("manifest_sha", 64), ("wheel_sha", 64)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                release.verify_pin(pin._replace(**{field: "0" * size}), source, sha(b"wheel"))
+
     def test_manual_verification_never_builds_or_publishes(self):
         workflow = WORKFLOW.read_text()
         build, rest = workflow.split("\n  candidate:\n")[1].split("\n  publish:\n")

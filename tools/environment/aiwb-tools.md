@@ -291,17 +291,17 @@ aiwb-tools context check --version "$previous"
 
 ## 维护者本地演练
 
-本地构建 1.0.1 wheel 时，从 AIWB 根目录运行，使用 Python 3.11、uv 0.8.4 及已获取的 `origin/main`。`HEAD` 必须已在主线中。本地候选使用工作树的 CLI，按 `HEAD` 固定 Skill 和许可。无标签演练允许清单内的上下文和环境模块使用本地版本，两组资源分别报告 `source_dirty`。正式构建从发布提交读取这些文件。
+本地演练 1.0.2 候选 wheel 时，从 AIWB 根目录运行，使用 Python 3.11、uv 0.8.4 及已获取的 `origin/main`。`HEAD` 必须已在主线中。本地候选使用工作树的 CLI，按 `HEAD` 固定 Skill 和许可。无标签演练允许清单内的上下文和环境模块使用本地版本，两组资源分别报告 `source_dirty`。正式构建从发布提交读取这些文件。
 
 要复现正式包的摘要，请在对应标签的干净工作树中构建。1.0.1 使用 [`aiwb-tools-v1.0.1`](https://github.com/blackfaced/ai-workbench/tree/aiwb-tools-v1.0.1)，回滚所用的 1.0.0 使用 [`aiwb-tools-v1.0.0`](https://github.com/blackfaced/ai-workbench/tree/aiwb-tools-v1.0.0)。即使后续提交只改了文档，wheel 记录的来源提交也会改变，`gate` 会报告同版本摘要冲突。
 
-记录工作树状态、资源提交和 wheel 的 SHA-256。构建完成后，确认下方 `--version` 输出 `aiwb-tools 1.0.1`。可在临时 Git 项目中用 `uvx --from "$wheel" aiwb-tools skills plan --only test-design` 预览，或在隔离环境中用 `uv tool install "$wheel"` 持久安装。保留同一个 wheel 供重试和回滚。
+记录工作树状态、资源提交和 wheel 的 SHA-256。构建完成后，确认下方 `--version` 输出 `aiwb-tools 1.0.2`。可在临时 Git 项目中用 `uvx --from "$wheel" aiwb-tools skills plan --only test-design` 预览，或在隔离环境中用 `uv tool install "$wheel"` 持久安装。保留同一个 wheel 供重试和回滚。
 
 ```sh
 out="$(mktemp -d)"
 python3.11 -B tools/environment/release_aiwb_tools.py candidate --revision "$(git rev-parse HEAD)" --out-dir "$out"
 python3 tools/environment/tests/regression.py
-wheel="$out/aiwb_tools-1.0.1-py3-none-any.whl"
+wheel="$out/aiwb_tools-1.0.2-py3-none-any.whl"
 uvx --from "$wheel" aiwb-tools --version
 uvx --from "$wheel" aiwb-tools skills list
 uvx --from "$wheel" aiwb-tools knowledge --help
@@ -309,20 +309,26 @@ uvx --from "$wheel" aiwb-tools env --help
 digest="$(shasum -a 256 "$wheel" | cut -d ' ' -f 1)"
 ```
 
-`candidate` 先校验候选来源、许可、`RECORD` 和文件清单，从 PyPI 获取 0.1.0 至 0.5.0 和 1.0.0 共六个正式 wheel 并核对固定摘要，核验上游只读依赖。随后在独立临时 HOME、空缓存中用本地 wheel 离线验证 `uvx` 和 `uv tool install`。CLI 自身迁移时无需下载旧包。
+`candidate` 先校验候选来源、许可、`RECORD` 和文件清单，从 PyPI 获取 0.1.0 至 0.5.0、1.0.0 和 1.0.1 共七个正式 wheel 并核对来源提交、清单摘要和 wheel 摘要，核验上游只读依赖。随后在独立临时 HOME、空缓存中用本地 wheel 离线验证 `uvx` 和 `uv tool install`。CLI 自身迁移时无需下载旧包。
 
-- 对照 0.5.0 和 1.0.0 的帮助、缺参、未配置、同名冲突和部分成功。用合成 Profile 验证选择性维护、工具缺失、清缓存和两次倒序恢复。卸载持久 CLI，再分别从 0.5.0 和 1.0.0 执行升级、回退、再升级，例如 `1.0.0 → 1.0.1 → 1.0.0 → 1.0.1`，核对四类受管数据不变。
-- 复用 0.4.0、0.5.0 和 1.0.0 的个人、团队绑定，验证读取、修订变化、证据不足、只读拒写、私人草稿去重、反例、停用与恢复。
-- 六个旧版分别往返迁移单个 Skill，0.2.0 至 0.5.0 和 1.0.0 另验组合、漏选、重复更新和旧版检查撤销。重放 `0.1.0 → 0.5.0 → 1.0.1` 和 `0.5.0 → 1.0.0 → 1.0.1` 后逐级回滚。
-- 清除临时 wheel、CLI 和 uv 缓存后离线检查固定入口。分别从 0.3.0、0.4.0、0.5.0、1.0.0 切换到候选，回滚到原版后再激活候选，独立恢复升级前的项目快照。
+- 对照 0.5.0、1.0.0 和 1.0.1 的帮助、缺参、未配置、同名冲突和部分成功。用合成 Profile 验证选择性维护、工具缺失、清缓存和两次倒序恢复。卸载持久 CLI，再分别从 0.5.0、1.0.0 和 1.0.1 执行升级、回退、再升级，例如 `1.0.1 → 1.0.2 → 1.0.1 → 1.0.2`，核对四类受管数据不变。
+- 复用 0.4.0、0.5.0、1.0.0 和 1.0.1 的个人、团队绑定，验证读取、修订变化、证据不足、只读拒写、私人草稿去重、反例、停用与恢复。
+- 七个旧版分别往返迁移单个 Skill。除 0.1.0 外，另验组合、漏选、重复更新和旧版检查撤销。重放 `0.1.0 → 0.5.0 → 1.0.2` 和 `0.5.0 → 1.0.0 → 1.0.1 → 1.0.2`，逐级回滚，每退一步就用该版检查。
+- 清除临时 wheel、CLI 和 uv 缓存后离线检查固定入口。分别从 0.3.0、0.4.0、0.5.0、1.0.0、1.0.1 切换到候选，回滚到原版后再激活候选，独立恢复升级前的项目快照。
 
 另用 `python3 -B tools/environment/tests/test_aiwb_tools.py -v` 运行冲突、写入中断、重试和发布隔离测试。需要比对 PyPI 时，用本次构建的摘要只读查询正式索引。
 
 ```sh
-python3.11 -B tools/environment/release_aiwb_tools.py gate --version 1.0.1 --sha256 "$digest"
+python3.11 -B tools/environment/release_aiwb_tools.py gate --version 1.0.2 --sha256 "$digest"
 ```
 
 与已发布的同版摘要一致时返回 `upload=false`，冲突则失败。`upload=true` 仅表示所查版本不存在。这些命令不创建标签或上传文件。
+
+### 为下一版登记迁移起点
+
+1. 以正式 PyPI 文件和已验证的发布记录为准。核对版本、发布标签指向的完整提交、wheel SHA-256，以及包内 `aiwb_tools/source.json` 的 `revision`。对解析后的清单使用 `(json.dumps(source, sort_keys=True) + "\n").encode()` 计算 SHA-256。
+2. 按版本升序把上一正式版加入 [`RELEASES`](aiwb_catalog.py)，更新 [包版本](aiwb_tools/pyproject.toml)、[包说明](aiwb_tools/README.md)和[专项测试](tests/test_aiwb_tools.py)中的目标版本及预期起点。不要把尚未发布的候选摘要写入清单。运行时和演练共用这份清单，复验旧版时只选更早版本。
+3. 按上面的命令演练。缺少上一补丁版、版本重复、来源或摘要不符时，先查明差异。若 Skill 文件、映射或依赖已改变，停止仅切换登记的迁移，保留原版和备份。仓库的正式安装示例在发布复验通过后再切换。
 
 ### 用本地 wheel 验证离线启动
 
@@ -354,12 +360,12 @@ e=(uvx --from "$wheel" aiwb-tools env)
 ```sh
 # 临时运行
 uvx --from "$wheel" aiwb-tools context install --python "$(command -v python3.11)"
-uvx --from "$wheel" aiwb-tools context check --version 1.0.1
+uvx --from "$wheel" aiwb-tools context check --version 1.0.2
 
 # 或持久安装 CLI
 uv tool install "$wheel"
 aiwb-tools context install --python "$(command -v python3.11)"
-aiwb-tools context check --version 1.0.1
+aiwb-tools context check --version 1.0.2
 ```
 
 在上面的测试终端中，移走本次专用的 uv 缓存、wheel 副本和 CLI。保留独立 Python、固定入口和 `~/.local/share/setup-aiwb-tools/releases/`。需要验证工具回滚时，请在另一个保留 CLI 的隔离环境中进行。
@@ -374,15 +380,15 @@ done
 
 ### 用候选包迁移和回滚 Skill
 
-在[隔离的 Bash 终端](#用本地-wheel-验证离线启动)中保留 `wheel`。将 `wheel100` 设为已下载的[正式 1.0.0 wheel](https://pypi.org/project/aiwb-tools/1.0.0/#files) 绝对路径。以下示例新建临时项目，最后用原版撤销安装。
+在[隔离的 Bash 终端](#用本地-wheel-验证离线启动)中保留 `wheel`。将 `wheel101` 设为已下载的[正式 1.0.1 wheel](https://pypi.org/project/aiwb-tools/1.0.1/#files) 绝对路径。以下示例新建临时项目，最后用原版撤销安装。
 
 ```bash
 (
   set -eu
-  test "$(shasum -a 256 "$wheel100" | cut -d ' ' -f 1)" = 85ca69a6720a87e66f577305c9b5097801f7571b2d1a0a5a3f98716b567123df
+  test "$(shasum -a 256 "$wheel101" | cut -d ' ' -f 1)" = 01e1c18c26bf9cd9ac49a5a7af2ca7c57c97b4dc72748289a691728f1627908c
   cd "$(mktemp -d "$trial/project.XXXXXXXX")"
   git init -q
-  old=(uvx --from "$wheel100" aiwb-tools)
+  old=(uvx --from "$wheel101" aiwb-tools)
   new=(uvx --from "$wheel" aiwb-tools)
   pick=(--only test-design)
   "${old[@]}" skills apply "${pick[@]}"
@@ -399,6 +405,33 @@ done
 ```
 
 演练其他版本时，在独立 HOME 和临时工作树中用对应的正式 wheel 建立旧版安装。升级、回滚和旧版检查须沿用这组目录。组合迁移按[原有显式选择](#迁移和回滚已有-skill)设置 `pick`，先在临时项目中准备好[只读依赖](#准备只读依赖)。本地候选和同版本的 PyPI wheel 可能有不同的来源提交和清单摘要，请保留原候选直至回滚完成。
+
+#### 1.0.2 候选迁移表
+
+| 原工作树中的安装 | 用 1.0.2 候选执行 | 回退一步 |
+| --- | --- | --- |
+| 0.1.0 单个 `test-design` | 备份文件和登记，再更新资源 | 以升级时的整组选择回滚，用 0.1.0 检查文件 |
+| 0.2.0 至 0.5.0、1.0.0 或 1.0.1 | 明确指定全部 `roots`，核验文件和依赖，备份并切换登记 | 用候选回滚，再用原版检查和管理 |
+| 曾逐级迁移到 1.0.1 | 逐层核对工作树、版本顺序、选择、登记和备份。任一层无法核实时先修复来源或找回原备份 | 先退回 1.0.1，再逐级使用当时执行升级的 CLI |
+
+例如从 0.5.0 依次升级到 1.0.0、1.0.1 和 1.0.2 后，保留所有备份和原来的选择。在同一隔离终端中将 `wheel050`、`wheel100`、`wheel101` 分别设为已核验的正式 wheel 绝对路径，`wheel` 指向候选。以下示例在这条升级链的工作树中执行，每一步先检查预览的版本和备份路径，再执行后两行。直接从 1.0.1 安装的项目只执行第一组。
+
+```bash
+pick=(--only test-design)
+uvx --from "$wheel" aiwb-tools skills rollback "${pick[@]}" --dry-run
+uvx --from "$wheel" aiwb-tools skills rollback "${pick[@]}"
+uvx --from "$wheel101" aiwb-tools skills check "${pick[@]}"
+
+uvx --from "$wheel101" aiwb-tools skills rollback "${pick[@]}" --dry-run
+uvx --from "$wheel101" aiwb-tools skills rollback "${pick[@]}"
+uvx --from "$wheel100" aiwb-tools skills check "${pick[@]}"
+
+uvx --from "$wheel100" aiwb-tools skills rollback "${pick[@]}" --dry-run
+uvx --from "$wheel100" aiwb-tools skills rollback "${pick[@]}"
+uvx --from "$wheel050" aiwb-tools skills check "${pick[@]}"
+```
+
+一旦检查失败就停止。中断后用当步相同的 wheel、操作和完整选择重试。切换持久 CLI、回退固定入口和恢复机器配置分别按对应章节执行。
 
 ## 用外部 Profile 维护既有机器
 
