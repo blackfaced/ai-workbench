@@ -24,17 +24,17 @@ If `PYTHONPATH` includes the current directory or another untrusted location, a 
 
 ### Try a Skill in five minutes
 
-Run [aiwb-tools 1.0.2](https://pypi.org/project/aiwb-tools/1.0.2/) directly with `uvx`. Preview `test-design`, a self-contained Skill that helps you turn a proposed change into test cases.
+Run [aiwb-tools 1.1.0](https://pypi.org/project/aiwb-tools/1.1.0/) directly with `uvx`. Preview `test-design`, a self-contained Skill that helps you turn a proposed change into test cases.
 
 ```sh
-uvx aiwb-tools@1.0.2 skills plan --only test-design
+uvx aiwb-tools@1.1.0 skills plan --only test-design
 ```
 
 Expect `state=missing` on a fresh project and `PREVIEW`. Check the paths before you install. If you see `BLOCKED`, resolve the reported conflict with the owner of the existing files.
 
 ```sh
-uvx aiwb-tools@1.0.2 skills apply --only test-design
-uvx aiwb-tools@1.0.2 skills check --only test-design
+uvx aiwb-tools@1.1.0 skills apply --only test-design
+uvx aiwb-tools@1.1.0 skills check --only test-design
 ```
 
 Look for `PASS test-design scope=project verified`. Codex reads `.agents/skills/test-design/` and Claude Code uses a link at `.claude/skills/test-design`. Keep both entries out of Git.
@@ -47,13 +47,13 @@ Look for `PASS test-design scope=project verified`. Codex reads `.agents/skills/
 **To undo the example**, preview removal first.
 
 ```sh
-uvx aiwb-tools@1.0.2 skills remove --only test-design --dry-run
+uvx aiwb-tools@1.1.0 skills remove --only test-design --dry-run
 ```
 
 If the preview lists only the intended changes, run the following command. Expect `PASS test-design scope=project removed`. Reopen the client to confirm the project entry is gone.
 
 ```sh
-uvx aiwb-tools@1.0.2 skills remove --only test-design
+uvx aiwb-tools@1.1.0 skills remove --only test-design
 ```
 
 ### Set up project onboarding
@@ -87,29 +87,31 @@ A first install has no previous version to roll back to. For manual cleanup, [ch
 
 ### Keep aiwb-tools on your PATH
 
-For frequent use, install the CLI once. The `export` makes it available in **this shell**. If you already installed an older version of aiwb-tools with uv, replace the first command with `uv tool install --force aiwb-tools==1.0.2`.
+For frequent use, install the CLI once. The `export` makes it available in **this shell**. If you already installed an older version of aiwb-tools with uv, replace the first command with `uv tool install --force aiwb-tools==1.1.0`.
 
 ```sh
-uv tool install aiwb-tools==1.0.2
+uv tool install aiwb-tools==1.1.0
 export PATH="$(uv tool dir --bin):$PATH"
 aiwb-tools --version
 aiwb-tools skills list
 ```
 
-Expect `aiwb-tools 1.0.2`. You can now replace `uvx aiwb-tools@1.0.2` with `aiwb-tools` in the example. If a new terminal reports `command not found`, run `uv tool update-shell` to update your shell configuration and reopen the terminal.
+Expect `aiwb-tools 1.1.0`. You can now replace `uvx aiwb-tools@1.1.0` with `aiwb-tools` in the example. If a new terminal reports `command not found`, run `uv tool update-shell` to update your shell configuration and reopen the terminal.
 
-Changing the CLI or running `uv tool uninstall aiwb-tools` leaves installed Skills, project settings and backups in place. For Skills managed by 1.0.0 or 1.0.1, [preview and migrate the full selection](tools/environment/aiwb-tools.md#迁移和回滚已有-skill) in the original worktree. If you upgraded several times, [roll back one step at a time](tools/environment/aiwb-tools.md#连续升级和逐级回滚), checking each restored version with its own CLI.
+Your Skills, project settings and backups stay in place when you change CLI versions or run `uv tool uninstall aiwb-tools`. For Skills installed with 1.0.0–1.0.2, [preview and migrate the full selection](tools/environment/aiwb-tools.md#迁移和回滚已有-skill) in the original worktree. Migrating Skills between the 1.0.2 and 1.1.0 PyPI releases only updates their installation records.
+
+If an update or rollback preview prints a `plan_id`, [review the changes and pass that ID to `--accept-plan`](tools/environment/aiwb-tools.md#有文件映射或依赖变化时). Rollback needs its own preview. After several upgrades, [roll back one step at a time](tools/environment/aiwb-tools.md#连续升级和逐级回滚) and check each restored version with its own CLI.
 
 ### More ways to use AI Workbench
 
 - To [combine Skills](tools/environment/aiwb-tools.md#安装和撤销), [prepare the pinned read-only dependency](tools/environment/aiwb-tools.md#准备只读依赖) before selecting `deliver-spec`, `self-test-report` or `writing-docs`.
 - To [maintain an existing machine](tools/environment/aiwb-tools.md#用外部-profile-维护既有机器), preview changes with `aiwb-tools env plan`. Use `--profile-file` for the absolute path to a trusted local JSON file and `--only` to select components. Restore managed configuration blocks by backup ID. Tool checks report availability without installing software.
 - For a Git project, [set up the offline context launcher](tools/environment/aiwb-tools.md#项目上下文) or [bind project knowledge](tools/environment/project-knowledge.md#用-aiwb-tools-管理绑定).
-- See [local wheel tests](#test-local-wheels-without-uploading) and [PyPI 1.0.2 verification](tools/environment/aiwb-tools.md#复验-pypi-102) for the release checks.
+- See [local wheel tests](#test-local-wheels-without-uploading) and [PyPI 1.1.0 verification](tools/environment/aiwb-tools.md#复验-pypi-110) for the release checks.
 
-**Upgrading from 0.x?** In the original worktree, migrate [`test-design` from 0.1.0](tools/environment/aiwb-tools.md#从正式-010-升级和回滚) or [the full selection from 0.2.0–0.5.0](tools/environment/aiwb-tools.md#迁移和回滚已有-skill) directly to 1.0.2. You can reuse context installations from 0.3.0, knowledge bindings from 0.4.0 and configuration backups from 0.5.0.
+**Upgrading from 0.x?** In the original worktree, migrate [`test-design` from 0.1.0](tools/environment/aiwb-tools.md#从正式-010-升级和回滚) or [the full selection from 0.2.0–0.5.0](tools/environment/aiwb-tools.md#迁移和回滚已有-skill) directly to 1.1.0. You can reuse context installations from 0.3.0, knowledge bindings from 0.4.0 and configuration backups from 0.5.0.
 
-Keep user edits intact when resolving conflicts. After an interruption, retry the original operation with the same version and selection. To go back, [restore each changed resource](tools/environment/aiwb-tools.md#1x-cli-兼容约定) before [switching the CLI back](tools/environment/aiwb-tools.md#回退-cli-与恢复机器配置). The 1.x contract preserves flags, defaults, exit codes and output fields. Deprecated commands keep working throughout 1.x and get a documented replacement before removal in a later major version.
+Keep user edits intact when resolving conflicts. After an interrupted write, [retry the same command](tools/environment/aiwb-tools.md#检查和恢复) with the original version, selection and confirmation ID, if required. To go back, [restore each changed resource](tools/environment/aiwb-tools.md#1x-cli-兼容约定) before [switching the CLI back](tools/environment/aiwb-tools.md#回退-cli-与恢复机器配置). The 1.x contract preserves flags, defaults, exit codes and output fields. Deprecated commands keep working throughout 1.x and get a documented replacement before removal in a later major version.
 
 ### Test local wheels without uploading
 
@@ -120,7 +122,7 @@ uvx --from "$tools_dir/aiwb_tools-1.1.0-py3-none-any.whl" aiwb-tools skills plan
 uvx --from "$setup_dir/setup_aiwb-0.2.2-py3-none-any.whl" setup-aiwb install --global --dry-run
 ```
 
-Keep the wheel for the full upgrade and rollback test. If the 1.1.0 preview returns a `plan_id`, review the file and dependency changes and confirm that exact plan separately for each direction. Follow the steps for [aiwb-tools from 1.0.2](tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill) or [setup-aiwb from 0.2.1](skills/README.md#test-an-upgrade-and-rollback-with-the-local-022-wheel), then check the restored installation with the previous version.
+Keep the wheel for the full upgrade and rollback test. Follow the steps for [aiwb-tools from 1.0.2](tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill) or [setup-aiwb from 0.2.1](skills/README.md#test-an-upgrade-and-rollback-with-the-local-022-wheel), then check the restored installation with the previous version.
 
 ### Run a repository profile
 

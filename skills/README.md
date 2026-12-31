@@ -159,9 +159,11 @@ Select a clean, pinned AIWB checkout. From its root:
 
 ### Preview and check a fixed project package
 
-Without an AIWB checkout, run `uvx aiwb-tools@1.0.2 skills list` or install the CLI from [PyPI](https://pypi.org/project/aiwb-tools/1.0.2/) with `uv tool install aiwb-tools==1.0.2`. The [installation guide](../tools/environment/aiwb-tools.md#安装和撤销) covers `test-design`, `deliver-spec`, `self-test-report` and `writing-docs`, including pinned references and guarded removal.
+Without an AIWB checkout, run `uvx aiwb-tools@1.1.0 skills list` or install the CLI from [PyPI](https://pypi.org/project/aiwb-tools/1.1.0/) with `uv tool install aiwb-tools==1.1.0`. The [installation guide](../tools/environment/aiwb-tools.md#安装和撤销) covers `test-design`, `deliver-spec`, `self-test-report` and `writing-docs`, including pinned references and guarded removal.
 
-Use the original CLI to check or remove Skills until you migrate them. Follow the [0.1.0 upgrade](../tools/environment/aiwb-tools.md#从正式-010-升级和回滚) or [migrate the full selection from 0.2.0–0.5.0, 1.0.0 or 1.0.1](../tools/environment/aiwb-tools.md#迁移和回滚已有-skill). For [each rollback](../tools/environment/aiwb-tools.md#连续升级和逐级回滚), use the CLI that performed that update, then check with the restored version. To test a local wheel, [rehearse with a disposable 1.0.1 installation](../tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill).
+Until you migrate, check or remove Skills with the original CLI. Follow the [0.1.0 upgrade](../tools/environment/aiwb-tools.md#从正式-010-升级和回滚) or [migrate the full selection from 0.2.0–0.5.0 or 1.0.0–1.0.2](../tools/environment/aiwb-tools.md#迁移和回滚已有-skill). If a preview prints a `plan_id`, [review the changes and pass the ID to `--accept-plan`](../tools/environment/aiwb-tools.md#有文件映射或依赖变化时).
+
+For [each rollback](../tools/environment/aiwb-tools.md#连续升级和逐级回滚), use the CLI that performed that update, then check with the restored version. To test a local wheel, [rehearse with a disposable 1.0.2 installation](../tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill).
 
 The read-only source workflow below covers a wider set of Skills.
 
