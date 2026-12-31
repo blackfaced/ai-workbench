@@ -84,12 +84,15 @@ RELEASES = index_releases((
     Release("1.0.2", "3948ba778c2d8061990278e055fab29fcb478cf8",
             "cc9953589ac7cc8fad35d75c60428dd129c2c45e44e2ce7f75ef57c5becf8193",
             "037258b4c902d38a49732a496074a8045be6c26621d00e8163a6b572cacff922"),
+    Release("1.1.0", "edcf4a2ca53350a54dd954c7cee7d872b70accbe",
+            "038f57f51ca9c03a67a81107124728529ed97328436228286d9d2bbed662a54d",
+            "ac64ad87ab55a6b43ade49e1ed987c5367c1e6d4173b3272ab2f88a98d2650ef"),
 ))
 
 
 def historical_skills(version):
-    """0.2.0 through 1.0.2 share one pinned file map, independently of the current wheel."""
-    require(version in RELEASES and version != LEGACY["version"] and version_key(version) <= (1, 0, 2),
+    """0.2.0 through 1.1.0 share one pinned file map, independently of the current wheel."""
+    require(version in RELEASES and version != LEGACY["version"] and version_key(version) <= (1, 1, 0),
             "unsupported Skill release; check with the original CLI")
     shared = json.loads(Path(__file__).with_name("aiwb_skill_history.json").read_bytes())
     require(digest((json.dumps(shared, sort_keys=True) + "\n").encode()) == SHARED_SKILLS,

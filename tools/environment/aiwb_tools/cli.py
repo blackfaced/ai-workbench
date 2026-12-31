@@ -311,7 +311,7 @@ class Project:
                   f"from={LEGACY['version']} to={release['version']}")
         return files
 
-    def migration_sources(self, old, roots, target):
+    def migration_sources(self, old, roots, target, *, rollback=False):
         """Prove one step from an older, published selection to its successor."""
         release = old["release"]
         version = release["version"]
@@ -320,6 +320,12 @@ class Project:
                 release == dict(project=str(self.root), version=version, catalog=RELEASES[version].manifest_sha),
                 "unknown project, catalog or migration order; check with the original CLI")
         require("pending" not in old, f"finish interrupted operation with aiwb-tools {version} first")
+        if rollback:
+            added = self.roots - packages.keys()
+            if added:
+                options = " ".join("--only " + name for name in sorted(added))
+                raise ValueError(f"aiwb-tools {version} lacks newly selected Skills; preview skills remove "
+                                 f"{options} --dry-run, remove those selections, then retry rollback")
         require({"roots", "created", "backup", "release"} <= old.keys()
                 and old.keys() <= {"roots", "created", "backup", "release", "upgrade_roots", "migration"}
                 and roots and old["roots"] == sorted(roots) and old["created"] == self.state["created"],
@@ -405,7 +411,8 @@ class Project:
             require(backup["release"] == self.release, "migration backup belongs to another release")
             old = backup["selection"]
             require(self.state["upgrade_roots"] == old["roots"], "migration selection differs from backup")
-        packages = self.migration_sources(old, self.roots, self.release["version"])
+        rollback = action == "rollback"
+        packages = self.migration_sources(old, self.roots, self.release["version"], rollback=rollback and not first)
         version = old["release"]["version"]
         options = " ".join("--only " + name for name in sorted(self.roots))
         if first:
@@ -414,7 +421,6 @@ class Project:
         if action != "plan":
             require(names == self.roots, f"complete selection required: missing={sorted(self.roots - names)} "
                     f"extra={sorted(names - self.roots)}; use --only for each root: {options}")
-        rollback = action == "rollback"
         print(f"project={self.root}\nselection={self.path}")
         print(f"transition={action} {version} {'<-' if rollback else '->'} {self.release['version']} "
               f"roots={sorted(self.roots)}")

@@ -22,7 +22,7 @@ import release_aiwb_tools as release
 from release_setup_aiwb import published, sha, snapshot
 from test_project_knowledge import AUTH, DECL, ENTRY, IDENTITY, SOURCE
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 NAME = "aiwb-tools"
 SKILL = "test-design"
 WORKFLOW = release.ROOT / ".github/workflows/publish-aiwb-tools.yml"
@@ -798,6 +798,56 @@ class Projects(unittest.TestCase):
         unit.apply(None, {}, contents)
         return unit
 
+    def test_independent_lesson_skills(self):
+        names = {"reflect-bug", "review-lessons"}
+        packages = self.catalog["packages"]
+        self.assertEqual(set(packages), {SKILL, "deliver-spec", "self-test-report", "writing-docs"} | names)
+        listing = self.staged("skills", "list").stdout
+        self.assertEqual([line.split()[0] for line in listing.splitlines()], sorted(packages))
+        original = snapshot(self.root)
+        for name in sorted(names):
+            with self.subTest(name=name):
+                package = packages[name]
+                self.assertEqual(package["install_with"], [])
+                self.assertEqual(package["depends_on"], [])
+                self.assertEqual(package["mapping"]["agents/openai.yaml"], f"skills/{name}/clients/openai.yaml")
+                before = snapshot(self.base)
+                self.assertIn("PREVIEW", self.invoke("plan", name=name))
+                self.assertEqual(before, snapshot(self.base))
+                self.invoke("apply", name=name)
+                installed = self.package.parent / name
+                self.assertEqual(set(installed.parent.iterdir()), {installed})
+                self.assertEqual(os.readlink(self.alias.parent / name), f"../../.agents/skills/{name}")
+                self.assertIn("disable-model-invocation: true", (installed / "SKILL.md").read_text())
+                self.assertIn("allow_implicit_invocation: false", (installed / "agents/openai.yaml").read_text())
+                if name == "reflect-bug":
+                    self.assertTrue((installed / "references/lesson.md").read_bytes())
+                before = snapshot(self.base)
+                self.assertIn("unchanged", self.invoke("apply", name=name))
+                self.invoke("check", name=name)
+                self.invoke("remove", "--dry-run", name=name)
+                self.assertEqual(before, snapshot(self.base))
+                self.invoke("remove", name=name)
+                self.assertEqual(original, snapshot(self.root))
+
+    def test_lesson_batch_conflict_and_selective_remove(self):
+        extra = ("--only", "review-lessons")
+        alias = self.alias.parent / "review-lessons"
+        alias.parent.mkdir(parents=True)
+        alias.write_text("unmanaged")
+        before = snapshot(self.base)
+        self.invoke("apply", *extra, name="reflect-bug", rc=1)
+        self.assertEqual(before, snapshot(self.base))
+        alias.unlink()
+        self.invoke("apply", *extra, name="reflect-bug")
+        self.invoke("remove", name="reflect-bug")
+        self.invoke("check", name="review-lessons")
+        self.assertFalse((self.package.parent / "reflect-bug").exists())
+        (alias / "SKILL.md").write_text("user edits")
+        before = snapshot(self.base)
+        self.invoke("remove", name="review-lessons", rc=1)
+        self.assertEqual(before, snapshot(self.base))
+
     def test_graph(self):
         packages = self.catalog["packages"]
         self.assertEqual(self.cli.closure(packages, [SKILL]), {SKILL})
@@ -1001,6 +1051,34 @@ class Projects(unittest.TestCase):
             self.assertIn(pin["tree_digest"], self.invoke("rollback", "--dry-run", name="deliver-spec", rc=1))
         self.invoke("rollback", *self.confirmed("rollback", name="deliver-spec"), name="deliver-spec")
         self.assertTrue((self.package.parent / "writing-for-agents").exists())
+
+    def test_expanded_catalog_preserves_previous_selection_and_rollback(self):
+        old = self.previous_selection(SKILL, number="1.1.0")
+        before = snapshot(self.base)
+        files = {p: p.lstat().st_ino for p in [self.alias, self.package, *self.package.rglob("*")]}
+        self.invoke("update", "--only", "reflect-bug", rc=1)
+        self.assertNotIn("plan_id=", self.invoke("update", "--dry-run"))
+        self.assertEqual(before, snapshot(self.base))
+        self.invoke("update")
+        self.assertEqual(set(self.package.parent.iterdir()), {self.package})
+        self.assertEqual(set(self.alias.parent.iterdir()), {self.alias})
+        self.assertEqual({p.name for p in self.receipt.parent.glob("*.json")}, {"selection.json", SKILL + ".json"})
+        self.assertEqual(files, {p: p.lstat().st_ino for p in files})
+        migrated = snapshot(self.base)
+        self.assertIn("unchanged", self.invoke("update"))
+        self.invoke("apply", name="reflect-bug")
+        self.invoke("check", "--only", "reflect-bug")
+        with_extra = snapshot(self.base)
+        for args in (("--dry-run",), ("--only", "reflect-bug")):
+            self.assertIn("remove --only reflect-bug", self.invoke("rollback", *args, rc=1))
+            self.assertEqual(with_extra, snapshot(self.base))
+        self.invoke("remove", name="reflect-bug")
+        self.assertEqual(migrated, snapshot(self.base))
+        self.assertNotIn("plan_id=", self.invoke("rollback", "--dry-run"))
+        self.invoke("rollback")
+        self.assertEqual(files, {p: p.lstat().st_ino for p in files})
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(self.cli.Project(self.root, old).run("check", {SKILL}, False), "verified")
 
     def test_change_unselected_skill_still_receipt_only(self):
         self.previous_selection(SKILL, number="1.0.2")
@@ -1769,16 +1847,17 @@ class Release(unittest.TestCase):
     def test_release_history_is_strictly_older_and_complete(self):
         pins = list(release.RELEASES.values())
         self.assertEqual([p.version for p in pins],
-                         ["0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0", "1.0.0", "1.0.1", "1.0.2"])
+                         ["0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0", "1.0.0", "1.0.1", "1.0.2", "1.1.0"])
         for index, target in enumerate([p.version for p in pins] + [VERSION]):
             self.assertEqual(list(release.history_before(target)), pins[:index])
         for invalid in (pins + pins[-1:], list(reversed(pins))):
             with self.assertRaises(ValueError):
                 catalog.index_releases(invalid)
-        with patch.dict(release.RELEASES):
-            del release.RELEASES["1.0.2"]
-            with self.assertRaisesRegex(ValueError, "1.0.2"):
-                release.history_before(VERSION)
+        for missing in ("1.0.2", "1.1.0"):
+            with patch.dict(release.RELEASES):
+                del release.RELEASES[missing]
+                with self.assertRaisesRegex(ValueError, missing):
+                    release.history_before(VERSION)
 
     def test_release_pins_verify_all_three_inputs(self):
         source = dict(version="1.0.1", revision="a" * 40)

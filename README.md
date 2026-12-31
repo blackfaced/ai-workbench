@@ -115,14 +115,14 @@ Keep user edits intact when resolving conflicts. After an interrupted write, [re
 
 ### Test local wheels without uploading
 
-To test a local build, follow the [aiwb-tools build guide](tools/environment/aiwb-tools.md#维护者本地演练) or the [setup-aiwb build guide](tools/environment/setup-aiwb-release.md#本地演练不上传) in an AI Workbench checkout. In a disposable Git worktree with an isolated home, set `tools_dir` or `setup_dir` to the absolute path of the corresponding output directory. Run the preview for the wheel you built.
+To test a local build, follow the [aiwb-tools build guide](tools/environment/aiwb-tools.md#维护者本地演练) or the [setup-aiwb build guide](tools/environment/setup-aiwb-release.md#本地演练不上传) in an AI Workbench checkout. In a disposable Git worktree with an isolated home, set `tools_dir` or `setup_dir` to the absolute path of the corresponding output directory. The local aiwb-tools 1.2.0 candidate adds two independent, manually invoked Skills. Preview `reflect-bug` to investigate a missed defect or `review-lessons` to consolidate existing lessons. The PyPI quick start above uses 1.1.0.
 
 ```sh
-uvx --from "$tools_dir/aiwb_tools-1.1.0-py3-none-any.whl" aiwb-tools skills plan --only test-design
+uvx --from "$tools_dir/aiwb_tools-1.2.0-py3-none-any.whl" aiwb-tools skills plan --only reflect-bug
 uvx --from "$setup_dir/setup_aiwb-0.2.2-py3-none-any.whl" setup-aiwb install --global --dry-run
 ```
 
-Keep the wheel for the full upgrade and rollback test. Follow the steps for [aiwb-tools from 1.0.2](tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill) or [setup-aiwb from 0.2.1](skills/README.md#test-an-upgrade-and-rollback-with-the-local-022-wheel), then check the restored installation with the previous version.
+Keep the wheel for the full upgrade and rollback test. Follow the steps for [aiwb-tools from 1.1.0](tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill) or [setup-aiwb from 0.2.1](skills/README.md#test-an-upgrade-and-rollback-with-the-local-022-wheel), then check the restored installation with the previous version.
 
 ### Run a repository profile
 

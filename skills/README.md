@@ -163,7 +163,9 @@ Without an AIWB checkout, run `uvx aiwb-tools@1.1.0 skills list` or install the 
 
 Until you migrate, check or remove Skills with the original CLI. Follow the [0.1.0 upgrade](../tools/environment/aiwb-tools.md#从正式-010-升级和回滚) or [migrate the full selection from 0.2.0–0.5.0 or 1.0.0–1.0.2](../tools/environment/aiwb-tools.md#迁移和回滚已有-skill). If a preview prints a `plan_id`, [review the changes and pass the ID to `--accept-plan`](../tools/environment/aiwb-tools.md#有文件映射或依赖变化时).
 
-For [each rollback](../tools/environment/aiwb-tools.md#连续升级和逐级回滚), use the CLI that performed that update, then check with the restored version. To test a local wheel, [rehearse with a disposable 1.0.2 installation](../tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill).
+For [each rollback](../tools/environment/aiwb-tools.md#连续升级和逐级回滚), use the CLI that performed that update, then check with the restored version.
+
+The [local 1.2.0 candidate](../tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill) also offers [`reflect-bug`](reflect-bug/SKILL.md) with an offline lesson outline and [`review-lessons`](review-lessons/SKILL.md) with its own fallback format. Install either explicitly with `skills apply --only <name>` and invoke it manually. Upgrading a 1.1.0 project preserves the original selection. Remove any newly added Skills with the candidate before rolling back to 1.1.0.
 
 The read-only source workflow below covers a wider set of Skills.
 

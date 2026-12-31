@@ -26,7 +26,8 @@ from release_setup_aiwb import (HERE, ROOT, check_description, check_ref, filena
 MODULE = "aiwb_tools"
 SKILL = "test-design"
 
-ROOTS = [SKILL, "deliver-spec"]
+LESSON_SKILLS = ("reflect-bug", "review-lessons")
+ROOTS = [SKILL, "deliver-spec", *LESSON_SKILLS]
 VERIFIER = "skills/setup-aiwb/scripts/verify_matt_baseline.py"
 BASE_CODE = {"__init__.py": "aiwb_tools/cli.py", "_io.py": "context_io.py", "catalog.py": "aiwb_catalog.py"}
 
@@ -111,8 +112,9 @@ def history_before(number):
     """Never use the target or a later release as a migration source."""
     target = version_tuple(number)
     major, minor, patch = target
-    if target == (1, 1, 0):
-        require("1.0.2" in RELEASES, "missing previous release: 1.0.2")
+    for milestone, previous in (((1, 1, 0), "1.0.2"), ((1, 2, 0), "1.1.0")):
+        if target >= milestone:
+            require(previous in RELEASES, f"missing previous release: {previous}")
     if patch:
         previous = f"{major}.{minor}.{patch - 1}"
         require(previous in RELEASES, f"missing previous release: {previous}")
@@ -310,11 +312,16 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_c
                 return run([*command, "skills", action, "--only", SKILL, *args], expected)
 
             require(f"{NAME} {number}" in run([*command, "--version"]).splitlines(), "version mismatch")
-            require(SKILL in run([*command, "skills", "list"]), "missing Skill")
+            listing = run([*command, "skills", "list"])
+            require(SKILL in listing, "missing Skill")
             require(source["revision"] in skill("plan") and "missing" in skill("check", expected=1),
                     "missing installation did not fail check")
             require(snapshot(project) == initial and not (home / ".local/share/aiwb-tools").exists(),
                     "preview modified project or created a receipt")
+            if version_tuple(number) >= (1, 2, 0):
+                require([line.split()[0] for line in listing.splitlines()] == sorted(source["packages"]),
+                        "Skill list differs from the wheel")
+                lesson_smoke(run, command, project, source)
             skill("apply")
             installed = snapshot(project)
             if not persistent:
@@ -381,6 +388,26 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_c
                          cycle=bool(persistent and history), local=local)
 
 
+def lesson_smoke(run, command, project, source):
+    """Exercise both new roots without any other Skill or passive reference."""
+    initial = snapshot(project)
+    for name in LESSON_SKILLS:
+        package = source["packages"][name]
+        require(not package["install_with"] and not package["depends_on"], f"{name} is not independent")
+        pick = ["--only", name]
+        skills = [*command, "skills"]
+        run([*skills, "plan", *pick])
+        require(snapshot(project) == initial, "lesson preview wrote project files")
+        run([*skills, "apply", *pick])
+        run([*skills, "check", *pick])
+        require("unchanged" in run([*skills, "apply", *pick]), "repeat changed lesson installation")
+        for directory in (".agents/skills", ".claude/skills"):
+            require({p.name for p in (project / directory).iterdir()} == {name}, "unexpected Skill entry")
+        run([*skills, "remove", *pick])
+        require(snapshot(project) == initial, "lesson removal changed project")
+    report(f"PASS {Path(command[0]).name} standalone reflect-bug and review-lessons")
+
+
 def contract_smoke(run, old, command, home, prior):
     """Compare public outcomes across CLI versions."""
     project = home.parent / "unmanaged"
@@ -442,6 +469,8 @@ def migration_smoke(run, command, project, home, fixtures, history, source):
             require(match and "backup=" in preview, "content change missing plan")
             run(operation, 1)
             operation += ["--accept-plan", match[1]]
+        else:
+            require("plan_id=" not in preview, "unselected changes require confirmation")
         require(snapshot(records) == state and snapshot(project) == before, "preview/refusal wrote files")
         run(operation)
         require(snapshot(project) == expected_tree(end, roots), "unexpected project or reference changes")
@@ -462,6 +491,19 @@ def migration_smoke(run, command, project, home, fixtures, history, source):
             state = snapshot(records)
             require("unchanged" in run([*command, "skills", "update", *pick]) and snapshot(records) == state,
                     "second update changed state")
+            if prior == "1.1.0" and pick == single:
+                skills = [*command, "skills"]
+                extra = ["--only", "reflect-bug"]
+                run([*skills, "apply", *extra])
+                run([*skills, "check", *pick, *extra])
+                added = snapshot(project), snapshot(records)
+                require("remove --only reflect-bug" in run([*skills, "rollback", *pick, "--dry-run"], 1),
+                        "rollback did not explain how to remove the new selection")
+                run([*skills, "remove", *extra, "--dry-run"])
+                require((snapshot(project), snapshot(records)) == added, "preview changed selection")
+                run([*skills, "remove", *extra])
+                require(snapshot(records) == state, "removing a new root lost the upgrade record")
+                report(f"PASS {Path(command[0]).name} add and remove reflect-bug after {prior} migration")
             transition(prior, "rollback", pick)
             run([*old, "check", *pick])
             run([*old, "remove", *pick])
