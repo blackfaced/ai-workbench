@@ -4,6 +4,7 @@ from email.parser import BytesParser
 from functools import partial
 import json
 import os
+import re
 from pathlib import Path
 import runpy
 import shutil
@@ -15,7 +16,7 @@ from zipfile import ZipFile
 from build_setup_aiwb import build_wheel, finalize_wheel
 from env import parse_frontmatter_text, render_skill, selected_components
 from install_project_context import FILES as CONTEXT_FILES
-from aiwb_catalog import ENVIRONMENT_FILES, LEGACY, RELEASES, previous_packages, validate
+from aiwb_catalog import ENVIRONMENT_FILES, LEGACY, RELEASES, historical_skills, skill_selection, validate
 from aiwb_pypi import NAME, PyPIVerification
 from setup_aiwb.cli import fetch_baseline
 from project_skill_packages import PinnedSource, active_package, dependency_pin, validate_references
@@ -27,7 +28,9 @@ SKILL = "test-design"
 
 ROOTS = [SKILL, "deliver-spec"]
 VERIFIER = "skills/setup-aiwb/scripts/verify_matt_baseline.py"
-CODE = {"__init__.py": "aiwb_tools/cli.py", "_io.py": "context_io.py", "catalog.py": "aiwb_catalog.py"}
+BASE_CODE = {"__init__.py": "aiwb_tools/cli.py", "_io.py": "context_io.py", "catalog.py": "aiwb_catalog.py"}
+
+CODE = {**BASE_CODE, "changes.py": "aiwb_tools/changes.py", "aiwb_skill_history.json": "aiwb_skill_history.json"}
 
 
 def pinned_files(root, revision, *, local=False):
@@ -108,6 +111,8 @@ def history_before(number):
     """Never use the target or a later release as a migration source."""
     target = version_tuple(number)
     major, minor, patch = target
+    if target == (1, 1, 0):
+        require("1.0.2" in RELEASES, "missing previous release: 1.0.2")
     if patch:
         previous = f"{major}.{minor}.{patch - 1}"
         require(previous in RELEASES, f"missing previous release: {previous}")
@@ -149,7 +154,8 @@ def inspect_wheel(wheel, number, revision=None, *, local=False):
                 if version_tuple(number) >= (0, 5, 0):
                     require(local or not source["environment"]["dirty"], "dirty environment in release wheel")
                     expected.update(MODULE + "/environment/" + n for n in ENVIRONMENT_FILES)
-            expected.update(MODULE + "/" + n for n in (*CODE, "_tree.py", "source.json"))
+            code = CODE if version_tuple(number) >= (1, 1, 0) else BASE_CODE
+            expected.update(MODULE + "/" + n for n in (*code, "_tree.py", "source.json"))
             expected.update(f"{MODULE}/skills/{name}/{n}" for name, pkg in source["packages"].items()
                             for n in pkg["files"])
         require(len(set(z.namelist())) == len(z.namelist()) and
@@ -201,8 +207,8 @@ def smoke(number, source, wheel=None, *, verification=None):
                 if prior == LEGACY["version"]:
                     continue  # The singleton uses a file backup instead of a selection.
                 old = baseline(fixtures, prior)
-                require(old["packages"] == previous_packages(source, prior)
-                        and old["references"] == source["references"], f"{prior}: unsupported migration graph")
+                require(historical_skills(prior) == dict(packages=old["packages"], references=old["references"]),
+                        f"{prior}: historical Skill manifest mismatch")
                 history[prior] = old
             scenario(fresh_context=True)
             for old in history.values():
@@ -344,7 +350,7 @@ def exercise(number, source, fixtures, wheel, *, fresh_context=False, previous_c
             skill("remove")
             require(snapshot(project) == prepared, "removal changed passive reference or project")
             if history:
-                migration_smoke(run, command, project, home, fixtures, history)
+                migration_smoke(run, command, project, home, fixtures, history, source)
 
             previous = fixtures / filename(LEGACY["version"], NAME)
             old = ["uvx", "--from", str(previous), NAME, "skills"]
@@ -404,11 +410,42 @@ def contract_smoke(run, old, command, home, prior):
     report(f"PASS {Path(command[0]).name} {prior} / candidate help, usage, absent state and ownership conflict")
 
 
-def migration_smoke(run, command, project, home, fixtures, history):
+def migration_smoke(run, command, project, home, fixtures, history, source):
     """Each source CLI must be able to check and remove the recovered installation."""
     prepared = snapshot(project)
     records = home / ".local/share/aiwb-tools/projects"
     single = ["--only", SKILL]
+    def expected_tree(catalog, roots):
+        expected = dict(prepared)
+        for name, package in skill_selection(catalog, roots)["packages"].items():
+            for rel, checksum in package["files"].items():
+                path = Path(".agents/skills") / name / rel
+                expected[str(path)] = ("file", checksum)
+                for parent in path.parents:
+                    if parent != Path("."):
+                        expected[str(parent)] = ("directory",)
+            expected[".claude"] = expected[".claude/skills"] = ("directory",)
+            expected[".claude/skills/" + name] = ("link", "../../.agents/skills/" + name)
+        return expected
+
+    def transition(prior, verb, pick):
+        operation = [*command, "skills", verb, *pick]
+        roots = pick[1::2]
+        old = history[prior]
+        start, end = (old, source) if verb == "update" else (source, old)
+        before = expected_tree(start, roots)
+        require(snapshot(project) == before, "invalid source tree")
+        state = snapshot(records)
+        preview = run([*operation, "--dry-run"])
+        if skill_selection(start, roots) != skill_selection(end, roots):
+            match = re.search(r"^plan_id=([a-f0-9]{64})$", preview, re.M)
+            require(match and "backup=" in preview, "content change missing plan")
+            run(operation, 1)
+            operation += ["--accept-plan", match[1]]
+        require(snapshot(records) == state and snapshot(project) == before, "preview/refusal wrote files")
+        run(operation)
+        require(snapshot(project) == expected_tree(end, roots), "unexpected project or reference changes")
+
     for prior in history:
         old = [*prior_cli(fixtures, prior), "skills"]
         for pick in (single, [*single, "--only", "deliver-spec"]):
@@ -420,36 +457,39 @@ def migration_smoke(run, command, project, home, fixtures, history):
             if len(pick) > len(single):
                 run([*command, "skills", "update", *single], 1)
             require(snapshot(records) == original and snapshot(project) == before, "refusal changed state")
-            for verb in ("update", "rollback"):
-                operation = [*command, "skills", verb, *pick]
-                state = snapshot(records)
-                run([*operation, "--dry-run"])
-                require(snapshot(records) == state and snapshot(project) == before, "migration preview wrote files")
-                run(operation)
-                require(snapshot(project) == before, "migration touched project or external reference")
-                if verb == "update":
-                    run([*command, "skills", "check", *pick])
-                    state = snapshot(records)
-                    require("unchanged" in run(operation) and snapshot(records) == state, "second update changed state")
+            transition(prior, "update", pick)
+            run([*command, "skills", "check", *pick])
+            state = snapshot(records)
+            require("unchanged" in run([*command, "skills", "update", *pick]) and snapshot(records) == state,
+                    "second update changed state")
+            transition(prior, "rollback", pick)
             run([*old, "check", *pick])
             run([*old, "remove", *pick])
             require(snapshot(project) == prepared, "old CLI did not restore initial project")
-        report(f"PASS {Path(command[0]).name} {prior} single and multi-Skill update, rollback, old check/remove")
-    # Exercise both the singleton file backup and the entire 1.x receipt chain.
+        report(f"PASS {Path(command[0]).name} {prior} single + group migration, rollback, original check/remove")
+
     last_zero = next(v for v in reversed(history) if version_tuple(v)[0] == 0)
     stable = [v for v in history if version_tuple(v)[0] == 1]
     chains = [[LEGACY["version"], last_zero]]
     if stable:
         chains.append([last_zero, *stable])
+    if "1.0.2" in stable:
+        chains.append([LEGACY["version"], last_zero, "1.0.2"])
     for chain in chains:
         clis = [prior_cli(fixtures, v) for v in chain] + [command]
         run([*clis[0], "skills", "apply", *single])
         run([*clis[0], "skills", "check", *single])
         for cli in clis[1:]:
-            run([*cli, "skills", "update", *single])
+            if cli == command:
+                transition(chain[-1], "update", single)
+            else:
+                run([*cli, "skills", "update", *single])
             run([*cli, "skills", "check", *single])
         for cli, restored in zip(reversed(clis[1:]), reversed(clis[:-1])):
-            run([*cli, "skills", "rollback", *single])
+            if cli == command:
+                transition(chain[-1], "rollback", single)
+            else:
+                run([*cli, "skills", "rollback", *single])
             run([*restored, "skills", "check", *single])
         run([*clis[0], "skills", "remove", *single])
         require(snapshot(project) == prepared, "nested rollback lost original installation")

@@ -116,11 +116,11 @@ Keep user edits intact when resolving conflicts. After an interruption, retry th
 To test a local build, follow the [aiwb-tools build guide](tools/environment/aiwb-tools.md#维护者本地演练) or the [setup-aiwb build guide](tools/environment/setup-aiwb-release.md#本地演练不上传) in an AI Workbench checkout. In a disposable Git worktree with an isolated home, set `tools_dir` or `setup_dir` to the absolute path of the corresponding output directory. Run the preview for the wheel you built.
 
 ```sh
-uvx --from "$tools_dir/aiwb_tools-1.0.2-py3-none-any.whl" aiwb-tools skills plan --only test-design
+uvx --from "$tools_dir/aiwb_tools-1.1.0-py3-none-any.whl" aiwb-tools skills plan --only test-design
 uvx --from "$setup_dir/setup_aiwb-0.2.2-py3-none-any.whl" setup-aiwb install --global --dry-run
 ```
 
-Keep the wheel for the full upgrade and rollback test. Follow the steps for [aiwb-tools from 1.0.1](tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill) or [setup-aiwb from 0.2.1](skills/README.md#test-an-upgrade-and-rollback-with-the-local-022-wheel), then check the restored installation with the previous version.
+Keep the wheel for the full upgrade and rollback test. If the 1.1.0 preview returns a `plan_id`, review the file and dependency changes and confirm that exact plan separately for each direction. Follow the steps for [aiwb-tools from 1.0.2](tools/environment/aiwb-tools.md#用候选包迁移和回滚-skill) or [setup-aiwb from 0.2.1](skills/README.md#test-an-upgrade-and-rollback-with-the-local-022-wheel), then check the restored installation with the previous version.
 
 ### Run a repository profile
 

@@ -13,7 +13,8 @@ import sys
 import tempfile
 
 from . import _io as io, _tree
-from .catalog import LEGACY, RELEASES, closure, digest, previous_packages, require, validate, version_key
+from .catalog import (LEGACY, RELEASES, closure, digest, historical_skills, previous_packages, require,
+                      skill_selection, validate, version_key)
 
 NAME = "aiwb-tools"
 HERE = Path(__file__).resolve().parent
@@ -56,7 +57,7 @@ class Installation:
                              alias=str(CLAUDE / self.name), link=self.link)
         self.files = source["files"]
 
-    def inspect(self):
+    def guard_targets(self):
         for rel in PARENTS:
             path = self.root / rel
             io.guard(path, writable=False)
@@ -65,6 +66,9 @@ class Installation:
                                   capture_output=True, check=True)
         require(not tracked.stdout, "project tracks a target in Git; keep it under its existing owner")
         self.token = io.fingerprint(self.receipt, writable=False)
+
+    def inspect(self):
+        self.guard_targets()
         if self.token is None:
             for path in (self.package, self.alias):
                 require(not os.path.lexists(path), f"unmanaged entry: {path}")
@@ -348,14 +352,17 @@ class Project:
                     and LEGACY["name"] in group and set(group) <= set(old["roots"]), "invalid previous update group")
             self.restore_files(old["backup"], group, old["release"])
 
-    def migration_receipts(self, packages, backup, rollback):
-        """Preflight the whole group, including writes finished before an interruption."""
+    def guard_selection(self, names):
         # The original 0.1.0 singleton can coexist independently.
-        for name in packages.keys() - self.active:
+        for name in self.packages.keys() - names:
             path = self.path.parent / (name + ".json")
             if io.fingerprint(path, writable=False) is not None:
                 require(name == LEGACY["name"] and json.loads(path.read_bytes())["installation"]["source"] == LEGACY,
                         f"{name}: receipt outside selection; check with the original CLI")
+
+    def migration_receipts(self, packages, backup, rollback):
+        """Preflight the whole group, including writes finished before an interruption."""
+        self.guard_selection(self.active)
         references(self.root, self.catalog, self.active)
         receipts, files, writes = {}, {}, []
         repeated = backup is not None and not rollback and not self.pending
@@ -387,8 +394,8 @@ class Project:
                 files[name][path] = base64.b64encode(data).decode()
         return receipts, files, writes
 
-    def migrate(self, action, names, preview):
-        """Switch receipts only for catalogs sharing the verified Skill files."""
+    def migrate(self, action, names, preview, accept_plan):
+        """Choose the transition from the verified catalogs, never from a caller flag."""
         first = self.state["release"] != self.release
         if first:
             old = self.state
@@ -411,6 +418,14 @@ class Project:
         print(f"project={self.root}\nselection={self.path}")
         print(f"transition={action} {version} {'<-' if rollback else '->'} {self.release['version']} "
               f"roots={sorted(self.roots)}")
+        prior = historical_skills(version)
+        if skill_selection(prior, self.roots) != skill_selection(self.catalog, self.roots):
+            from .changes import transition
+            return transition(self, prior, old, backup, action, preview, accept_plan)
+        require(accept_plan is None, "no content change for the accepted plan")
+        if self.pending:
+            require(self.pending == dict(action=action, only=sorted(names), migration=self.state["migration"]),
+                    "invalid interrupted migration")
         receipts, files, writes = self.migration_receipts(packages, backup, rollback)
         self.verify_history(old, receipts, files)
         payload = dict(release=self.release, selection=old, receipts=receipts, files=files)
@@ -506,19 +521,21 @@ class Project:
                 require(record and record["phase"] == "active" and unit.expected["source"] == expected,
                         f"{name}: incomplete transition")
 
-    def run(self, action, names, preview):
+    def run(self, action, names, preview, accept_plan=None):
         selected = closure(self.packages, names)
         operation = dict(action=action, only=sorted(names))
         if self.state["release"] != self.release:
-            return self.migrate(action, names, preview)
+            return self.migrate(action, names, preview, accept_plan)
         if "migration" in self.state:
             if self.pending and "migration" in self.pending:
                 require(action in ("update", "rollback")
-                        and self.pending == dict(operation, migration=self.state["migration"]),
+                        and self.pending["only"] == sorted(names) and self.pending["action"] == action
+                        and self.pending["migration"] == self.state["migration"],
                         f"interrupted migration; retry skills {self.pending['action']} with the original selection")
-                return self.migrate(action, names, preview)
+                return self.migrate(action, names, preview, accept_plan)
             if not self.pending and action in ("rollback", "update"):
-                return self.migrate(action, names, preview)
+                return self.migrate(action, names, preview, accept_plan)
+        require(accept_plan is None, "no content change for the accepted plan")
         if self.pending:
             phase = {"apply": "installing", "remove": "removing", "update": "updating", "rollback": "rolling back"}
             require(self.pending == operation,
@@ -675,7 +692,13 @@ def main(argv=None):
         sub.add_argument("--project", default=".", help="exact target Git root (default: current directory)")
         if verb in ("remove", "update", "rollback"):
             sub.add_argument("--dry-run", action="store_true")
+        if verb in ("update", "rollback"):
+            sub.add_argument("--accept-plan", metavar="SHA256",
+                             help="confirm the exact content change shown by this action's --dry-run")
     args = parser.parse_args(argv)
+    accepted = getattr(args, "accept_plan", None)
+    if accepted is not None and (args.dry_run or not re.fullmatch("[0-9a-f]{64}", accepted)):
+        parser.error("--accept-plan requires a SHA-256 from a separate --dry-run")
     try:
         source = resources()
         if args.group in ("context", "knowledge", "env"):
@@ -692,11 +715,11 @@ def main(argv=None):
         fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX if args.action != "check" and not preview else fcntl.LOCK_SH)
-            result = Project(root, source).run(args.action, names, preview)
+            result = Project(root, source).run(args.action, names, preview, accepted)
         finally:
             os.close(fd)
         print(f"{'PREVIEW' if preview else 'PASS'} {','.join(sorted(names))} scope=project {result}")
         return 0
-    except (ValueError, RuntimeError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+    except (ValueError, RuntimeError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError) as exc:
         print(f"BLOCKED: {exc}", file=sys.stderr)
         return 1

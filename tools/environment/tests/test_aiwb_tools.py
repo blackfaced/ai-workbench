@@ -22,7 +22,7 @@ import release_aiwb_tools as release
 from release_setup_aiwb import published, sha, snapshot
 from test_project_knowledge import AUTH, DECL, ENTRY, IDENTITY, SOURCE
 
-VERSION = "1.0.2"
+VERSION = "1.1.0"
 NAME = "aiwb-tools"
 SKILL = "test-design"
 WORKFLOW = release.ROOT / ".github/workflows/publish-aiwb-tools.yml"
@@ -812,11 +812,9 @@ class Projects(unittest.TestCase):
         self.assertFalse(self.package.exists())
 
     def previous_catalog(self, number):
-        # Only reconstruct releases with identical payloads. The release
-        # harness additionally checks the real wheels, including older 0.x.
+        # The release harness also verifies the real wheels, including earlier 0.x.
         pin = release.RELEASES[number]
-        old = dict(version=number, revision=pin.revision, references=self.catalog["references"],
-                   packages=self.cli.previous_packages(self.catalog, number))
+        old = dict(version=number, revision=pin.revision, **self.cli.historical_skills(number))
         if release.version_tuple(number) >= (0, 5, 0):
             old.update(context=self.catalog["context"], environment=self.catalog["environment"])
         self.assertEqual(sha(self.cli.encoded(old)), pin.manifest_sha)
@@ -871,6 +869,255 @@ class Projects(unittest.TestCase):
         self.invoke("rollback", *extra)
         with redirect_stdout(io.StringIO()):
             self.assertEqual(self.cli.Project(self.root, old).run("check", {SKILL, "deliver-spec"}, False), "verified")
+
+    def change_fixture(self, mutate):
+        """Isolated target resources. Leave the published pins and the shared test stage alone."""
+        root = self.base / "changed-wheel" / "aiwb_tools"
+        shutil.copytree(self.cli.HERE.parent, root.parent)
+        manifest = json.loads((root / "source.json").read_bytes())
+        mutate(manifest, root / "skills")
+        (root / "source.json").write_bytes(self.cli.encoded(manifest))
+        from aiwb_tools import changes
+        for module in (self.cli, changes):
+            here = patch.object(module, "HERE", root)
+            here.start()
+            self.addCleanup(here.stop)
+
+    @staticmethod
+    def revised_template(manifest, root):
+        pkg = manifest["packages"][SKILL]
+        for path in ("assets/design-template.md", "SKILL.md"):
+            file = root / SKILL / path
+            file.write_bytes(file.read_bytes() + b"\nRevision for upgrade test.\n")
+            pkg["files"][path] = sha(file.read_bytes())
+
+    def confirmed(self, action, *args, name=SKILL):
+        before = snapshot(self.base)
+        preview = self.invoke(action, "--dry-run", *args, name=name)
+        self.assertIn("PREVIEW", preview)
+        self.assertEqual(before, snapshot(self.base))
+        key, = [line[8:] for line in preview.splitlines() if line.startswith("plan_id=")]
+        self.assertEqual(len(key), 64)
+        return ("--accept-plan", key)
+
+    def test_changed_files_require_exact_preview_and_restore(self):
+        self.previous_selection(SKILL, number="1.0.2")
+        installed = snapshot(self.root)
+        retained = [self.alias, self.package, self.package / "agents/openai.yaml"]
+        identities = [self.cli.identity(p) for p in retained]
+        self.change_fixture(self.revised_template)
+        before = snapshot(self.base)
+        self.assertIn("modify .agents/skills/test-design/assets/design-template.md", self.invoke("plan"))
+        confirm = self.confirmed("update")
+        self.assertIn("accept-plan", self.invoke("update", rc=1))
+        self.invoke("update", "--accept-plan", "0" * 64, rc=1)
+        self.assertEqual(self.staged("skills", "update", "--only", SKILL, "--accept-plan", "bad", rc=2).returncode, 2)
+        self.invoke("apply", rc=1)
+        self.assertEqual(snapshot(self.base), before)
+        path = self.package / "SKILL.md"
+        saved = path.read_bytes()
+        path.write_bytes(b"user edit")
+        self.invoke("update", *confirm, rc=1)
+        self.assertEqual(path.read_bytes(), b"user edit")
+        path.write_bytes(saved)
+        self.invoke("update", *confirm)
+        self.invoke("check")
+        self.assertIn(b"Revision for upgrade test", path.read_bytes())
+        after = snapshot(self.base)
+        self.assertIn("unchanged", self.invoke("update"))
+        self.invoke("rollback", *confirm, rc=1)
+        self.assertEqual(snapshot(self.base), after)
+        rollback = self.confirmed("rollback")
+        path.write_bytes(b"user edit")
+        self.invoke("rollback", *rollback, rc=1)
+        self.assertEqual(path.read_bytes(), b"user edit")
+        path.write_bytes(saved + b"\nRevision for upgrade test.\n")
+        self.invoke("rollback", *rollback)
+        self.assertEqual(installed, snapshot(self.root))
+        self.assertEqual(identities, [self.cli.identity(p) for p in retained])
+
+    def test_change_mapping_add_remove_and_preserve_history(self):
+        old = self.previous_selection(SKILL, number="0.5.0")
+        steps = [self.previous_catalog(n) for n in ("1.0.0", "1.0.1", "1.0.2")]
+        with redirect_stdout(io.StringIO()):
+            for c in steps:
+                self.cli.Project(self.root, c).run("update", {SKILL}, False)
+
+        def relocate(manifest, root):
+            pkg = manifest["packages"][SKILL]
+            old, new = "assets/design-template.md", "templates/v2/design.md"
+            pkg["files"][new] = pkg["files"].pop(old)
+            pkg["mapping"][new] = pkg["mapping"].pop(old)
+            pkg["mapping"]["agents/openai.yaml"] = "skills/test-design/clients/new.yaml"
+            (root / SKILL / new).parent.mkdir(parents=True)
+            (root / SKILL / old).rename(root / SKILL / new)
+
+        self.change_fixture(relocate)
+        before = snapshot(self.root)
+        plan = self.invoke("plan")
+        for action in ("remap", "add", "remove"):
+            self.assertIn(action + " .agents/skills/test-design/", plan)
+        self.invoke("update", *self.confirmed("update"))
+        self.assertFalse((self.package / "assets").exists())
+        self.assertTrue((self.package / "templates/v2/design.md").is_file())
+        self.invoke("check")
+        self.invoke("rollback", *self.confirmed("rollback"))
+        self.assertEqual(snapshot(self.root), before)
+        with redirect_stdout(io.StringIO()):
+            for c in reversed(steps):
+                project = self.cli.Project(self.root, c)
+                project.run("check", {SKILL}, False)
+                project.run("rollback", {SKILL}, False)
+            self.cli.Project(self.root, old).run("remove", {SKILL}, False)
+
+    def test_change_group_preserves_explicit_root_and_reference(self):
+        self.previous_selection("deliver-spec", SKILL, number="1.0.2")
+        extra = ("--only", "deliver-spec")
+        before = snapshot(self.root)
+
+        def shrink(manifest, root):
+            manifest["packages"]["deliver-spec"]["install_with"] = []
+
+        self.change_fixture(shrink)
+        self.invoke("update", "--dry-run", rc=1)
+        self.invoke("update", *extra, *self.confirmed("update", *extra))
+        self.invoke("check", *extra)
+        self.assertTrue(self.package.is_dir())
+        self.assertFalse((self.package.parent / "self-test-report").exists())
+        self.invoke("rollback", *extra, *self.confirmed("rollback", *extra))
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_change_reference_pin_by_direction(self):
+        self.previous_selection("deliver-spec", number="1.0.2")
+        pin = self.catalog["references"]["writing-for-agents"]
+        def repin(manifest, root):
+            manifest["references"]["writing-for-agents"]["tree_digest"] = "a" * 40
+        self.change_fixture(repin)
+        before = snapshot(self.base)
+        self.assertIn("reference differs", self.invoke("update", "--dry-run", name="deliver-spec", rc=1))
+        self.assertEqual(before, snapshot(self.base))
+        with patch.object(self.cli._tree, "tree_id", return_value=bytes.fromhex("a" * 40)):
+            self.invoke("update", *self.confirmed("update", name="deliver-spec"), name="deliver-spec")
+            self.assertIn(pin["tree_digest"], self.invoke("rollback", "--dry-run", name="deliver-spec", rc=1))
+        self.invoke("rollback", *self.confirmed("rollback", name="deliver-spec"), name="deliver-spec")
+        self.assertTrue((self.package.parent / "writing-for-agents").exists())
+
+    def test_change_unselected_skill_still_receipt_only(self):
+        self.previous_selection(SKILL, number="1.0.2")
+        def other(manifest, root):
+            manifest["packages"]["deliver-spec"]["install_with"] = []
+        self.change_fixture(other)
+        self.assertNotIn("plan_id=", self.invoke("update", "--dry-run"))
+        self.invoke("update")
+        self.invoke("rollback")
+
+    def test_change_cross_project_and_preflight_failures(self):
+        old = self.previous_selection(SKILL, number="1.0.2")
+        other = self.base / "other"
+        other.mkdir()
+        git(other, "init", "-q")
+        with redirect_stdout(io.StringIO()):
+            self.cli.Project(other, old).run("apply", {SKILL}, False)
+        self.change_fixture(self.revised_template)
+        confirm = self.confirmed("update")
+        before = snapshot(self.base)
+        self.invoke("update", "--project", str(other), *confirm, rc=1)
+        with patch.object(self.cli.io, "atomic_write", side_effect=OSError("out of space")):
+            self.assertIn("out of space", self.invoke("update", *confirm, rc=1))
+        self.assertEqual(snapshot(self.base), before)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(self.cli.Project(self.root, old).run("check", {SKILL}, False), "verified")
+        self.invoke("update", *confirm)
+        key = json.loads((self.receipt.parent / "selection.json").read_bytes())["migration"]
+        backup = self.receipt.parent / "backups" / (key + ".json")
+        backup.write_bytes(b"damaged")
+        self.blocked("rollback", "update")
+
+    def test_change_conflicts_never_write(self):
+        self.previous_selection(SKILL, number="1.0.2")
+        self.change_fixture(self.revised_template)
+        git(self.root, "add", "-f", ".agents")
+        self.blocked("plan", "update")
+        git(self.root, "rm", "-qr", "--cached", ".agents")
+        self.alias.unlink()
+        self.alias.symlink_to("other")
+        self.blocked("plan", "update")
+
+    def test_change_invalid_mapping(self):
+        self.previous_selection(SKILL, number="1.0.2")
+
+        def escape(manifest, root):
+            manifest["packages"][SKILL]["mapping"]["SKILL.md"] = "skills/test-design/../foreign"
+
+        self.change_fixture(escape)
+        self.blocked("plan", "update")
+
+    def test_change_expand_group_requires_reference_and_empty_slot(self):
+        self.previous_selection(SKILL, number="1.0.2")
+        def expand(manifest, root):
+            manifest["packages"][SKILL]["install_with"] = ["writing-docs"]
+        self.change_fixture(expand)
+        self.blocked("plan", "update")
+        ref = "writing-for-agents"
+        (self.package.parent / ref).mkdir()
+        pin = self.catalog["references"][ref]
+        tree = patch.object(self.cli._tree, "tree_id", return_value=bytes.fromhex(pin["tree_digest"]))
+        tree.start()
+        self.addCleanup(tree.stop)
+        before = snapshot(self.root)
+        extra = self.package.parent / "writing-docs"
+        extra.mkdir()
+        self.blocked("plan", "update")
+        extra.rmdir()
+        self.invoke("update", *self.confirmed("update"))
+        self.invoke("check")
+        self.assertTrue(extra.is_dir())
+        self.invoke("rollback", *self.confirmed("rollback"))
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_change_interruption_detects_pending_edit(self):
+        self.previous_selection(SKILL, number="1.0.2")
+        self.change_fixture(self.revised_template)
+        from aiwb_tools import changes
+        confirm = self.confirmed("update")
+        with patch.object(changes, "change_node", side_effect=OSError("interrupted")):
+            self.invoke("update", *confirm, rc=1)
+        path = self.package / "SKILL.md"
+        saved = path.read_bytes()
+        path.write_text("user edit")
+        before = snapshot(self.base)
+        self.invoke("update", "--dry-run", rc=1)
+        self.invoke("update", *confirm, rc=1)
+        self.assertEqual(snapshot(self.base), before)
+        path.write_bytes(saved)
+        self.assertEqual(confirm, self.confirmed("update"))
+        self.invoke("update", *confirm)
+        self.invoke("check")
+
+    def test_change_interrupt_each_checkpoint(self):
+        self.previous_selection("deliver-spec", number="1.0.2")
+
+        def drop(manifest, root):
+            self.revised_template(manifest, root)
+            manifest["packages"]["deliver-spec"]["install_with"] = [SKILL]
+
+        self.change_fixture(drop)
+        from aiwb_tools import changes
+        before = snapshot(self.root)
+        for verb in ("update", "rollback"):
+            confirm = self.confirmed(verb, name="deliver-spec")
+            for function, kind in (("change_node", "file"), ("change_node", "alias"), ("write_receipt", "receipt")):
+                original = getattr(changes, function)
+                def interrupt(*args):
+                    original(*args)
+                    if kind == "receipt" or (kind == "alias") == args[2].startswith(".claude/"):
+                        raise OSError("injected stop")
+                with patch.object(changes, function, interrupt):
+                    self.assertIn("injected stop", self.invoke(verb, *confirm, name="deliver-spec", rc=1))
+                self.invoke("check", name="deliver-spec", rc=1)
+                self.invoke(verb, "--accept-plan", "0" * 64, name="deliver-spec", rc=1)
+            self.invoke(verb, *confirm, name="deliver-spec")
+        self.assertEqual(snapshot(self.root), before)
 
     def test_latest_patch_keeps_all_earlier_backups(self):
         roots = {SKILL}
@@ -1522,15 +1769,15 @@ class Release(unittest.TestCase):
     def test_release_history_is_strictly_older_and_complete(self):
         pins = list(release.RELEASES.values())
         self.assertEqual([p.version for p in pins],
-                         ["0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0", "1.0.0", "1.0.1"])
+                         ["0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.5.0", "1.0.0", "1.0.1", "1.0.2"])
         for index, target in enumerate([p.version for p in pins] + [VERSION]):
             self.assertEqual(list(release.history_before(target)), pins[:index])
         for invalid in (pins + pins[-1:], list(reversed(pins))):
             with self.assertRaises(ValueError):
                 catalog.index_releases(invalid)
         with patch.dict(release.RELEASES):
-            del release.RELEASES["1.0.1"]
-            with self.assertRaisesRegex(ValueError, "1.0.1"):
+            del release.RELEASES["1.0.2"]
+            with self.assertRaisesRegex(ValueError, "1.0.2"):
                 release.history_before(VERSION)
 
     def test_release_pins_verify_all_three_inputs(self):

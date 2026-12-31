@@ -1,6 +1,7 @@
 """Validate the pinned distribution graph independently of the project state."""
 import hashlib
 import json
+from pathlib import Path
 import re
 from typing import NamedTuple
 
@@ -56,7 +57,7 @@ def index_releases(entries):
     return releases
 
 
-# Official wheels in ascending release order. Only 0.1.0 needs file restoration.
+# Official wheels in ascending release order. 0.1.0 uses a singleton receipt.
 # The release harness checks the canonical source.json and each wheel separately.
 RELEASES = index_releases((
     Release(LEGACY["version"], LEGACY["revision"],
@@ -80,21 +81,36 @@ RELEASES = index_releases((
     Release("1.0.1", "d734262cdc6f29cbfd3d2f8bd830160d9483079c",
             "c4a9a6f71cdf4e82b34b319df8b89b7cd1b963abd1f4f85fd7b0b8770216fd98",
             "01e1c18c26bf9cd9ac49a5a7af2ca7c57c97b4dc72748289a691728f1627908c"),
+    Release("1.0.2", "3948ba778c2d8061990278e055fab29fcb478cf8",
+            "cc9953589ac7cc8fad35d75c60428dd129c2c45e44e2ce7f75ef57c5becf8193",
+            "037258b4c902d38a49732a496074a8045be6c26621d00e8163a6b572cacff922"),
 ))
 
 
-def previous_packages(catalog, version):
-    """Reconstruct only proven, byte-identical packages, never trust a receipt as a manifest."""
-    require(version in RELEASES and version != LEGACY["version"]
-            and version_key(version) < version_key(catalog["version"]),
+def historical_skills(version):
+    """0.2.0 through 1.0.2 share one pinned file map, independently of the current wheel."""
+    require(version in RELEASES and version != LEGACY["version"] and version_key(version) <= (1, 0, 2),
             "unsupported Skill release; check with the original CLI")
-    packages = {name: {k: v for k, v in pkg.items() if k not in ("version", "revision")}
-                for name, pkg in catalog["packages"].items()}
-    shared = dict(packages=packages, references=catalog["references"])
+    shared = json.loads(Path(__file__).with_name("aiwb_skill_history.json").read_bytes())
     require(digest((json.dumps(shared, sort_keys=True) + "\n").encode()) == SHARED_SKILLS,
-            "Skill files or dependencies differ; cannot migrate receipts in place")
-    return {name: dict(pkg, version=version, revision=RELEASES[version].revision)
-            for name, pkg in packages.items()}
+            "invalid historical Skill manifest")
+    for package in shared["packages"].values():
+        package.update(version=version, revision=RELEASES[version].revision)
+    return shared
+
+
+def previous_packages(catalog, version):
+    require(version_key(version) < version_key(catalog["version"]), "unsupported Skill release")
+    return historical_skills(version)["packages"]
+
+
+def skill_selection(catalog, roots):
+    """Only compare the actual selection, excluding the release identity."""
+    group = closure(catalog["packages"], roots)
+    packages = {name: {k: v for k, v in catalog["packages"][name].items() if k not in ("version", "revision")}
+                for name in group}
+    pins = {ref: catalog["references"][ref] for pkg in packages.values() for ref in pkg["depends_on"]}
+    return dict(packages=packages, references=pins)
 
 
 def closure(packages, names):
@@ -148,6 +164,10 @@ def validate(manifest, number, read):
                 and "SKILL.md" in files and files.keys() == package["mapping"].keys(),
                 f"invalid package: {name}")
         for path, expected in files.items():
+            mapping = package["mapping"][path]
+            require(isinstance(mapping, str) and mapping.startswith("skills/" + name + "/")
+                    and all(part not in ("", ".", "..") for part in mapping.split("/")),
+                    f"invalid resource mapping: {mapping}")
             require(all(part not in ("", ".", "..") for part in path.split("/")),
                     f"invalid resource path: {path}")
             require(digest(read(f"skills/{name}/{path}")) == expected,
