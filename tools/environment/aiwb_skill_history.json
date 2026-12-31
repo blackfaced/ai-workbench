@@ -1,0 +1,100 @@
+{
+  "packages": {
+    "deliver-spec": {
+      "depends_on": [],
+      "files": {
+        "SKILL.md": "804e868037544738de5027c653f29ca7a33e345ff7448ea74cd0883f813bcd78",
+        "agents/openai.yaml": "97b8adea22468a63834c8af807283a253cddb48ab28736f0d0c2cc068814659f",
+        "references/botmux.md": "10143e37db55df5510c689074ea3e4e8104e748ef1536cb7c319a02a769ccbc1",
+        "references/codex-desktop-coordination.md": "0b83f0947704138fad01f20cae18ff93f4f8a648591981a40dad3455e1693e47",
+        "references/run-record.md": "ba3c4d16951373f141b4dcaf4f0fc714cf80e61a786ab46e056ab5205d121dc3",
+        "references/spec-acceptance.md": "60ec3f5945a0dccb20dd5b184dbe5b1673c8f2e6990f80c44ad8f771d3d99d97",
+        "references/staged-review.md": "6f0b635138af1c37fe1a90dd2e6d3a6c58e2c952e6556b7e633c193cf16df291",
+        "references/thread-harnesses.md": "15d56c0451a945ce1fa1d5dce9f46c0ff5230f6f12a2c6278cd10277133b74fd",
+        "references/threads.md": "cd6b671573a584c8787006a2b0c9e9c3514600636b3d9be9ab9baace97b19d84"
+      },
+      "install_with": [
+        "test-design",
+        "self-test-report"
+      ],
+      "license": "LICENSE",
+      "mapping": {
+        "SKILL.md": "skills/deliver-spec/SKILL.md",
+        "agents/openai.yaml": "skills/deliver-spec/clients/openai.yaml",
+        "references/botmux.md": "skills/deliver-spec/references/botmux.md",
+        "references/codex-desktop-coordination.md": "skills/deliver-spec/references/codex-desktop-coordination.md",
+        "references/run-record.md": "skills/deliver-spec/references/run-record.md",
+        "references/spec-acceptance.md": "skills/deliver-spec/references/spec-acceptance.md",
+        "references/staged-review.md": "skills/deliver-spec/references/staged-review.md",
+        "references/thread-harnesses.md": "skills/deliver-spec/references/thread-harnesses.md",
+        "references/threads.md": "skills/deliver-spec/references/threads.md"
+      },
+      "name": "deliver-spec",
+      "source": "repo:skills/deliver-spec"
+    },
+    "self-test-report": {
+      "depends_on": [],
+      "files": {
+        "SKILL.md": "91edb61802452f7b065ffd68922c0a112ed3f0f29f44bd94c385541f31a48ccf",
+        "agents/openai.yaml": "9935f155776eec2d04e37e20a32426d1b8c0673ce877a0d79de2cbda7e0484ba",
+        "assets/report-template.md": "cb092082afacb18b39f33630052f45f43cfa06a6e2a93dffeecec589664d817c"
+      },
+      "install_with": [
+        "writing-docs"
+      ],
+      "license": "LICENSE",
+      "mapping": {
+        "SKILL.md": "skills/self-test-report/SKILL.md",
+        "agents/openai.yaml": "skills/self-test-report/clients/openai.yaml",
+        "assets/report-template.md": "skills/self-test-report/assets/report-template.md"
+      },
+      "name": "self-test-report",
+      "source": "repo:skills/self-test-report"
+    },
+    "test-design": {
+      "depends_on": [],
+      "files": {
+        "SKILL.md": "3db198f350ea04d0e1fc3632915fb94a630fb6bfe53c9d3f8a39ae086e0043b5",
+        "agents/openai.yaml": "da68867ffec2c4f3caa70662da28d600dff006bd9c086aceb066c79448a45606",
+        "assets/design-template.md": "856972094edb0ac0998c6ad8f8ac95152391dbf98e91e639fef9bc6ce8060888"
+      },
+      "install_with": [],
+      "license": "LICENSE",
+      "mapping": {
+        "SKILL.md": "skills/test-design/SKILL.md",
+        "agents/openai.yaml": "skills/test-design/clients/openai.yaml",
+        "assets/design-template.md": "skills/test-design/assets/design-template.md"
+      },
+      "name": "test-design",
+      "source": "repo:skills/test-design"
+    },
+    "writing-docs": {
+      "depends_on": [
+        "writing-for-agents"
+      ],
+      "files": {
+        "SKILL.md": "be063d344b844865ecf4145ac3863c750444ea96e1f5239cb3108b19af7541b4",
+        "agents/openai.yaml": "5335cd566cd9414982249aa16666b9ab54ff0636450497a23d886a0c9c5cfa37",
+        "references/sources.md": "23374a769cbf83dde796c276abf01008a84cd29855897ac8f2d4a924f0a56213"
+      },
+      "install_with": [],
+      "license": "LICENSE",
+      "mapping": {
+        "SKILL.md": "skills/writing-docs/SKILL.md",
+        "agents/openai.yaml": "skills/writing-docs/clients/openai.yaml",
+        "references/sources.md": "skills/writing-docs/references/sources.md"
+      },
+      "name": "writing-docs",
+      "source": "repo:skills/writing-docs"
+    }
+  },
+  "references": {
+    "writing-for-agents": {
+      "license": "MIT",
+      "revision": "5863806dd4e15c63174bee4e7515a4256792ecfa",
+      "source": "https://github.com/mattpocock/skills",
+      "source_path": "skills/productivity/writing-for-agents",
+      "tree_digest": "ad2925850efb8973a72d2e666f7a975f9a2d4a9b"
+    }
+  }
+}
